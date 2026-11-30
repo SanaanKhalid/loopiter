@@ -35,6 +35,7 @@ test(
       bridgePath: bridge,
       home,
       tempDir: tmpdir(),
+      checkoutRoot: repoRoot(import.meta.url),
     });
     const profilePath = join(root, "profile.sb");
     await writeFile(profilePath, profile);

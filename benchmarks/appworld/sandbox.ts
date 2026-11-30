@@ -8,6 +8,8 @@ export interface SandboxRoots {
   bridgePath: string;
   home: string;
   tempDir: string;
+  /** Checkout to keep closed, aside from the bridge script itself. */
+  checkoutRoot?: string;
 }
 
 /** Quote a path for an SBPL string. */
@@ -22,34 +24,19 @@ export function sbplString(path: string): string {
  */
 export function sandboxProfile(roots: SandboxRoots): string {
   const pythonRoots = [...new Set(roots.pythonRoots.filter((root) => root.length > 0))];
-  const exceptions = [
-    "/usr",
-    "/bin",
-    "/sbin",
-    "/System",
-    "/Library",
-    "/private/etc",
-    "/opt/homebrew",
-    "/usr/local",
-    "/dev",
-    "/private/var/folders",
-    ...pythonRoots,
-    roots.appworldRoot,
-    roots.tempDir,
-  ].filter((root, index, all) => root.length > 0 && all.indexOf(root) === index);
-  const filters = exceptions.map((root) => `(subpath ${sbplString(root)})`);
-  if (roots.bridgePath) filters.push(`(literal ${sbplString(roots.bridgePath)})`);
-  const lines = [
-    "(version 1)",
-    "(allow default)",
-    "(deny file-read* file-write* file-map-executable",
-    "    (require-not",
-    "        (require-any",
-    ...filters.map((filter) => `            ${filter}`),
-    "        )))",
-  ];
-  // A later rule wins. Close the home directory even when it sits inside an
-  // allowed temp path, then open the AppWorld root and interpreter again.
+  const lines = ["(version 1)", "(allow default)"];
+  const allow = (path: string, literal = false) => {
+    const filter = literal ? "literal" : "subpath";
+    lines.push(
+      `(allow file-read* file-write* file-map-executable (${filter} ${sbplString(path)}))`,
+    );
+  };
+  for (const root of [...pythonRoots, roots.appworldRoot, roots.tempDir].filter((root) => root.length > 0)) {
+    allow(root);
+  }
+  if (roots.bridgePath) allow(roots.bridgePath, true);
+  // A later rule wins. Close home after the temp allow, because the temp
+  // directory can contain it, then open the interpreter and AppWorld root again.
   for (const path of [
     roots.home,
     `${roots.home}/.azure`,
@@ -60,8 +47,13 @@ export function sandboxProfile(roots: SandboxRoots): string {
   ]) {
     lines.push(`(deny file-read* file-write* file-map-executable (subpath ${sbplString(path)}))`);
   }
+  if (roots.checkoutRoot) {
+    lines.push(
+      `(deny file-read* file-write* file-map-executable (subpath ${sbplString(roots.checkoutRoot)}))`,
+    );
+  }
   for (const root of [...pythonRoots, roots.appworldRoot].filter((root) => root.length > 0)) {
-    lines.push(`(allow file-read* file-write* file-map-executable (subpath ${sbplString(root)}))`);
+    allow(root);
   }
   if (roots.bridgePath) {
     lines.push(`(allow file-read* file-map-executable (literal ${sbplString(roots.bridgePath)}))`);

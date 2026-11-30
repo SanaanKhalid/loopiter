@@ -587,6 +587,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
         bridgePath: bridge,
         home: homedir(),
         tempDir: tmpdir(),
+        checkoutRoot: repoRoot(import.meta.url),
       });
       const profilePath = join(tmpdir(), `loopiter-${randomBytes(4).toString("hex")}.sb`);
       writeFileSync(profilePath, profile, { mode: 0o600 });
