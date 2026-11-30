@@ -22,55 +22,34 @@ export function sbplString(path: string): string {
  */
 export function sandboxProfile(roots: SandboxRoots): string {
   const pythonRoots = [...new Set(roots.pythonRoots.filter((root) => root.length > 0))];
+  const exceptions = [
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/System",
+    "/Library",
+    "/private/etc",
+    "/opt/homebrew",
+    "/usr/local",
+    "/dev",
+    "/private/var/folders",
+    ...pythonRoots,
+    roots.appworldRoot,
+    roots.tempDir,
+  ].filter((root, index, all) => root.length > 0 && all.indexOf(root) === index);
+  const filters = exceptions.map((root) => `(subpath ${sbplString(root)})`);
+  if (roots.bridgePath) filters.push(`(literal ${sbplString(roots.bridgePath)})`);
   const lines = [
     "(version 1)",
-    "(deny default)",
-    "; Inherited pipes have no path. Without this, the interpreter cannot read or write stdio.",
-    "(allow file-read* file-write* file-ioctl",
-    "    (vnode-type PIPE)",
-    "    (vnode-type SOCKET)",
-    "    (vnode-type CHARACTER-DEVICE)",
-    ")",
-    "(allow system-fcntl)",
-    "(allow file-read* file-map-executable",
-    '    (subpath "/usr")',
-    '    (subpath "/bin")',
-    '    (subpath "/sbin")',
-    '    (subpath "/System")',
-    '    (subpath "/Library")',
-    '    (subpath "/private/etc")',
-    '    (subpath "/opt/homebrew")',
-    '    (subpath "/usr/local")',
-    '    (subpath "/dev/fd")',
-    '    (literal "/dev/null")',
-    '    (literal "/dev/zero")',
-    '    (literal "/dev/urandom")',
-    '    (literal "/dev/dtracehelper")',
-    '    (literal "/dev/autofs_nowait")',
-    ")",
-    '(allow file-ioctl (literal "/dev/null"))',
-    '(allow file-ioctl (literal "/dev/dtracehelper"))',
-    '(allow file-write* (literal "/dev/null"))',
-    '(allow file-read* file-write* file-ioctl (subpath "/dev/fd"))',
-    "(allow mach-lookup",
-    '    (global-name "com.apple.system.logger")',
-    '    (global-name "com.apple.logd")',
-    '    (global-name "com.apple.system.notification_center")',
-    '    (global-name "com.apple.CoreServices.coreservicesd")',
-    '    (global-name "com.apple.distributed_notifications@Uv3")',
-    ")",
-    "(allow ipc-posix-shm*)",
-    "(allow system-socket)",
+    "(allow default)",
+    "(deny file-read* file-write* file-map-executable",
+    "    (require-not",
+    "        (require-any",
+    ...filters.map((filter) => `            ${filter}`),
+    "        )))",
   ];
-  const writable = [...pythonRoots, roots.appworldRoot, roots.tempDir].filter((root) => root.length > 0);
-  for (const root of writable) {
-    lines.push(`(allow file-read* file-write* file-map-executable (subpath ${sbplString(root)}))`);
-  }
-  if (roots.bridgePath) {
-    lines.push(`(allow file-read* file-map-executable (literal ${sbplString(roots.bridgePath)}))`);
-  }
-  // Later rules win. Deny the home directory after the temp allow, then open
-  // the AppWorld root and the interpreter again when they live under home.
+  // A later rule wins. Close the home directory even when it sits inside an
+  // allowed temp path, then open the AppWorld root and interpreter again.
   for (const path of [
     roots.home,
     `${roots.home}/.azure`,
@@ -88,15 +67,13 @@ export function sandboxProfile(roots: SandboxRoots): string {
     lines.push(`(allow file-read* file-map-executable (literal ${sbplString(roots.bridgePath)}))`);
   }
   lines.push(
-    "(allow process-exec)",
-    "(allow process-fork)",
     "(deny process-info*)",
     "(allow process-info* (target self))",
+    "(deny signal)",
     "(allow signal (target self))",
     "(deny network-inbound)",
     "(deny network-outbound)",
     "(deny network-bind)",
-    "(allow sysctl-read)",
     '(deny sysctl-read (sysctl-name "kern.procargs2"))',
   );
   return `${lines.join("\n")}\n`;
