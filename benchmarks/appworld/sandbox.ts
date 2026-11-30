@@ -21,46 +21,81 @@ export function sbplString(path: string): string {
  * and the system locations a local interpreter needs.
  */
 export function sandboxProfile(roots: SandboxRoots): string {
-  const allow = [...new Set(roots.pythonRoots.filter((root) => root.length > 0)), roots.appworldRoot, roots.tempDir];
+  const pythonRoots = [...new Set(roots.pythonRoots.filter((root) => root.length > 0))];
   const lines = [
     "(version 1)",
     "(deny default)",
-    "(allow file-read*",
+    "(allow file-read* file-map-executable",
     '    (subpath "/usr")',
     '    (subpath "/bin")',
+    '    (subpath "/sbin")',
     '    (subpath "/System")',
     '    (subpath "/Library")',
     '    (subpath "/private/etc")',
     '    (subpath "/opt/homebrew")',
     '    (subpath "/usr/local")',
+    '    (subpath "/dev/fd")',
     '    (literal "/dev/null")',
     '    (literal "/dev/zero")',
     '    (literal "/dev/urandom")',
     '    (literal "/dev/dtracehelper")',
+    '    (literal "/dev/autofs_nowait")',
     ")",
-    "(allow file-read-metadata)",
-    "(allow file-ioctl (literal \"/dev/null\"))",
-    "(allow file-write* (literal \"/dev/null\"))",
-    `(deny file-read* file-write* (subpath ${sbplString(roots.home)}))`,
-    `(deny file-read* file-write* (subpath ${sbplString(`${roots.home}/.azure`)}))`,
-    `(deny file-read* file-write* (subpath ${sbplString(`${roots.home}/.config`)}))`,
-    `(deny file-read* file-write* (subpath ${sbplString(`${roots.home}/.ssh`)}))`,
-    `(deny file-read* file-write* (subpath ${sbplString(`${roots.home}/.aws`)}))`,
-    `(deny file-read* file-write* (subpath ${sbplString(`${roots.home}/.docker`)}))`,
+    '(allow file-ioctl (literal "/dev/null"))',
+    '(allow file-ioctl (literal "/dev/dtracehelper"))',
+    '(allow file-write* (literal "/dev/null"))',
+    '(allow file-read* file-write* file-ioctl (subpath "/dev/fd"))',
+    "(allow mach-lookup",
+    '    (global-name "com.apple.system.logger")',
+    '    (global-name "com.apple.logd")',
+    '    (global-name "com.apple.system.notification_center")',
+    '    (global-name "com.apple.CoreServices.coreservicesd")',
+    '    (global-name "com.apple.distributed_notifications@Uv3")',
+    ")",
+    "(allow ipc-posix-shm*)",
+    "(allow system-socket)",
   ];
-  for (const root of allow) {
-    lines.push(`(allow file-read* file-write* (subpath ${sbplString(root)}))`);
+  const writable = [...pythonRoots, roots.appworldRoot, roots.tempDir].filter((root) => root.length > 0);
+  for (const root of writable) {
+    lines.push(`(allow file-read* file-write* file-map-executable (subpath ${sbplString(root)}))`);
   }
-  if (roots.bridgePath) lines.push(`(allow file-read* (literal ${sbplString(roots.bridgePath)}))`);
+  if (roots.bridgePath) {
+    lines.push(`(allow file-read* file-map-executable (literal ${sbplString(roots.bridgePath)}))`);
+  }
+  // Later rules win. Deny the home directory after the temp allow, then open
+  // the AppWorld root and the interpreter again when they live under home.
+  for (const path of [
+    roots.home,
+    `${roots.home}/.azure`,
+    `${roots.home}/.config`,
+    `${roots.home}/.ssh`,
+    `${roots.home}/.aws`,
+    `${roots.home}/.docker`,
+  ]) {
+    lines.push(`(deny file-read* file-write* file-map-executable (subpath ${sbplString(path)}))`);
+  }
+  for (const root of [...pythonRoots, roots.appworldRoot].filter((root) => root.length > 0)) {
+    lines.push(`(allow file-read* file-write* file-map-executable (subpath ${sbplString(root)}))`);
+  }
+  if (roots.bridgePath) {
+    lines.push(`(allow file-read* file-map-executable (literal ${sbplString(roots.bridgePath)}))`);
+  }
   lines.push(
     "(allow process-exec)",
     "(allow process-fork)",
+    "(deny process-info)",
+    "(deny process-info-listpids)",
+    "(deny process-info-pidinfo)",
+    "(deny process-info-pidfdinfo)",
+    "(deny process-info-setcontrol)",
+    "(deny process-info-dirtycontrol)",
+    "(deny process-info-pidfileportinfo)",
     "(allow signal (target self))",
-    "(deny process-info*)",
-    "(deny signal)",
-    '(deny sysctl-read (sysctl-name "kern.procargs2"))',
-    "(deny network*)",
+    "(deny network-inbound)",
+    "(deny network-outbound)",
+    "(deny network-bind)",
     "(allow sysctl-read)",
+    '(deny sysctl-read (sysctl-name "kern.procargs2"))',
   );
   return `${lines.join("\n")}\n`;
 }

@@ -52,6 +52,7 @@ const BRIDGE_ENV_ALLOW = [
   "PYTHONPATH",
   "PYTHONHOME",
   "PYTHONUNBUFFERED",
+  "PYTHONDONTWRITEBYTECODE",
   "VIRTUAL_ENV",
   "PYTHONNOUSERSITE",
   "SSL_CERT_FILE",
@@ -66,13 +67,15 @@ export function bridgeChildEnv(
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     APPWORLD_ROOT: appworldRoot,
-    PYTHONUNBUFFERED: "1",
   };
   for (const key of BRIDGE_ENV_ALLOW) {
-    if (key === "APPWORLD_ROOT" || key === "PYTHONUNBUFFERED") continue;
+    if (key === "APPWORLD_ROOT") continue;
     const value = parent[key];
     if (typeof value === "string") env[key] = value;
   }
+  env.PYTHONUNBUFFERED = "1";
+  env.PYTHONDONTWRITEBYTECODE = "1";
+  env.PYTHONNOUSERSITE = "1";
   return env;
 }
 

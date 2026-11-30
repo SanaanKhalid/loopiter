@@ -712,7 +712,7 @@ test("sandbox profile denies the home directory and escapes paths", () => {
     home,
     tempDir: "/private/var/folders/xx",
   });
-  assert.match(profile, /deny file-read\* file-write\* \(subpath "\/Users\/person"\)/);
+  assert.match(profile, /deny file-read\* file-write\* file-map-executable \(subpath "\/Users\/person"\)/);
   assert.match(profile, /subpath "\/Users\/person\/\.ssh"/);
   assert.match(profile, /subpath "\/Users\/person\/appworld"/);
   assert.match(profile, /Cellar\/python@3\.12/);

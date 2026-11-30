@@ -148,6 +148,7 @@ WORKER_ALLOW = (
     "PYTHONPATH",
     "PYTHONHOME",
     "PYTHONUNBUFFERED",
+    "PYTHONDONTWRITEBYTECODE",
     "VIRTUAL_ENV",
     "PYTHONNOUSERSITE",
     "SSL_CERT_FILE",
@@ -159,6 +160,8 @@ WORKER_ALLOW = (
 def worker_env() -> dict[str, str]:
     env = {key: os.environ[key] for key in WORKER_ALLOW if key in os.environ}
     env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONNOUSERSITE"] = "1"
     if os.environ.get("APPWORLD_ROOT"):
         env["APPWORLD_ROOT"] = os.environ["APPWORLD_ROOT"]
     return env
