@@ -17,13 +17,30 @@ export function sbplString(path: string): string {
   return `"${path.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 
+/** Seatbelt matches the path the kernel opens, after symlinks such as /var. */
+function canonicalPath(path: string): string {
+  if (!path) return path;
+  try {
+    return existsSync(path) ? realpathSync(path) : path;
+  } catch {
+    return path;
+  }
+}
+
 /**
  * Seatbelt profile for the bridge process and the workers it spawns.
  * Reads and writes are limited to the AppWorld root, the Python prefix,
  * and the system locations a local interpreter needs.
  */
 export function sandboxProfile(roots: SandboxRoots): string {
-  const pythonRoots = [...new Set(roots.pythonRoots.filter((root) => root.length > 0))];
+  const pythonRoots = [
+    ...new Set(roots.pythonRoots.filter((root) => root.length > 0).map(canonicalPath)),
+  ];
+  const appworldRoot = canonicalPath(roots.appworldRoot);
+  const tempDir = canonicalPath(roots.tempDir);
+  const home = canonicalPath(roots.home);
+  const bridgePath = canonicalPath(roots.bridgePath);
+  const checkoutRoot = roots.checkoutRoot ? canonicalPath(roots.checkoutRoot) : "";
   const lines = ["(version 1)", "(allow default)"];
   const allow = (path: string, literal = false) => {
     const filter = literal ? "literal" : "subpath";
@@ -31,32 +48,32 @@ export function sandboxProfile(roots: SandboxRoots): string {
       `(allow file-read* file-write* file-map-executable (${filter} ${sbplString(path)}))`,
     );
   };
-  for (const root of [...pythonRoots, roots.appworldRoot, roots.tempDir].filter((root) => root.length > 0)) {
+  for (const root of [...pythonRoots, appworldRoot, tempDir].filter((root) => root.length > 0)) {
     allow(root);
   }
-  if (roots.bridgePath) allow(roots.bridgePath, true);
+  if (bridgePath) allow(bridgePath, true);
   // A later rule wins. Close home after the temp allow, because the temp
   // directory can contain it, then open the interpreter and AppWorld root again.
   for (const path of [
-    roots.home,
-    `${roots.home}/.azure`,
-    `${roots.home}/.config`,
-    `${roots.home}/.ssh`,
-    `${roots.home}/.aws`,
-    `${roots.home}/.docker`,
+    home,
+    `${home}/.azure`,
+    `${home}/.config`,
+    `${home}/.ssh`,
+    `${home}/.aws`,
+    `${home}/.docker`,
   ]) {
     lines.push(`(deny file-read* file-write* file-map-executable (subpath ${sbplString(path)}))`);
   }
-  if (roots.checkoutRoot) {
+  if (checkoutRoot) {
     lines.push(
-      `(deny file-read* file-write* file-map-executable (subpath ${sbplString(roots.checkoutRoot)}))`,
+      `(deny file-read* file-write* file-map-executable (subpath ${sbplString(checkoutRoot)}))`,
     );
   }
-  for (const root of [...pythonRoots, roots.appworldRoot].filter((root) => root.length > 0)) {
+  for (const root of [...pythonRoots, appworldRoot].filter((root) => root.length > 0)) {
     allow(root);
   }
-  if (roots.bridgePath) {
-    lines.push(`(allow file-read* file-map-executable (literal ${sbplString(roots.bridgePath)}))`);
+  if (bridgePath) {
+    lines.push(`(allow file-read* file-map-executable (literal ${sbplString(bridgePath)}))`);
   }
   lines.push(
     "(deny process-info*)",
