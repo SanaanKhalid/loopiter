@@ -36,6 +36,10 @@ function pathAliases(path: string): string[] {
     aliases.add(value);
     if (value.startsWith("/private/")) aliases.add(value.slice("/private".length));
     else if (/^\/(var|tmp|etc)(\/|$)/.test(value)) aliases.add(`/private${value}`);
+    if (value.startsWith("/private/var/") || value.startsWith("/var/")) {
+      if (value.startsWith("/private/")) aliases.add(`/System/Volumes/Data${value}`);
+      if (value.startsWith("/var/")) aliases.add(`/System/Volumes/Data/private${value}`);
+    }
   }
   return [...aliases];
 }
