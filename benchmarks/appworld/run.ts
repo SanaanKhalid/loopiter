@@ -74,6 +74,7 @@ import {
 } from "./resume.js";
 import { resolvePythonRoots, resolveSandbox, sandboxProfile } from "./sandbox.js";
 import {
+  assertOfficialDemoScenarios,
   challengeScenarioSizes,
   ensureHeldOutLock,
   planChallengeSplits,
@@ -398,10 +399,9 @@ async function loadPlan(
   if (source === "test_challenge") {
     const ids = await env.split("test_challenge");
     const officialTrain = await env.split("train");
-    return {
-      plan: planChallengeSplits(ids, seed, sizes ?? { ...DEFAULT_CHALLENGE_SCENARIOS }),
-      officialTrain,
-    };
+    const plan = planChallengeSplits(ids, seed, sizes ?? { ...DEFAULT_CHALLENGE_SCENARIOS });
+    assertOfficialDemoScenarios(officialTrain, plan);
+    return { plan, officialTrain };
   }
   const splits = {
     train: await env.split("train"),

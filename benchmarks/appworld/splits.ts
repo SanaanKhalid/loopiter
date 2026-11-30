@@ -49,6 +49,27 @@ export function scenarioId(taskId: string): string {
   return taskId.slice(0, index);
 }
 
+/** Official-train demo scenarios must not appear in a challenge split. */
+export function assertOfficialDemoScenarios(
+  officialTrain: readonly string[],
+  plan: Pick<PilotSplits, "optimization" | "validation" | "audit" | "heldOut">,
+): void {
+  const challengeScenarios = new Set<string>();
+  for (const id of [...plan.optimization, ...plan.validation, ...plan.audit, ...plan.heldOut]) {
+    challengeScenarios.add(scenarioId(id));
+  }
+  const overlap = new Set<string>();
+  for (const id of officialTrain) {
+    const scenario = scenarioId(id);
+    if (challengeScenarios.has(scenario)) overlap.add(scenario);
+  }
+  if (overlap.size > 0) {
+    throw new Error(
+      `Official train scenarios overlap a challenge split: ${[...overlap].sort().join(", ")}. Refusing to start.`,
+    );
+  }
+}
+
 export function seededSample(ids: readonly string[], count: number, seed: number): string[] {
   if (!Number.isInteger(count) || count < 1) throw new Error("Sample count must be a positive integer.");
   if (!Number.isInteger(seed)) throw new Error("Sample seed must be an integer.");

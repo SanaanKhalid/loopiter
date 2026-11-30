@@ -17,6 +17,8 @@ import {
   HELD_OUT_COUNT,
   OPTIMIZATION_COUNT,
   PLAYBOOK_BULLETS_MAX,
+  TEST_NORMAL_COUNT,
+  TRAIN_COUNT,
   VALIDATION_COUNT,
   assertAllowedSplit,
   experimentName,
@@ -50,6 +52,7 @@ import {
   ensureHeldOutLock,
   heldOutLock,
   locksMatch,
+  assertOfficialDemoScenarios,
   planChallengeSplits,
   planSplits,
   scenarioId,
@@ -405,6 +408,91 @@ test("challenge scenarios stay inside one split", () => {
   for (const id of [...first.optimization, ...first.validation, ...first.audit, ...first.heldOut]) {
     assert.equal(challengeDemos.includes(id), false);
   }
+});
+
+test("official train scenarios must stay out of every challenge split", async () => {
+  const disjointTrain = ["train_000", "train_001"];
+  const challenge = ["ch0_1", "ch1_1", "ch2_1", "ch3_1"];
+  const disjoint = planChallengeSplits(challenge, 1, { train: 1, validation: 1, audit: 1, heldOut: 1 });
+  assert.doesNotThrow(() => assertOfficialDemoScenarios(disjointTrain, disjoint));
+  const overlap = planChallengeSplits(["shared_1", "ch1_1", "ch2_1", "ch3_1"], 1, {
+    train: 1,
+    validation: 1,
+    audit: 1,
+    heldOut: 1,
+  });
+  assert.throws(() => assertOfficialDemoScenarios(["shared_9", "train_000"], overlap), /overlap a challenge split/);
+  const model = new FakeChatModel(() => "```python\nprint(1)\n```");
+  const env = new FakeEnv(
+    {
+      train: ["shared_1", "shared_2", ...ids("train", TRAIN_COUNT - 2)],
+      dev: ids("dev", 57),
+      test_normal: ["shared_3", ...ids("normal", TEST_NORMAL_COUNT - 1)],
+    },
+    undefined,
+    undefined,
+    "official",
+  );
+  let opened = false;
+  env.open = async () => {
+    opened = true;
+    throw new Error("arm started");
+  };
+  const officialDir = await mkdtemp(join(tmpdir(), "appworld-official-overlap-"));
+  await assert.rejects(
+    () =>
+      runArms({
+        env,
+        model,
+        seed: 1,
+        arms: ["baseline"],
+        maxSteps: 1,
+        concurrency: 1,
+        demoTokenBudget: 100,
+        reportDir: officialDir,
+        reactPromptText: "baseline instructions",
+        prices: TEST_PRICES,
+        source: "official",
+        runId: "official-ok",
+      }),
+    /arm started/,
+  );
+  assert.equal(opened, true);
+  assert.equal(model.calls.length, 0);
+  const blocked = new FakeEnv(
+    { train: ["shared_1", "train_000"], dev: ["dev_000"], test_normal: ["normal_000"] },
+    undefined,
+    undefined,
+    "test_challenge",
+    ["shared_2", "ch1_1", "ch2_1", "ch3_1"],
+  );
+  let blockedOpen = false;
+  blocked.open = async () => {
+    blockedOpen = true;
+    throw new Error("arm started");
+  };
+  const challengeDir = await mkdtemp(join(tmpdir(), "appworld-challenge-overlap-"));
+  await assert.rejects(
+    () =>
+      runArms({
+        env: blocked,
+        model,
+        seed: 1,
+        arms: ["baseline"],
+        maxSteps: 1,
+        concurrency: 1,
+        demoTokenBudget: 100,
+        reportDir: challengeDir,
+        reactPromptText: "baseline instructions",
+        prices: TEST_PRICES,
+        source: "test_challenge",
+        challengeSizes: { train: 1, validation: 1, audit: 1, heldOut: 1 },
+        runId: "challenge-overlap",
+      }),
+    /overlap a challenge split/,
+  );
+  assert.equal(blockedOpen, false);
+  assert.equal(model.calls.length, 0);
 });
 
 test("challenge-mode demos use the official train split before any arm runs", async () => {
