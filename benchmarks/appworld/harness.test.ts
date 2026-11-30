@@ -17,6 +17,7 @@ import {
   PLAYBOOK_BULLETS_MAX,
   VALIDATION_COUNT,
   assertAllowedSplit,
+  experimentName,
   type AllowedSplit,
 } from "./constants.js";
 import { bridgeChildEnv, FakeEnv, PythonEnv } from "./env.js";
@@ -639,6 +640,10 @@ test("a scenario with an infrastructure error is not counted as passed", () => {
         error: null,
         runId: "r",
         candidateHash: "h",
+        passCount: 1,
+        failCount: 0,
+        numTests: 1,
+        difficulty: null,
       },
       {
         taskId: "normal_001",
@@ -658,6 +663,10 @@ test("a scenario with an infrastructure error is not counted as passed", () => {
         error: "down",
         runId: "r",
         candidateHash: "h",
+        passCount: null,
+        failCount: null,
+        numTests: null,
+        difficulty: null,
       },
     ],
     null,
@@ -701,6 +710,116 @@ test("resume refuses a different configuration and keeps a finished gate", async
   assert.ok(grown > before);
   assert.ok(third.calls.length > 0);
   assert.ok(rerun.report.spend.totalMicroUsd > 0);
+});
+
+test("each arm keeps its own output directory and evaluator counts", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-outputs-"));
+  const script = join(directory, "bridge.py");
+  await writeFile(
+    script,
+    [
+      "import json, os, sys",
+      "root = os.environ.get('APPWORLD_ROOT', '.')",
+      "nonce = None",
+      "proto = os.fdopen(3, 'w', buffering=1)",
+      "def emit(payload):",
+      "    proto.write('LOOPITER ' + nonce + ' ' + json.dumps(payload) + '\\n')",
+      "    proto.flush()",
+      "for line in sys.stdin:",
+      "    request = json.loads(line)",
+      "    op = request.get('op')",
+      "    rid = request.get('id')",
+      "    try:",
+      "        if op == 'auth':",
+      "            nonce = request['nonce']",
+      "            emit({'id': rid, 'ok': True, 'result': {'authenticated': True}})",
+      "            continue",
+      "        if op == 'open':",
+      "            task_id = str(request.get('task_id', ''))",
+      "            name = str(request.get('experiment_name', '')) or 'loopiter'",
+      "            folder = os.path.join(root, 'experiments', 'outputs', name, 'tasks', task_id)",
+      "            os.makedirs(folder, exist_ok=True)",
+      "            with open(os.path.join(folder, 'report.md'), 'w', encoding='utf-8') as handle:",
+      "                handle.write(task_id)",
+      "            index = task_id.rfind('_')",
+      "            scenario = task_id[:index] if index > 0 else task_id",
+      "            emit({'id': rid, 'ok': True, 'result': {",
+      "                'session': 's1', 'task_id': task_id, 'instruction': task_id,",
+      "                'supervisor': {'first_name': 'Ada', 'last_name': 'Lovelace', 'email': 'ada@example.com', 'phone_number': '555-0100'},",
+      "                'app_descriptions': {'supervisor': 'task'}, 'scenario_id': scenario,",
+      "            }})",
+      "            continue",
+      "        if op == 'exec':",
+      "            emit({'id': rid, 'ok': True, 'result': {'output': 'ok', 'completed': True}})",
+      "            continue",
+      "        if op == 'close':",
+      "            emit({'id': rid, 'ok': True, 'result': {'success': True, 'pass_count': 3, 'fail_count': 1, 'num_tests': 4, 'difficulty': 2}})",
+      "            continue",
+      "        raise RuntimeError('Unknown bridge operation.')",
+      "    except Exception as error:",
+      "        if nonce:",
+      "            emit({'id': rid, 'ok': False, 'error': str(error)})",
+      "",
+    ].join("\n"),
+  );
+  const env = new PythonEnv("python3", script, directory, 2, process.env, 5_000);
+  try {
+    const episodes = await Promise.all(
+      (["baseline", "playbook"] as const).map((arm) =>
+        runEpisode({
+          env,
+          model: new FakeChatModel(() => "```python\napis.supervisor.complete_task()\n```"),
+          taskId: "alpha_001",
+          arm,
+          split: arm === "playbook" ? "train" : "held-out",
+          maxSteps: 2,
+          runId: "run/1",
+          messagesFor: async () => [{ role: "user", content: "go" }],
+        }),
+      ),
+    );
+    const baselineDir = join(directory, "experiments", "outputs", experimentName("run/1", "baseline"), "tasks", "alpha_001");
+    const playbookDir = join(directory, "experiments", "outputs", experimentName("run/1", "playbook"), "tasks", "alpha_001");
+    assert.notEqual(baselineDir, playbookDir);
+    assert.equal(await readFile(join(baselineDir, "report.md"), "utf8"), "alpha_001");
+    assert.equal(await readFile(join(playbookDir, "report.md"), "utf8"), "alpha_001");
+    for (const episode of episodes) {
+      assert.equal(episode.passCount, 3);
+      assert.equal(episode.failCount, 1);
+      assert.equal(episode.numTests, 4);
+      assert.equal(episode.difficulty, 2);
+    }
+    const report = armReport("baseline", episodes.filter((episode) => episode.arm === "baseline"), null, false);
+    assert.equal(report.evaluation.knownTasks, 1);
+    assert.equal(report.evaluation.passCount, 3);
+  } finally {
+    await env.closeAll();
+  }
+});
+
+test("older episode rows leave evaluator counts unknown", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-old-rows-"));
+  const path = join(directory, "episodes.jsonl");
+  await writeFile(
+    path,
+    `${JSON.stringify({
+      taskId: "alpha_001",
+      scenarioId: "alpha",
+      arm: "baseline",
+      split: "held-out",
+      success: true,
+      incomplete: false,
+    })}\n`,
+  );
+  const [row] = await readEpisodes(path);
+  assert.ok(row);
+  assert.equal(row.passCount, null);
+  assert.equal(row.failCount, null);
+  assert.equal(row.numTests, null);
+  assert.equal(row.difficulty, null);
+  const report = armReport("baseline", [row], null, false);
+  assert.equal(report.evaluation.knownTasks, 0);
+  assert.equal(report.evaluation.passCount, null);
 });
 
 test("concurrent bridge processes keep their own sessions and scenarios", async () => {

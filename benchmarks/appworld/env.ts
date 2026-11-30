@@ -21,7 +21,7 @@ export interface TaskScore {
 
 export interface EnvClient {
   split(name: AllowedSplit): Promise<string[]>;
-  open(taskId: string): Promise<TaskView & { sessionId: string }>;
+  open(taskId: string, experimentName?: string): Promise<TaskView & { sessionId: string }>;
   exec(sessionId: string, code: string): Promise<ExecResult>;
   close(sessionId: string): Promise<TaskScore>;
   solution(taskId: string): Promise<DemoExample>;
@@ -227,10 +227,13 @@ export class PythonEnv implements EnvClient {
     });
   }
 
-  async open(taskId: string): Promise<TaskView & { sessionId: string }> {
+  async open(taskId: string, experimentName = "loopiter"): Promise<TaskView & { sessionId: string }> {
     const process = await this.acquire();
     try {
-      const result = asRecord(await process.request({ op: "open", task_id: taskId }), "open");
+      const result = asRecord(
+        await process.request({ op: "open", task_id: taskId, experiment_name: experimentName }),
+        "open",
+      );
       const bridgeSession = asString(result.session, "session");
       const scenarioId = asString(result.scenario_id, "scenario");
       const sessionId = `${process.localId}:${bridgeSession}`;
@@ -464,7 +467,7 @@ export class FakeEnv implements EnvClient {
     return [...this.splits[name]];
   }
 
-  async open(taskId: string): Promise<TaskView & { sessionId: string }> {
+  async open(taskId: string, _experimentName = "loopiter"): Promise<TaskView & { sessionId: string }> {
     const sessionId = `fake-${this.nextSession++}`;
     this.sessions.set(sessionId, { taskId, completed: false, next: 0 });
     const task = this.tasks(taskId);

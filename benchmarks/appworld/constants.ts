@@ -39,6 +39,15 @@ export const FORBIDDEN_SPLIT = "test_challenge";
 export const TRUSTED_SOURCE = "verified-export";
 export const EXPERIMENT_NAME = "loopiter";
 
+/** AppWorld output directory name for one run and arm. */
+export function experimentName(runId: string, arm: string): string {
+  const cleaned = `loopiter-${runId}-${arm}`
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+  return (cleaned || EXPERIMENT_NAME).slice(0, 120);
+}
+
 export function assertAllowedSplit(name: string): asserts name is AllowedSplit {
   if (name === FORBIDDEN_SPLIT)
     throw new Error("The challenge split is not available to this harness.");

@@ -1,4 +1,4 @@
-import type { ArmName } from "./constants.js";
+import { experimentName, type ArmName } from "./constants.js";
 import type { EnvClient } from "./env.js";
 import {
   extractPython,
@@ -32,6 +32,11 @@ export interface EpisodeResult {
   runId: string;
   /** Sha256 of the prompt or playbook this row was scored with. */
   candidateHash: string;
+  /** Null when this row was written before evaluator counts were stored. */
+  passCount: number | null;
+  failCount: number | null;
+  numTests: number | null;
+  difficulty: number | null;
 }
 
 export async function runEpisode(input: {
@@ -47,7 +52,7 @@ export async function runEpisode(input: {
   candidateHash?: string;
   secrets?: readonly string[];
 }): Promise<EpisodeResult> {
-  const opened = await input.env.open(input.taskId);
+  const opened = await input.env.open(input.taskId, experimentName(input.runId ?? "", input.arm));
   const usage = { input: 0, output: 0, cached: 0, reasoning: 0 };
   let steps = 0;
   const blank = (): EpisodeResult => ({
@@ -65,6 +70,10 @@ export async function runEpisode(input: {
     error: null,
     runId: input.runId ?? "",
     candidateHash: input.candidateHash ?? "",
+    passCount: null,
+    failCount: null,
+    numTests: null,
+    difficulty: null,
   });
   const infra = (error: unknown): EpisodeResult => ({
     ...blank(),
@@ -106,6 +115,10 @@ export async function runEpisode(input: {
       ...blank(),
       scenarioId: opened.scenarioId,
       success: score.success,
+      passCount: score.passCount,
+      failCount: score.failCount,
+      numTests: score.numTests,
+      difficulty: score.difficulty,
       incomplete: false,
       stopReason: completed ? "completed" : "step_cap",
     };

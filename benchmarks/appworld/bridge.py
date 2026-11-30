@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import traceback
@@ -18,6 +19,12 @@ import traceback
 ALLOWED_SPLITS = ("train", "dev", "test_normal")
 FORBIDDEN_SPLIT = "test_challenge"
 EXPERIMENT_NAME = "loopiter"
+
+
+def sanitize_experiment_name(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", raw or "")
+    cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-")
+    return (cleaned or EXPERIMENT_NAME)[:120]
 
 SESSIONS: dict[str, object] = {}
 ALLOWED_IDS: set[str] | None = None
@@ -216,12 +223,18 @@ class SessionWorker:
             self._proc.kill()
 
 
-def open_world(task_id: str) -> dict:
+def open_world(task_id: str, experiment_name: str) -> dict:
     global NEXT_SESSION
     require_task(task_id)
     worker = SessionWorker()
     try:
-        result = worker.call({"op": "open", "task_id": task_id})
+        result = worker.call(
+            {
+                "op": "open",
+                "task_id": task_id,
+                "experiment_name": sanitize_experiment_name(experiment_name),
+            }
+        )
     except Exception:
         worker.close()
         raise
@@ -310,7 +323,16 @@ def handle(request: dict) -> None:
         emit({"id": request_id, "ok": True, "result": {"ids": list(load_task_ids(name))}})
         return
     if op == "open":
-        emit({"id": request_id, "ok": True, "result": open_world(str(request.get("task_id", "")))})
+        emit(
+            {
+                "id": request_id,
+                "ok": True,
+                "result": open_world(
+                    str(request.get("task_id", "")),
+                    str(request.get("experiment_name", "")),
+                ),
+            }
+        )
         return
     if op == "exec":
         emit(
@@ -339,11 +361,11 @@ def worker_reply(payload: dict) -> None:
     sys.stdout.flush()
 
 
-def worker_open(task_id: str) -> dict:
+def worker_open(task_id: str, experiment_name: str) -> dict:
     AppWorld, _, _, task_id_to_generator_id = appworld_modules()
     world = AppWorld(
         task_id=task_id,
-        experiment_name=EXPERIMENT_NAME,
+        experiment_name=sanitize_experiment_name(experiment_name),
         load_ground_truth=True,
         ground_truth_mode="minimal",
     )
@@ -458,7 +480,10 @@ def worker_main() -> None:
             if op == "probe":
                 result = worker_probe()
             elif op == "open":
-                result = worker_open(str(request.get("task_id", "")))
+                result = worker_open(
+                    str(request.get("task_id", "")),
+                    str(request.get("experiment_name", "")),
+                )
             elif op == "exec":
                 result = worker_exec(str(request.get("code", "")))
             elif op == "close":

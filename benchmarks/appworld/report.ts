@@ -32,6 +32,13 @@ export interface ArmReport {
   scenarioGoalCompletion: number | null;
   scenarios: number;
   scenariosExcluded: number;
+  /** Sum of evaluator counts when the episode stored them. Missing counts stay unknown. */
+  evaluation: {
+    passCount: number | null;
+    failCount: number | null;
+    numTests: number | null;
+    knownTasks: number;
+  };
   pairedVsBaseline: PairedComparison | null;
 }
 
@@ -71,7 +78,7 @@ export async function readEpisodes(path: string): Promise<EpisodeResult[]> {
   for (const line of text.split("\n")) {
     if (!line) continue;
     try {
-      rows.push(JSON.parse(line) as EpisodeResult);
+      rows.push(normalizeEpisode(JSON.parse(line) as Partial<EpisodeResult>));
     } catch {
       // A crash can leave a partial last line. Ignore it.
     }
@@ -117,6 +124,7 @@ export function armReport(
     scenarioGoalCompletion: scenarios.scenarios === 0 ? null : scenarios.rate,
     scenarios: scenarios.scenarios,
     scenariosExcluded: scenarios.excluded,
+    evaluation: evaluationDetail(scored),
     pairedVsBaseline:
       arm === "baseline" || !baseline ? null : pairAgainst(baseline, scored),
   };
@@ -155,6 +163,49 @@ export function pairAgainst(
       pValue: exact.pValue,
       method: "exact-binomial",
     },
+  };
+}
+
+function countOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function normalizeEpisode(row: Partial<EpisodeResult>): EpisodeResult {
+  return {
+    taskId: row.taskId ?? "",
+    scenarioId: row.scenarioId ?? "",
+    arm: row.arm ?? "baseline",
+    split: row.split ?? "held-out",
+    success: row.success === true,
+    incomplete: row.incomplete === true,
+    steps: typeof row.steps === "number" ? row.steps : 0,
+    inputTokens: typeof row.inputTokens === "number" ? row.inputTokens : 0,
+    outputTokens: typeof row.outputTokens === "number" ? row.outputTokens : 0,
+    cachedInputTokens: typeof row.cachedInputTokens === "number" ? row.cachedInputTokens : 0,
+    reasoningTokens: typeof row.reasoningTokens === "number" ? row.reasoningTokens : 0,
+    reused: row.reused === true,
+    stopReason: row.stopReason ?? "error",
+    capReason: row.capReason ?? null,
+    error: row.error ?? null,
+    runId: row.runId ?? "",
+    candidateHash: row.candidateHash ?? "",
+    passCount: countOrNull(row.passCount),
+    failCount: countOrNull(row.failCount),
+    numTests: countOrNull(row.numTests),
+    difficulty: countOrNull(row.difficulty),
+  };
+}
+
+function evaluationDetail(episodes: readonly EpisodeResult[]): ArmReport["evaluation"] {
+  const known = episodes.filter(
+    (episode) => episode.passCount !== null && episode.failCount !== null && episode.numTests !== null,
+  );
+  if (known.length === 0) return { passCount: null, failCount: null, numTests: null, knownTasks: 0 };
+  return {
+    passCount: known.reduce((sum, episode) => sum + (episode.passCount ?? 0), 0),
+    failCount: known.reduce((sum, episode) => sum + (episode.failCount ?? 0), 0),
+    numTests: known.reduce((sum, episode) => sum + (episode.numTests ?? 0), 0),
+    knownTasks: known.length,
   };
 }
 
