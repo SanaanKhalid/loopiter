@@ -46,7 +46,12 @@ export function sandboxProfile(roots: SandboxRoots): string {
   const writableRoots = [
     ...new Set((roots.writableRoots ?? []).filter((root) => root.length > 0).map(canonicalPath)),
   ];
-  const lines = ["(version 1)", "(allow default)", "(deny file-read*)", "(deny file-write*)"];
+  const lines = [
+    "(version 1)",
+    "(allow default)",
+    "(deny file-read* (subpath \"/\"))",
+    "(deny file-write* (subpath \"/\"))",
+  ];
   const read = (path: string, literal = false) => {
     const filter = literal ? "literal" : "subpath";
     lines.push(`(allow file-read* file-map-executable (${filter} ${sbplString(path)}))`);
