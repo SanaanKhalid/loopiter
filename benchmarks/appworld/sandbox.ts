@@ -51,6 +51,7 @@ export function sandboxProfile(roots: SandboxRoots): string {
     "(allow default)",
     "(deny file-read* (subpath \"/\"))",
     "(deny file-write* (subpath \"/\"))",
+    "(allow file-map-executable (subpath \"/\"))",
   ];
   const read = (path: string, literal = false) => {
     const filter = literal ? "literal" : "subpath";
@@ -59,7 +60,18 @@ export function sandboxProfile(roots: SandboxRoots): string {
   const write = (path: string) => {
     lines.push(`(allow file-read* file-write* (subpath ${sbplString(path)}))`);
   };
-  for (const path of ["/usr", "/bin", "/sbin", "/System", "/Library", "/private/etc", "/opt/homebrew", "/usr/local", "/dev"]) {
+  for (const path of [
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/System",
+    "/Library",
+    "/private",
+    "/opt",
+    "/usr/local",
+    "/dev",
+    "/Applications",
+  ]) {
     read(path);
   }
   lines.push(
