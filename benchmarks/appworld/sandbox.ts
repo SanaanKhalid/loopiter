@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { dirname } from "node:path";
 
 export interface SandboxRoots {
@@ -52,12 +52,11 @@ function sbplRegex(path: string): string {
 /**
  * Seatbelt profile for the bridge process and the workers it spawns.
  * Non-file operations stay available so the interpreter can start.
- * File reads and writes are denied, then opened only for the interpreter,
- * the bridge script, AppWorld data, and the system paths needed to start.
- * The root directory itself is one of those paths. Python prefixes are
- * read-only. Writes are the per-run output directories and a temporary
- * directory. A later rule wins, so the home directory is closed after the
- * temporary directory is opened, and the output directories are opened last.
+ * File reads are denied, then opened only for the interpreter, the bridge
+ * script, AppWorld data, and the system paths needed to start. The root
+ * directory itself is one of those paths. Python prefixes are read-only.
+ * Writes are denied outside the per-run output directories and a temporary
+ * directory. A later rule wins.
  */
 export function sandboxProfile(roots: SandboxRoots): string {
   const pythonRoots = [
@@ -70,22 +69,43 @@ export function sandboxProfile(roots: SandboxRoots): string {
   const writableRoots = [
     ...new Set((roots.writableRoots ?? []).filter((root) => root.length > 0).map(canonicalPath)),
   ];
-  const writableAliases = writableRoots.flatMap(pathAliases);
+  const writableAliases = [...writableRoots, ...writableRoots.flatMap(pathAliases)];
   const tempAliases = tempDir ? pathAliases(tempDir) : [];
-  const writeSkips = [...tempAliases, ...writableAliases];
+  const writePaths = [...new Set([...tempAliases, ...writableAliases])];
+  const writeAllowed = new Set<string>();
+  for (const path of writePaths) {
+    const parts = path.split("/").filter((part) => part.length > 0);
+    let current = "";
+    for (const part of parts) {
+      current += `/${part}`;
+      writeAllowed.add(current);
+    }
+  }
   const lines = [
     "(version 1)",
     "(allow default)",
     '(deny file-read* (subpath "/"))',
-    "(deny file-write*",
-    "    (require-all",
-    '        (subpath "/")',
-    ...writeSkips.map((path) => `        (require-not ${sbplRegex(path)})`),
-    '        (require-not (literal "/dev/null"))',
-    '        (require-not (literal "/dev/dtracehelper"))',
-    "    ))",
     '(allow file-read* file-map-executable (literal "/"))',
   ];
+  const denyWrite = (path: string) => {
+    if (!path || writeAllowed.has(path)) return;
+    lines.push(`(deny file-write* (subpath ${sbplString(path)}))`);
+  };
+  const parents = new Set<string>(["/"]);
+  for (const path of writeAllowed) parents.add(dirname(path));
+  for (const parent of parents) {
+    if (!existsSync(parent)) continue;
+    let names: string[] = [];
+    try {
+      names = readdirSync(parent);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (!name || name === "." || name === "..") continue;
+      denyWrite(parent === "/" ? `/${name}` : `${parent}/${name}`);
+    }
+  }
   const read = (path: string, literal = false) => {
     const filter = literal ? "literal" : "subpath";
     for (const alias of literal ? [canonicalPath(path)] : pathAliases(path)) {
