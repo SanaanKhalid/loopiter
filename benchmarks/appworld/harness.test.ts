@@ -1,0 +1,1027 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import type { Readable } from "node:stream";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { validateChange } from "../../src/improvement-evidence.js";
+import { LiveLedger } from "../kb-qa/live.js";
+import { PROMPT_CAP } from "../public/constants.js";
+import { repoRoot } from "../public/paths.js";
+import {
+  AUDIT_COUNT,
+  FORBIDDEN_SPLIT,
+  HELD_OUT_COUNT,
+  OPTIMIZATION_COUNT,
+  PLAYBOOK_BULLETS_MAX,
+  VALIDATION_COUNT,
+  assertAllowedSplit,
+  experimentName,
+  type AllowedSplit,
+} from "./constants.js";
+import { bridgeChildEnv, FakeEnv, PythonEnv } from "./env.js";
+import { estimatePlan, renderEstimate } from "./estimate.js";
+import { extractPython } from "./messages.js";
+import type { ChatMessage } from "./messages.js";
+import {
+  AzureChatModel,
+  BudgetedModel,
+  CapStop,
+  FakeChatModel,
+  azureResponsesUrl,
+  pricesFromEnv,
+  secretValues,
+  usdToMicro,
+  worstCaseUse,
+  type ChatModel,
+} from "./model.js";
+import { decodeBullets, encodeBullets, playbookPolicy } from "./playbook.js";
+import { runEpisode } from "./react.js";
+import { readEpisodes } from "./report.js";
+import { armReport } from "./report.js";
+import { fingerprintOf } from "./resume.js";
+import { parseArms, runArms } from "./run.js";
+import { resolveSandbox, sandboxProfile, sbplString } from "./sandbox.js";
+import { ensureHeldOutLock, heldOutLock, planSplits, splitDev } from "./splits.js";
+
+const KEY = "super-secret-key-value";
+const PRICE_ENV = {
+  LOOPITER_BENCH_PRICE_INPUT_PER_1M: "1",
+  LOOPITER_BENCH_PRICE_CACHED_INPUT_PER_1M: "0",
+  LOOPITER_BENCH_PRICE_OUTPUT_PER_1M: "2",
+};
+const TEST_PRICES = pricesFromEnv(PRICE_ENV);
+
+function ids(prefix: string, count: number): string[] {
+  return Array.from({ length: count }, (_, index) => `${prefix}_${String(index).padStart(3, "0")}`);
+}
+
+function catalog(): Record<AllowedSplit, string[]> {
+  return {
+    train: ids("train", 90),
+    dev: ids("dev", 57),
+    test_normal: ids("normal", 168),
+  };
+}
+
+function bulletModel(accept: boolean): FakeChatModel {
+  return new FakeChatModel((messages) => {
+    const blob = messages.map((message) => message.content).join("\n");
+    if (blob.includes("You are the curator"))
+      return accept ? JSON.stringify(["Always paginate list calls."]) : "[]";
+    if (blob.includes("You are the reflector")) return "Paginate list endpoints.";
+    if (blob.includes("Always paginate list calls."))
+      return "```python\napis.supervisor.complete_task()\n```";
+    return "```python\nprint(1)\n```";
+  });
+}
+
+test("react loop stops when the task is completed", async () => {
+  const env = new FakeEnv(catalog());
+  const model = new FakeChatModel((messages) => {
+    const turns = messages.filter((message) => message.role === "assistant").length;
+    if (turns >= 1) return "```python\napis.supervisor.complete_task()\n```";
+    return "```python\nprint(1)\n```";
+  });
+  const episode = await runEpisode({
+    env,
+    model,
+    taskId: "normal_000",
+    arm: "baseline",
+    split: "held-out",
+    maxSteps: 5,
+    messagesFor: () => [{ role: "system", content: "baseline" }, { role: "user", content: "Task" }],
+  });
+  assert.equal(episode.success, true);
+  assert.equal(episode.stopReason, "completed");
+  assert.equal(episode.steps, 2);
+  assert.equal(model.calls.length, 2);
+  assert.equal(extractPython(model.calls[1]?.at(-1)?.content ?? ""), "");
+});
+
+test("react loop stops at the step cap", async () => {
+  const env = new FakeEnv(catalog());
+  const model = new FakeChatModel(() => "```python\nprint(1)\n```");
+  const episode = await runEpisode({
+    env,
+    model,
+    taskId: "normal_000",
+    arm: "baseline",
+    split: "held-out",
+    maxSteps: 3,
+    messagesFor: () => [{ role: "user", content: "Task" }],
+  });
+  assert.equal(episode.success, false);
+  assert.equal(episode.stopReason, "step_cap");
+  assert.equal(episode.steps, 3);
+  assert.equal(episode.incomplete, false);
+  assert.equal(model.calls.length, 3);
+});
+
+test("hard cap stops the run and writes a partial report", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-cap-"));
+  const ledger = await LiveLedger.open(join(directory, "ledger.json"), {
+    totalMicroUsd: 1,
+    invocationMicroUsd: usdToMicro(1),
+    warnMicroUsd: 1,
+  }, TEST_PRICES);
+  const inner = new FakeChatModel(() => "```python\nprint(1)\n```");
+  const model = new BudgetedModel(inner, ledger, {
+    maxOutputTokens: 64,
+    maxTokensPerMinute: 0,
+    maxRequestsPerMinute: 0,
+    stopAtWarn: false,
+    secrets: [KEY],
+  });
+  const result = await runArms({
+    env: new FakeEnv(catalog()),
+    model,
+    seed: 1,
+    arms: ["baseline"],
+    maxSteps: 2,
+    concurrency: 1,
+    demoTokenBudget: 100,
+    reportDir: directory,
+    reactPromptText: "baseline instructions",
+    prices: TEST_PRICES,
+  });
+  assert.equal(result.stopped, true);
+  assert.equal(result.report.complete, false);
+  assert.equal(result.report.stopped?.reason, "total_cap");
+  assert.equal(inner.calls.length, 0);
+  const report = JSON.parse(await readFile(join(directory, "report.json"), "utf8")) as {
+    complete: boolean;
+    arms: { arm: string; incomplete: boolean }[];
+  };
+  assert.equal(report.complete, false);
+  assert.equal(report.arms[0]?.incomplete, true);
+  const jsonl = await readFile(join(directory, "episodes.jsonl"), "utf8");
+  assert.match(jsonl, /"stopReason":"cap"/);
+  assert.equal(jsonl.includes(KEY), false);
+  assert.equal(JSON.stringify(result.report).includes(KEY), false);
+});
+
+test("held-out lock is written once and a different list is refused", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-lock-"));
+  const path = join(directory, "held-out.lock.json");
+  const first = heldOutLock(ids("normal", HELD_OUT_COUNT), 1);
+  await ensureHeldOutLock(path, first);
+  await ensureHeldOutLock(path, first);
+  const stored = JSON.parse(await readFile(path, "utf8")) as { sha256: string; seed: number };
+  assert.equal(stored.seed, 1);
+  assert.equal(stored.sha256, first.sha256);
+  await assert.rejects(
+    () => ensureHeldOutLock(path, heldOutLock(ids("other", HELD_OUT_COUNT), 1)),
+    /Refusing to start/,
+  );
+});
+
+test("dev split is the first 28 ids and the remaining 29", () => {
+  const dev = ids("dev", 57);
+  const split = splitDev(dev);
+  assert.equal(split.validation.length, VALIDATION_COUNT);
+  assert.equal(split.audit.length, AUDIT_COUNT);
+  assert.deepEqual(split.validation, dev.slice(0, 28));
+  assert.deepEqual(split.audit, dev.slice(28));
+  const plan = planSplits(catalog(), 1);
+  assert.equal(plan.optimization.length, OPTIMIZATION_COUNT);
+  assert.equal(plan.heldOut.length, HELD_OUT_COUNT);
+  assert.equal(plan.lock.count, HELD_OUT_COUNT);
+  assert.equal(plan.validation[0], "dev_000");
+  assert.equal(plan.audit.at(-1), "dev_056");
+});
+
+test("playbook candidate is proposed, gated, and scored only when it is not the baseline", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-playbook-"));
+  const env = new FakeEnv(catalog());
+  const accepted = await runArms({
+    env,
+    model: bulletModel(true),
+    seed: 1,
+    arms: ["baseline", "strong", "icl", "playbook"],
+    maxSteps: 1,
+    concurrency: 2,
+    demoTokenBudget: 4_000,
+    reportDir: directory,
+    reactPromptText: "baseline instructions",
+    perCallTokens: 8_000,
+    prices: TEST_PRICES,
+  });
+  assert.equal(accepted.report.complete, true);
+  assert.equal(accepted.report.playbook?.servedBaseline, false);
+  assert.equal(accepted.report.playbook?.state, "completed");
+  assert.equal(accepted.report.playbook?.bulletCount, 1);
+  const playbook = accepted.report.arms.find((arm) => arm.arm === "playbook");
+  assert.ok(playbook);
+  assert.equal(playbook.rate, 1);
+  assert.ok((playbook.pairedVsBaseline?.mean ?? 0) > 0);
+  assert.equal(playbook.pairedVsBaseline?.mcnemar.method, "exact-binomial");
+  assert.ok(env.solutionCalls.length > 0);
+  assert.ok(env.solutionCalls.every((id) => id.startsWith("train_")));
+  assert.deepEqual(env.splitCalls, ["train", "dev", "test_normal"]);
+  const rejectedDir = await mkdtemp(join(tmpdir(), "appworld-reuse-"));
+  const rejected = await runArms({
+    env: new FakeEnv(catalog()),
+    model: bulletModel(false),
+    seed: 1,
+    arms: ["baseline", "playbook"],
+    maxSteps: 1,
+    concurrency: 2,
+    demoTokenBudget: 200,
+    reportDir: rejectedDir,
+    reactPromptText: "baseline instructions",
+    perCallTokens: 8_000,
+    prices: TEST_PRICES,
+  });
+  assert.equal(rejected.report.playbook?.servedBaseline, true);
+  const lines = (await readFile(join(rejectedDir, "episodes.jsonl"), "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { arm: string; split: string; reused: boolean });
+  const reused = lines.filter((line) => line.arm === "playbook" && line.split === "held-out");
+  assert.ok(reused.length > 0);
+  assert.ok(reused.every((line) => line.reused));
+});
+
+test("a playbook bullet is not bound by the prompt cap", () => {
+  const policy = playbookPolicy({ perCallTokens: 8_000, maxSteps: 1 });
+  const bullet = "y".repeat(PROMPT_CAP + 32);
+  const change = encodeBullets([bullet]);
+  assert.ok([...change.bullets].length > PROMPT_CAP);
+  assert.ok([...change.bullets].length <= PLAYBOOK_BULLETS_MAX);
+  validateChange(change, policy.changeSchema);
+  assert.equal(policy.objective.minimumImprovement, 0.05);
+  assert.equal(policy.objective.acceptance, "confidence");
+  assert.deepEqual(decodeBullets(change), [bullet]);
+});
+
+test("the challenge split and the gepa arm are refused", () => {
+  assert.throws(() => assertAllowedSplit(FORBIDDEN_SPLIT), /challenge/);
+  assert.throws(() => parseArms("baseline,gepa"), /extension point/);
+  assert.deepEqual(parseArms("playbook,baseline,strong"), ["baseline", "strong", "playbook"]);
+});
+
+test("the bridge refuses the challenge split without importing AppWorld", async () => {
+  const bridge = join(repoRoot(import.meta.url), "benchmarks/appworld/bridge.py");
+  const compiled = spawnSync("python3", ["-m", "py_compile", bridge], {
+    encoding: "utf8",
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+  });
+  assert.equal(compiled.status, 0, compiled.stderr);
+  const spoken = await speak(bridge, [
+    { id: 1, op: "ping" },
+    { id: 2, op: "split", name: FORBIDDEN_SPLIT },
+  ]);
+  assert.match(spoken.proto, /"pong": true/);
+  assert.match(spoken.proto, /challenge split/);
+  assert.equal(spoken.proto.includes("appworld"), false);
+});
+
+test("the api key is not present in model errors or the estimate", async () => {
+  const model = new AzureChatModel({
+    endpoint: "https://example.openai.azure.com/",
+    apiKey: KEY,
+    deployment: "deployment-under-test",
+    apiVersion: "v1",
+    maxOutputTokens: 32,
+    timeoutMs: 1_000,
+    fetch: async (url, init) => {
+      const body = String(init?.body ?? "");
+      assert.equal(body.includes("json_schema"), false);
+      assert.equal(String(url), azureResponsesUrl("https://example.openai.azure.com/", "v1"));
+      const headers = new Headers(init?.headers);
+      assert.equal(headers.get("api-key"), KEY);
+      throw new Error(`network down ${KEY} ${url}`);
+    },
+  });
+  const ledger = await LiveLedger.open(join(await mkdtemp(join(tmpdir(), "appworld-key-")), "ledger.json"), {
+    totalMicroUsd: usdToMicro(10),
+    invocationMicroUsd: usdToMicro(10),
+    warnMicroUsd: usdToMicro(1),
+  }, TEST_PRICES);
+  const budgeted = new BudgetedModel(model, ledger, {
+    maxOutputTokens: 32,
+    maxTokensPerMinute: 0,
+    maxRequestsPerMinute: 0,
+    stopAtWarn: false,
+    secrets: secretValues({ AZURE_OPENAI_API_KEY: KEY }),
+  });
+  await assert.rejects(
+    () => budgeted.complete([{ role: "user", content: "hello" }]),
+    (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      assert.equal(message.includes(KEY), false);
+      return true;
+    },
+  );
+  const root = repoRoot(import.meta.url);
+  const estimate = spawnSync(
+    process.execPath,
+    ["dist/benchmarks/appworld/run.js", "--estimate", "--seeds", "1", "--arms", "baseline,strong,icl,playbook"],
+    {
+      cwd: root,
+      encoding: "utf8",
+      env: { ...process.env, ...PRICE_ENV, AZURE_OPENAI_API_KEY: KEY },
+    },
+  );
+  assert.equal(estimate.status, 0, estimate.stderr);
+  assert.match(estimate.stdout, /No provider calls were made/);
+  assert.equal(`${estimate.stdout}${estimate.stderr}`.includes(KEY), false);
+  const plan = estimatePlan({ seedCount: 1, arms: ["baseline", "strong", "icl", "playbook"] });
+  assert.equal(plan.episodeCount, 304);
+  assert.equal(plan.episodes.baselineHeldOut, 40);
+  assert.equal(plan.episodes.generator, 30);
+  assert.equal(plan.episodes.validationBaseline + plan.episodes.validationPlaybook, 56);
+  assert.equal(plan.episodes.auditBaseline + plan.episodes.auditPlaybook, 58);
+  const text = renderEstimate({
+    plan,
+    prices: TEST_PRICES,
+    maxSteps: 50,
+    deployment: "deployment-under-test",
+  });
+  assert.match(text, /low:/);
+  assert.match(text, /likely:/);
+  assert.match(text, /high:/);
+});
+
+test("missing prices are refused for a live run and for an estimate", () => {
+  assert.throws(() => pricesFromEnv({}), /LOOPITER_BENCH_PRICE_INPUT_PER_1M/);
+  assert.throws(
+    () =>
+      pricesFromEnv({
+        LOOPITER_BENCH_PRICE_INPUT_PER_1M: "1",
+        LOOPITER_BENCH_PRICE_OUTPUT_PER_1M: "2",
+      }),
+    /LOOPITER_BENCH_PRICE_CACHED_INPUT_PER_1M/,
+  );
+  const root = repoRoot(import.meta.url);
+  const live = spawnSync(
+    process.execPath,
+    ["dist/benchmarks/appworld/run.js", "--seeds", "1", "--report-dir", "reports/unused", "--hard-cap-usd", "1", "--warn-usd", "1"],
+    { cwd: root, encoding: "utf8", env: { ...process.env, AZURE_OPENAI_API_KEY: KEY } },
+  );
+  assert.notEqual(live.status, 0);
+  assert.match(`${live.stdout}${live.stderr}`, /LOOPITER_BENCH_PRICE_INPUT_PER_1M/);
+  assert.equal(`${live.stdout}${live.stderr}`.includes(KEY), false);
+});
+
+test("a provider failure is an incomplete infra error and is left out of the success rate", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-infra-"));
+  const model = new FakeChatModel((messages) => {
+    if (messages.some((message) => message.role === "assistant")) throw new Error("provider down");
+    return "```python\nprint(1)\n```";
+  });
+  const result = await runArms({
+    env: new FakeEnv(catalog()),
+    model,
+    seed: 1,
+    arms: ["baseline"],
+    maxSteps: 2,
+    concurrency: 1,
+    demoTokenBudget: 100,
+    reportDir: directory,
+    reactPromptText: "baseline instructions",
+    prices: TEST_PRICES,
+  });
+  const arm = result.report.arms[0];
+  assert.ok(arm);
+  assert.equal(arm.infraErrors, 40);
+  assert.equal(arm.tasks, 0);
+  assert.equal(arm.successes, 0);
+  assert.equal(result.report.complete, true);
+  assert.ok(result.report.spend.totalMicroUsd > 0);
+  const rows = await readEpisodes(join(directory, "episodes.jsonl"));
+  assert.ok(rows.every((row) => row.incomplete && row.stopReason === "error" && row.inputTokens > 0));
+  assert.ok(rows.every((row) => row.runId === result.report.runId));
+});
+
+test("an errored baseline is retried once and does not accept the playbook", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-baseline-"));
+  const env = new FakeEnv(catalog());
+  const inner = bulletModel(true);
+  const model: ChatModel = {
+    async complete(messages, context) {
+      const blob = messages.map((message) => message.content).join("\n");
+      if (blob.includes("You are the curator")) env.failAllCloses = true;
+      return inner.complete(messages);
+    },
+  };
+  const result = await runArms({
+    env,
+    model,
+    seed: 1,
+    arms: ["baseline", "playbook"],
+    maxSteps: 1,
+    concurrency: 1,
+    demoTokenBudget: 100,
+    reportDir: directory,
+    reactPromptText: "baseline instructions",
+    perCallTokens: 8_000,
+    prices: TEST_PRICES,
+  });
+  assert.notEqual(result.report.playbook?.state, "completed");
+  assert.equal(result.report.playbook?.servedBaseline, true);
+  const devCloses = env.closeAttempts.filter((id) => id.startsWith("dev_"));
+  assert.equal(devCloses.length, 2);
+  assert.equal(devCloses[0], devCloses[1]);
+});
+
+test("retries record every attempt and stop when the next attempt would exceed the cap", async () => {
+  const messages = [{ role: "user" as const, content: "hello" }];
+  const prices = { inputUsdPerMillion: 1_000_000, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 1_000_000 };
+  const worst = worstCaseUse(messages, 8);
+  const ledgerFor = async (cap: number) =>
+    LiveLedger.open(join(await mkdtemp(join(tmpdir(), "appworld-retry-")), "ledger.json"), {
+      totalMicroUsd: cap,
+      invocationMicroUsd: cap,
+      warnMicroUsd: cap,
+    }, prices);
+  const okBody = {
+    status: "completed",
+    output: [{ type: "message", content: [{ type: "output_text", text: "```python\nprint(1)\n```" }] }],
+    usage: { input_tokens: 2, output_tokens: 1, input_tokens_details: { cached_tokens: 0 } },
+  };
+  let timeoutCalls = 0;
+  const timeoutLedger = await ledgerFor(usdToMicro(10_000_000));
+  const timeoutModel = new AzureChatModel({
+    endpoint: "https://example.openai.azure.com/",
+    apiKey: KEY,
+    deployment: "deployment-under-test",
+    apiVersion: "v1",
+    maxOutputTokens: 8,
+    timeoutMs: 1_000,
+    fetch: async () => {
+      timeoutCalls += 1;
+      if (timeoutCalls === 1) throw Object.assign(new Error("timed out"), { name: "TimeoutError" });
+      return new Response(JSON.stringify(okBody), { status: 200 });
+    },
+  });
+  const timeoutBudget = new BudgetedModel(timeoutModel, timeoutLedger, {
+    maxOutputTokens: 8,
+    maxTokensPerMinute: 0,
+    maxRequestsPerMinute: 0,
+    stopAtWarn: false,
+    secrets: [KEY],
+    sleep: async () => undefined,
+  });
+  await timeoutBudget.complete(messages);
+  assert.equal(timeoutCalls, 2);
+  assert.equal(timeoutLedger.attempts, 2);
+  assert.equal(timeoutLedger.calls, 1);
+  assert.ok(timeoutLedger.totalMicroUsd >= timeoutLedger.worstMicro(worst));
+
+  let serverCalls = 0;
+  const serverLedger = await ledgerFor(usdToMicro(10_000_000));
+  const serverModel = new AzureChatModel({
+    endpoint: "https://example.openai.azure.com/",
+    apiKey: KEY,
+    deployment: "deployment-under-test",
+    apiVersion: "v1",
+    maxOutputTokens: 8,
+    timeoutMs: 1_000,
+    fetch: async () => {
+      serverCalls += 1;
+      if (serverCalls === 1) return new Response("unavailable", { status: 500 });
+      return new Response(JSON.stringify(okBody), { status: 200 });
+    },
+  });
+  const serverBudget = new BudgetedModel(serverModel, serverLedger, {
+    maxOutputTokens: 8,
+    maxTokensPerMinute: 0,
+    maxRequestsPerMinute: 0,
+    stopAtWarn: false,
+    secrets: [KEY],
+    sleep: async () => undefined,
+  });
+  await serverBudget.complete(messages);
+  assert.equal(serverCalls, 2);
+  assert.equal(serverLedger.attempts, 2);
+  assert.ok(serverLedger.totalMicroUsd >= serverLedger.worstMicro(worst));
+
+  let cappedCalls = 0;
+  const cap = (await LiveLedger.open(join(await mkdtemp(join(tmpdir(), "appworld-cap2-")), "ledger.json"), {
+    totalMicroUsd: 1,
+    invocationMicroUsd: 1,
+    warnMicroUsd: 1,
+  }, prices)).worstMicro(worst);
+  const cappedLedger = await LiveLedger.open(join(await mkdtemp(join(tmpdir(), "appworld-cap3-")), "ledger.json"), {
+    totalMicroUsd: cap,
+    invocationMicroUsd: cap,
+    warnMicroUsd: cap,
+  }, prices);
+  const cappedModel = new AzureChatModel({
+    endpoint: "https://example.openai.azure.com/",
+    apiKey: KEY,
+    deployment: "deployment-under-test",
+    apiVersion: "v1",
+    maxOutputTokens: 8,
+    timeoutMs: 1_000,
+    fetch: async () => {
+      cappedCalls += 1;
+      return new Response("unavailable", { status: 502 });
+    },
+  });
+  const cappedBudget = new BudgetedModel(cappedModel, cappedLedger, {
+    maxOutputTokens: 8,
+    maxTokensPerMinute: 0,
+    maxRequestsPerMinute: 0,
+    stopAtWarn: false,
+    secrets: [KEY],
+    sleep: async () => undefined,
+  });
+  await assert.rejects(() => cappedBudget.complete(messages), (error: unknown) => error instanceof CapStop);
+  assert.equal(cappedCalls, 1);
+  assert.equal(cappedLedger.attempts, 1);
+  assert.ok(cappedLedger.totalMicroUsd > 0);
+});
+
+test("executed code cannot forge a protocol reply", async () => {
+  const bridge = join(repoRoot(import.meta.url), "benchmarks/appworld/bridge.py");
+  const spoken = await speak(bridge, [{ id: 1, op: "worker-probe" }], {
+    ...process.env,
+    LOOPITER_BRIDGE_TEST: "1",
+    CANARY_PARENT: "parent-canary",
+  });
+  assert.match(spoken.proto, /"forged": false/);
+  assert.match(spoken.proto, /"fd3": false/);
+  assert.equal(spoken.proto.includes('"pwned": true'), false);
+  assert.equal(spoken.proto.includes("parent-canary"), false);
+});
+
+test("the bridge child env does not receive model credentials", async () => {
+  const parent = {
+    ...process.env,
+    AZURE_OPENAI_API_KEY: KEY,
+    AZURE_OPENAI_ENDPOINT: "https://example.openai.azure.com/",
+    PATH: process.env.PATH,
+    HOME: process.env.HOME,
+  };
+  const child = bridgeChildEnv(parent, "/tmp/appworld-root");
+  assert.equal(child.AZURE_OPENAI_API_KEY, undefined);
+  assert.equal(child.AZURE_OPENAI_ENDPOINT, undefined);
+  assert.equal(child.APPWORLD_ROOT, "/tmp/appworld-root");
+  assert.equal(child.LOOPITER_BRIDGE_TEST, undefined);
+});
+
+test("a hung bridge is restarted and the episode is an infra error", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-hang-"));
+  const script = join(directory, "sleep.py");
+  await writeFile(script, "import time\ntime.sleep(30)\n");
+  const env = new PythonEnv("python3", script, directory, 1, process.env, 200);
+  await assert.rejects(() => env.split("train"), /timed out/);
+  await assert.rejects(() => env.split("train"), /timed out/);
+  await env.closeAll();
+});
+
+test("a second run does not append duplicate episode rows", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-resume-"));
+  const options = {
+    env: new FakeEnv(catalog()),
+    model: new FakeChatModel(() => "```python\napis.supervisor.complete_task()\n```"),
+    seed: 1,
+    arms: ["baseline"] as const,
+    maxSteps: 1,
+    concurrency: 2,
+    demoTokenBudget: 100,
+    reportDir: directory,
+    reactPromptText: "baseline instructions",
+    prices: TEST_PRICES,
+  };
+  await runArms(options);
+  const first = await readEpisodes(join(directory, "episodes.jsonl"));
+  await assert.rejects(() => runArms({ ...options, env: new FakeEnv(catalog()) }), /--resume/);
+  const resumed = await runArms({ ...options, env: new FakeEnv(catalog()), resume: true });
+  const second = await readEpisodes(join(directory, "episodes.jsonl"));
+  assert.equal(second.length, first.length);
+  assert.equal(resumed.report.arms[0]?.successes, first.length);
+});
+
+test("an aborted signal writes an incomplete report before any model call", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-stop-"));
+  const model = new FakeChatModel(() => "```python\nprint(1)\n```");
+  const result = await runArms({
+    env: new FakeEnv(catalog()),
+    model,
+    seed: 1,
+    arms: ["baseline"],
+    maxSteps: 1,
+    concurrency: 1,
+    demoTokenBudget: 100,
+    reportDir: directory,
+    reactPromptText: "baseline instructions",
+    prices: TEST_PRICES,
+    signal: AbortSignal.abort(),
+  });
+  assert.equal(result.stopped, true);
+  assert.equal(result.report.complete, false);
+  assert.equal(result.report.stopped?.reason, "interrupted");
+  assert.equal(model.calls.length, 0);
+});
+
+test("a scenario with an infrastructure error is not counted as passed", () => {
+  const report = armReport(
+    "baseline",
+    [
+      {
+        taskId: "normal_000",
+        scenarioId: "normal",
+        arm: "baseline",
+        split: "held-out",
+        success: true,
+        incomplete: false,
+        steps: 1,
+        inputTokens: 1,
+        outputTokens: 1,
+        cachedInputTokens: 0,
+        reasoningTokens: 0,
+        reused: false,
+        stopReason: "completed",
+        capReason: null,
+        error: null,
+        runId: "r",
+        candidateHash: "h",
+        passCount: 1,
+        failCount: 0,
+        numTests: 1,
+        difficulty: null,
+      },
+      {
+        taskId: "normal_001",
+        scenarioId: "normal",
+        arm: "baseline",
+        split: "held-out",
+        success: false,
+        incomplete: true,
+        steps: 1,
+        inputTokens: 1,
+        outputTokens: 1,
+        cachedInputTokens: 0,
+        reasoningTokens: 0,
+        reused: false,
+        stopReason: "error",
+        capReason: null,
+        error: "down",
+        runId: "r",
+        candidateHash: "h",
+        passCount: null,
+        failCount: null,
+        numTests: null,
+        difficulty: null,
+      },
+    ],
+    null,
+    false,
+  );
+  assert.equal(report.scenarios, 0);
+  assert.equal(report.scenariosExcluded, 1);
+  assert.equal(report.scenarioGoalCompletion, null);
+});
+
+test("resume refuses a different configuration and keeps a finished gate", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-gate-resume-"));
+  const base = {
+    seed: 1,
+    arms: ["baseline", "playbook"] as const,
+    maxSteps: 1,
+    concurrency: 1,
+    demoTokenBudget: 100,
+    reportDir: directory,
+    reactPromptText: "baseline instructions",
+    prices: TEST_PRICES,
+    perCallTokens: 8_000,
+  };
+  const firstModel = bulletModel(true);
+  await runArms({ ...base, env: new FakeEnv(catalog()), model: firstModel });
+  const before = (await readEpisodes(join(directory, "episodes.jsonl"))).length;
+  await assert.rejects(
+    () => runArms({ ...base, env: new FakeEnv(catalog()), model: bulletModel(true), maxSteps: 2, resume: true }),
+    /configuration does not match/,
+  );
+  const second = bulletModel(true);
+  const resumed = await runArms({ ...base, env: new FakeEnv(catalog()), model: second, resume: true });
+  const after = (await readEpisodes(join(directory, "episodes.jsonl"))).length;
+  assert.equal(after, before);
+  assert.equal(second.calls.length, 0);
+  assert.equal(resumed.report.playbook?.state, "completed");
+  await writeFile(join(directory, "playbook-gate.json"), "{}\n");
+  const third = bulletModel(true);
+  const rerun = await runArms({ ...base, env: new FakeEnv(catalog()), model: third, resume: true });
+  const grown = (await readEpisodes(join(directory, "episodes.jsonl"))).length;
+  assert.ok(grown > before);
+  assert.ok(third.calls.length > 0);
+  assert.ok(rerun.report.spend.totalMicroUsd > 0);
+});
+
+test("each arm keeps its own output directory and evaluator counts", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-outputs-"));
+  const script = join(directory, "bridge.py");
+  await writeFile(
+    script,
+    [
+      "import json, os, sys",
+      "root = os.environ.get('APPWORLD_ROOT', '.')",
+      "nonce = None",
+      "proto = os.fdopen(3, 'w', buffering=1)",
+      "def emit(payload):",
+      "    proto.write('LOOPITER ' + nonce + ' ' + json.dumps(payload) + '\\n')",
+      "    proto.flush()",
+      "for line in sys.stdin:",
+      "    request = json.loads(line)",
+      "    op = request.get('op')",
+      "    rid = request.get('id')",
+      "    try:",
+      "        if op == 'auth':",
+      "            nonce = request['nonce']",
+      "            emit({'id': rid, 'ok': True, 'result': {'authenticated': True}})",
+      "            continue",
+      "        if op == 'open':",
+      "            task_id = str(request.get('task_id', ''))",
+      "            name = str(request.get('experiment_name', '')) or 'loopiter'",
+      "            folder = os.path.join(root, 'experiments', 'outputs', name, 'tasks', task_id)",
+      "            os.makedirs(folder, exist_ok=True)",
+      "            with open(os.path.join(folder, 'report.md'), 'w', encoding='utf-8') as handle:",
+      "                handle.write(task_id)",
+      "            index = task_id.rfind('_')",
+      "            scenario = task_id[:index] if index > 0 else task_id",
+      "            emit({'id': rid, 'ok': True, 'result': {",
+      "                'session': 's1', 'task_id': task_id, 'instruction': task_id,",
+      "                'supervisor': {'first_name': 'Ada', 'last_name': 'Lovelace', 'email': 'ada@example.com', 'phone_number': '555-0100'},",
+      "                'app_descriptions': {'supervisor': 'task'}, 'scenario_id': scenario,",
+      "            }})",
+      "            continue",
+      "        if op == 'exec':",
+      "            emit({'id': rid, 'ok': True, 'result': {'output': 'ok', 'completed': True}})",
+      "            continue",
+      "        if op == 'close':",
+      "            emit({'id': rid, 'ok': True, 'result': {'success': True, 'pass_count': 3, 'fail_count': 1, 'num_tests': 4, 'difficulty': 2}})",
+      "            continue",
+      "        raise RuntimeError('Unknown bridge operation.')",
+      "    except Exception as error:",
+      "        if nonce:",
+      "            emit({'id': rid, 'ok': False, 'error': str(error)})",
+      "",
+    ].join("\n"),
+  );
+  const env = new PythonEnv("python3", script, directory, 2, process.env, 5_000);
+  try {
+    const episodes = await Promise.all(
+      (["baseline", "playbook"] as const).map((arm) =>
+        runEpisode({
+          env,
+          model: new FakeChatModel(() => "```python\napis.supervisor.complete_task()\n```"),
+          taskId: "alpha_001",
+          arm,
+          split: arm === "playbook" ? "train" : "held-out",
+          maxSteps: 2,
+          runId: "run/1",
+          messagesFor: async () => [{ role: "user", content: "go" }],
+        }),
+      ),
+    );
+    const baselineDir = join(directory, "experiments", "outputs", experimentName("run/1", "baseline"), "tasks", "alpha_001");
+    const playbookDir = join(directory, "experiments", "outputs", experimentName("run/1", "playbook"), "tasks", "alpha_001");
+    assert.notEqual(baselineDir, playbookDir);
+    assert.equal(await readFile(join(baselineDir, "report.md"), "utf8"), "alpha_001");
+    assert.equal(await readFile(join(playbookDir, "report.md"), "utf8"), "alpha_001");
+    for (const episode of episodes) {
+      assert.equal(episode.passCount, 3);
+      assert.equal(episode.failCount, 1);
+      assert.equal(episode.numTests, 4);
+      assert.equal(episode.difficulty, 2);
+    }
+    const report = armReport("baseline", episodes.filter((episode) => episode.arm === "baseline"), null, false);
+    assert.equal(report.evaluation.knownTasks, 1);
+    assert.equal(report.evaluation.passCount, 3);
+  } finally {
+    await env.closeAll();
+  }
+});
+
+test("older episode rows leave evaluator counts unknown", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-old-rows-"));
+  const path = join(directory, "episodes.jsonl");
+  await writeFile(
+    path,
+    `${JSON.stringify({
+      taskId: "alpha_001",
+      scenarioId: "alpha",
+      arm: "baseline",
+      split: "held-out",
+      success: true,
+      incomplete: false,
+    })}\n`,
+  );
+  const [row] = await readEpisodes(path);
+  assert.ok(row);
+  assert.equal(row.passCount, null);
+  assert.equal(row.failCount, null);
+  assert.equal(row.numTests, null);
+  assert.equal(row.difficulty, null);
+  const report = armReport("baseline", [row], null, false);
+  assert.equal(report.evaluation.knownTasks, 0);
+  assert.equal(report.evaluation.passCount, null);
+});
+
+test("concurrent bridge processes keep their own sessions and scenarios", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-sessions-"));
+  const script = join(directory, "bridge.py");
+  await writeFile(
+    script,
+    [
+      "import json, os, sys",
+      "nonce = None",
+      "next_session = 0",
+      "sessions = {}",
+      "proto = os.fdopen(3, 'w', buffering=1)",
+      "def emit(payload):",
+      "    proto.write('LOOPITER ' + nonce + ' ' + json.dumps(payload) + '\\n')",
+      "    proto.flush()",
+      "def scenario(task_id):",
+      "    index = task_id.rfind('_')",
+      "    return task_id[:index] if index > 0 else task_id",
+      "for line in sys.stdin:",
+      "    request = json.loads(line)",
+      "    op = request.get('op')",
+      "    rid = request.get('id')",
+      "    try:",
+      "        if op == 'auth':",
+      "            nonce = request['nonce']",
+      "            emit({'id': rid, 'ok': True, 'result': {'authenticated': True}})",
+      "            continue",
+      "        if op == 'open':",
+      "            next_session += 1",
+      "            session = 's%d' % next_session",
+      "            task_id = str(request.get('task_id', ''))",
+      "            sessions[session] = task_id",
+      "            emit({'id': rid, 'ok': True, 'result': {",
+      "                'session': session,",
+      "                'task_id': task_id,",
+      "                'instruction': task_id,",
+      "                'supervisor': {'first_name': 'Ada', 'last_name': 'Lovelace', 'email': 'ada@example.com', 'phone_number': '555-0100'},",
+      "                'app_descriptions': {'supervisor': 'task'},",
+      "                'scenario_id': scenario(task_id),",
+      "            }})",
+      "            continue",
+      "        if op == 'exec':",
+      "            session = str(request.get('session', ''))",
+      "            if session not in sessions:",
+      "                raise RuntimeError('Unknown environment session.')",
+      "            done = 'complete_task' in str(request.get('code', ''))",
+      "            emit({'id': rid, 'ok': True, 'result': {'output': 'ok', 'completed': done}})",
+      "            continue",
+      "        if op == 'close':",
+      "            session = str(request.get('session', ''))",
+      "            if sessions.pop(session, None) is None:",
+      "                raise RuntimeError('Unknown environment session.')",
+      "            emit({'id': rid, 'ok': True, 'result': {'success': True, 'pass_count': 1, 'fail_count': 0, 'num_tests': 1, 'difficulty': 1}})",
+      "            continue",
+      "        raise RuntimeError('Unknown bridge operation.')",
+      "    except Exception as error:",
+      "        if nonce:",
+      "            emit({'id': rid, 'ok': False, 'error': str(error)})",
+      "",
+    ].join("\n"),
+  );
+  const env = new PythonEnv("python3", script, directory, 2, process.env, 5_000);
+  try {
+    const opened = await Promise.all([env.open("alpha_010"), env.open("beta_010")]);
+    assert.equal(opened[0].scenarioId, "alpha");
+    assert.equal(opened[1].scenarioId, "beta");
+    assert.notEqual(opened[0].sessionId, opened[1].sessionId);
+    await Promise.all(
+      opened.map((task) => env.exec(task.sessionId, "apis.supervisor.complete_task()")),
+    );
+    const closed = await Promise.all(opened.map((task) => env.close(task.sessionId)));
+    assert.deepEqual(
+      closed.map((score) => score.scenarioId),
+      ["alpha", "beta"],
+    );
+    const taskIds = ["alpha_011", "beta_011", "gamma_002", "alpha_012"];
+    const episodes = await Promise.all(
+      taskIds.map((taskId) =>
+        runEpisode({
+          env,
+          model: new FakeChatModel(() => "```python\napis.supervisor.complete_task()\n```"),
+          taskId,
+          arm: "baseline",
+          split: "held-out",
+          maxSteps: 2,
+          messagesFor: async () => [{ role: "user", content: "go" }],
+        }),
+      ),
+    );
+    assert.deepEqual(
+      episodes.map((episode) => [episode.taskId, episode.scenarioId, episode.incomplete, episode.error]),
+      taskIds.map((taskId) => [taskId, taskId.slice(0, taskId.lastIndexOf("_")), false, null]),
+    );
+  } finally {
+    await env.closeAll();
+  }
+});
+
+test("sandbox profile denies the home directory and escapes paths", () => {
+  const home = "/Users/person";
+  const profile = sandboxProfile({
+    appworldRoot: `${home}/appworld`,
+    pythonRoots: ["/opt/homebrew/Cellar/python@3.12/3.12.1"],
+    bridgePath: `/tmp/bridge "quote".py`,
+    home,
+    tempDir: "/private/var/folders/xx",
+    writableRoots: [`${home}/appworld/experiments/outputs/loopiter-run-baseline`],
+  });
+  const output = "/Users/person/appworld/experiments/outputs/loopiter-run-baseline";
+  assert.match(profile, /\(allow default\)\n\(deny file-write\*\)/);
+  assert.match(profile, /\(deny file-read\* \(subpath "\/"\)\)/);
+  assert.match(profile, /\(deny file-write\*/);
+  assert.match(profile, /\(allow file-read\* file-map-executable \(literal "\/"\)\)/);
+  assert.match(profile, /subpath "\/Users\/person"/);
+  assert.match(profile, /subpath "\/Users\/person\/\.ssh"/);
+  assert.match(profile, /allow file-read\* file-map-executable \(subpath "\/Users\/person\/appworld"\)/);
+  assert.match(profile, /allow file-read\* file-map-executable \(subpath "\/opt\/homebrew\/Cellar\/python@3\.12\/3\.12\.1"\)/);
+  assert.match(profile, /deny file-write\* \(subpath "\/opt\/homebrew\/Cellar\/python@3\.12\/3\.12\.1"\)/);
+  assert.match(profile, /deny file-write\* \(subpath "\/Users\/person\/appworld\/data"\)/);
+  const outputAllow = profile.lastIndexOf(`(allow file-read* file-write* (subpath "${output}"))`);
+  const dataDeny = profile.lastIndexOf('(deny file-write* (subpath "/Users/person/appworld/data"))');
+  const pythonDeny = profile.lastIndexOf(
+    '(deny file-write* (subpath "/opt/homebrew/Cellar/python@3.12/3.12.1"))',
+  );
+  assert.ok(outputAllow >= 0 && dataDeny > outputAllow && pythonDeny > outputAllow);
+  const pythonAllow = profile
+    .split("\n")
+    .find((line) => line.includes("Cellar/python") && line.includes("(allow"));
+  assert.ok(pythonAllow && !pythonAllow.includes("file-write"));
+  assert.match(profile, /bridge \\"quote\\"\.py/);
+  const sysctlAllow = profile.indexOf("(allow sysctl-read)");
+  const procargsDeny = profile.lastIndexOf("kern.procargs2");
+  assert.ok(sysctlAllow >= 0 && procargsDeny > sysctlAllow);
+  assert.equal(sbplString('a"b\\c'), '"a\\"b\\\\c"');
+});
+
+test("the resume fingerprint changes when the invocation changes", () => {
+  const base = {
+    arms: ["baseline"],
+    seed: 1,
+    lockSha256: "lock",
+    maxSteps: 4,
+    demoTokenBudget: 100,
+    deployment: "deployment-a",
+    prices: TEST_PRICES,
+    hardCapUsd: "3",
+    warnUsd: "1",
+    maxOutputTokens: 128,
+    reasoning: "low",
+    promptSha256: "prompt",
+    sandbox: true,
+  };
+  const first = fingerprintOf(base);
+  for (const patch of [
+    { deployment: "deployment-b" },
+    { hardCapUsd: "4" },
+    { warnUsd: "2" },
+    { maxOutputTokens: 256 },
+    { reasoning: "high" },
+    { sandbox: false },
+  ]) {
+    assert.notEqual(fingerprintOf({ ...base, ...patch }), first);
+  }
+  assert.equal(fingerprintOf(base), first);
+  assert.throws(
+    () => resolveSandbox({ platform: "linux", noSandbox: false, sandboxExec: false }),
+    /--no-sandbox/,
+  );
+  assert.equal(resolveSandbox({ platform: "darwin", noSandbox: false, sandboxExec: true }).enabled, true);
+});
+
+async function speak(
+  bridge: string,
+  requests: readonly Record<string, unknown>[],
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ proto: string; stdout: string }> {
+  const nonce = "nonce-test-value";
+  const child: ChildProcess = spawn("python3", [bridge], {
+    stdio: ["pipe", "pipe", "pipe", "pipe"],
+    env: { ...env, PYTHONDONTWRITEBYTECODE: "1" },
+  });
+  const proto = child.stdio[3];
+  if (!child.stdin || !child.stdout || !proto || !("on" in proto))
+    throw new Error("bridge pipes were not created");
+  let protoText = "";
+  let stdout = "";
+  (proto as Readable).setEncoding("utf8");
+  child.stdout.setEncoding("utf8");
+  proto.on("data", (chunk: string) => {
+    protoText += chunk;
+  });
+  child.stdout.on("data", (chunk: string) => {
+    stdout += chunk;
+  });
+  child.stdin.write(`${JSON.stringify({ id: 0, op: "auth", nonce })}\n`);
+  for (const request of requests) child.stdin.write(`${JSON.stringify(request)}\n`);
+  child.stdin.end();
+  const status = await new Promise<number>((resolve) => {
+    child.once("exit", (code) => resolve(code ?? 1));
+  });
+  assert.equal(status, 0);
+  return { proto: protoText, stdout };
+}

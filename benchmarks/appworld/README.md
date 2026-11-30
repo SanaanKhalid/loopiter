@@ -1,0 +1,90 @@
+# AppWorld benchmark
+
+One-seed harness for [AppWorld](https://github.com/stonybrooknlp/appworld). An agent writes Python against local app APIs. AppWorld scores the final database state. This module does not change the SDK.
+
+The harness does not download task data and it does not call a model unless you start a live run. Tests use a fake model and a fake environment. Do not commit AppWorld data, API docs, ground-truth solutions, or prompt text. The license requires encrypted redistribution of that material.
+
+## Setup
+
+Python 3.11 or newer. No Docker.
+
+```sh
+python -m pip install "appworld==0.1.3.post1"
+export APPWORLD_ROOT="$HOME/loopiter-appworld"
+export APPWORLD_PYTHON="$HOME/loopiter-appworld/.venv/bin/python"
+appworld install
+appworld download data
+```
+
+Task files live at `$APPWORLD_ROOT/data`. The bridge reads the train, dev, and normal test splits and refuses the challenge split.
+
+The baseline arm loads AppWorld's ReAct instructions at runtime from the install, or from `--react-prompt` when you pass a path. The text stays outside this repository.
+
+## Arms
+
+1. `baseline`. The official ReAct prompt, up to `--max-steps`. The model writes a Python block, the bridge executes it, and the observation goes back on the next turn.
+2. `strong`. A hand-written prompt: read API docs through `apis`, take credentials from the supervisor app, paginate list calls, and finish with `complete_task`.
+3. `icl`. The baseline prompt plus train ground-truth solutions, packed until `--demo-token-budget`. Solutions are loaded only for train ids.
+4. `playbook`. One controller cycle. Propose runs the baseline agent on the train optimization ids, then a reflector and a curator. The candidate is a JSON list of bullets stored as text. It is not subject to the shared prompt cap. The controller gates it on the dev split. Held-out reuses the baseline result only when the served candidate is the baseline itself.
+5. `gepa`. Named extension point. Selecting it stops the process. It is not implemented.
+
+## Splits
+
+Optimization ids are a seeded sample of the train split. Demos use train only. The dev split is divided into validation and audit by sorted id. Held-out is a seeded sample of the normal test split.
+
+The sample seed is `--seed`. `--seeds` must be 1. Before any model call the runner writes the held-out lock in `--report-dir` (ids, seed, and the SHA-256 of the id list). A different lock already in that directory stops the run. Lock files and reports are not committed. Pass `--resume` to continue a report directory that already has episode rows; a second run without it is refused.
+
+Held-out ids are not passed to propose, reflect, or curate.
+
+## Commands
+
+Estimate, no model calls and no task data. Prices come from the environment:
+
+```sh
+export LOOPITER_BENCH_PRICE_INPUT_PER_1M=...
+export LOOPITER_BENCH_PRICE_CACHED_INPUT_PER_1M=...
+export LOOPITER_BENCH_PRICE_OUTPUT_PER_1M=...
+npm run build
+node dist/benchmarks/appworld/run.js --estimate --seeds 1 --arms baseline,strong,icl,playbook
+```
+
+The estimate prints episode counts and a low, likely, and high cost. High uses `--max-steps`.
+
+Live run:
+
+```sh
+export APPWORLD_ROOT="$HOME/loopiter-appworld"
+export APPWORLD_PYTHON="$HOME/loopiter-appworld/.venv/bin/python"
+export AZURE_OPENAI_ENDPOINT="<endpoint>"
+export AZURE_OPENAI_API_KEY="<key>"
+export LOOPITER_BENCH_PRICE_INPUT_PER_1M=<usd-per-million>
+export LOOPITER_BENCH_PRICE_CACHED_INPUT_PER_1M=<usd-per-million>
+export LOOPITER_BENCH_PRICE_OUTPUT_PER_1M=<usd-per-million>
+npm run build
+node dist/benchmarks/appworld/run.js \
+  --seeds 1 \
+  --arms baseline,strong,icl,playbook \
+  --hard-cap-usd <usd> \
+  --warn-usd <usd> \
+  --report-dir <report-dir> \
+  --ledger-dir <ledger-dir> \
+  --deployment "$AZURE_OPENAI_DEPLOYMENT"
+```
+
+`--hard-cap-usd` and `--warn-usd` are required, and so are the three price variables. A live run does not fill in prices on its own. The key is not printed or written, and it is not passed to the bridge. Live runs use sandboxed execution. On macOS that is the default. Elsewhere pass `--no-sandbox`. The macOS profile lets the interpreter start, then limits file reads to the interpreter, the bridge script, the AppWorld data, and the system paths needed to start. File writes are denied, then opened only for that run's output directory and a temporary directory. Interpreter packages, the bridge script, and AppWorld task data stay read-only. The home directory and the checkout stay closed. Set `--deployment` or `AZURE_OPENAI_DEPLOYMENT`. The client calls the Azure Responses endpoint the same way the other live harnesses do, with free-text turns instead of a JSON schema.
+
+`--calibrate N` writes the held-out lock, then runs N train tasks with the baseline only and prints measured tokens per step, reasoning tokens, cache hit rate, and spend.
+
+`--bridge-timeout-seconds` bounds each bridge request. A timed-out or dead bridge is replaced. The episode in flight is recorded as an infrastructure error, not as a task failure.
+
+## Cost cap
+
+Every model call, including reflector, curator, and retried calls, goes through the shared spend ledger and the request and token pacers. The pacer reads `LOOPITER_BENCH_MAX_RPM` and `LOOPITER_BENCH_MAX_TPM`. Unset means pacing is off. Before each attempt the ledger reserves the worst case for that call. When that reservation would pass the hard cap, the run stops, writes the episodes it already finished, marks the report incomplete, and exits non-zero. Episodes are appended to `episodes.jsonl` as they finish. `--stop-at-warn` also stops at the warning threshold. Without that flag the warning is recorded and the run continues until the hard cap.
+
+SIGINT and SIGTERM stop new calls and write the partial report before the process exits.
+
+The playbook proposal is one controller step. Held-out scoring uses `--concurrency`.
+
+## Reports
+
+`report.json` has a success rate per arm, a separate infrastructure-error count, a scenario completion rate, and a paired bootstrap interval plus an exact McNemar test against the baseline. Infrastructure errors stay out of those rates. An interim report is written as episodes finish. A run that hits the cap or is interrupted keeps `complete: false`. Each report and episode row carries a run id.

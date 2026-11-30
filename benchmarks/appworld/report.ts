@@ -1,0 +1,244 @@
+import { randomBytes } from "node:crypto";
+import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
+import {
+  exactMcNemar,
+  pairedBootstrapInterval,
+  type PairedBootstrapInterval,
+} from "../public/analysis.js";
+import type { ArmName } from "./constants.js";
+import type { EpisodeResult } from "./react.js";
+
+export interface PairedComparison {
+  mean: number;
+  pairedBootstrap: PairedBootstrapInterval;
+  mcnemar: {
+    treatmentOnly: number;
+    referenceOnly: number;
+    concordant: number;
+    discordant: number;
+    pValue: number;
+    method: "exact-binomial";
+  };
+}
+
+export interface ArmReport {
+  arm: ArmName;
+  tasks: number;
+  successes: number;
+  rate: number;
+  infraErrors: number;
+  incomplete: boolean;
+  scenarioGoalCompletion: number | null;
+  scenarios: number;
+  scenariosExcluded: number;
+  /** Sum of evaluator counts when the episode stored them. Missing counts stay unknown. */
+  evaluation: {
+    passCount: number | null;
+    failCount: number | null;
+    numTests: number | null;
+    knownTasks: number;
+  };
+  pairedVsBaseline: PairedComparison | null;
+}
+
+export interface AppWorldReport {
+  schemaVersion: 1;
+  complete: boolean;
+  runId: string;
+  seed: number;
+  stopped: { reason: string } | null;
+  arms: ArmReport[];
+  playbook: {
+    state: string;
+    reason: string;
+    servedBaseline: boolean;
+    bulletCount: number;
+  } | null;
+  spend: {
+    totalMicroUsd: number;
+    calls: number;
+    inputTokens: number;
+    outputTokens: number;
+    cachedInputTokens: number;
+    reasoningTokens: number;
+  };
+}
+
+/** Parses a JSONL log. A torn final line, or any line that is not JSON, is skipped. */
+export async function readEpisodes(path: string): Promise<EpisodeResult[]> {
+  let text: string;
+  try {
+    text = await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  const rows: EpisodeResult[] = [];
+  for (const line of text.split("\n")) {
+    if (!line) continue;
+    try {
+      rows.push(normalizeEpisode(JSON.parse(line) as Partial<EpisodeResult>));
+    } catch {
+      // A crash can leave a partial last line. Ignore it.
+    }
+  }
+  return rows;
+}
+
+export function episodeKey(
+  episode: Pick<EpisodeResult, "arm" | "split" | "taskId" | "candidateHash">,
+): string {
+  return `${episode.arm}\t${episode.split}\t${episode.taskId}\t${episode.candidateHash}`;
+}
+
+export async function appendEpisode(path: string, episode: EpisodeResult): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  await appendFile(path, `${JSON.stringify(episode)}\n`, { mode: 0o600 });
+}
+
+export async function writeReport(path: string, report: AppWorldReport): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  await writeFile(temporary, `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600 });
+  await rename(temporary, path);
+}
+
+export function armReport(
+  arm: ArmName,
+  episodes: readonly EpisodeResult[],
+  baseline: readonly EpisodeResult[] | null,
+  incomplete: boolean,
+): ArmReport {
+  const heldOut = episodes.filter((episode) => episode.split === "held-out");
+  const scored = heldOut.filter((episode) => !episode.incomplete);
+  const successes = scored.filter((episode) => episode.success).length;
+  const scenarios = scenarioGoal(heldOut);
+  return {
+    arm,
+    tasks: scored.length,
+    successes,
+    rate: scored.length === 0 ? 0 : successes / scored.length,
+    infraErrors: heldOut.filter((episode) => episode.stopReason === "error").length,
+    incomplete,
+    scenarioGoalCompletion: scenarios.scenarios === 0 ? null : scenarios.rate,
+    scenarios: scenarios.scenarios,
+    scenariosExcluded: scenarios.excluded,
+    evaluation: evaluationDetail(scored),
+    pairedVsBaseline:
+      arm === "baseline" || !baseline ? null : pairAgainst(baseline, scored),
+  };
+}
+
+export function pairAgainst(
+  baseline: readonly EpisodeResult[],
+  treatment: readonly EpisodeResult[],
+): PairedComparison | null {
+  const base = new Map(baseline.filter((episode) => !episode.incomplete).map((episode) => [episode.taskId, episode.success]));
+  const differences: number[] = [];
+  let treatmentOnly = 0;
+  let referenceOnly = 0;
+  let concordant = 0;
+  for (const episode of treatment) {
+    if (episode.incomplete) continue;
+    const reference = base.get(episode.taskId);
+    if (reference === undefined) continue;
+    const left = episode.success ? 1 : 0;
+    const right = reference ? 1 : 0;
+    differences.push(left - right);
+    if (left === 1 && right === 0) treatmentOnly += 1;
+    else if (left === 0 && right === 1) referenceOnly += 1;
+    else concordant += 1;
+  }
+  if (differences.length === 0) return null;
+  const exact = exactMcNemar(treatmentOnly, referenceOnly);
+  return {
+    mean: differences.reduce((sum, value) => sum + value, 0) / differences.length,
+    pairedBootstrap: pairedBootstrapInterval(differences),
+    mcnemar: {
+      treatmentOnly,
+      referenceOnly,
+      concordant,
+      discordant: exact.discordant,
+      pValue: exact.pValue,
+      method: "exact-binomial",
+    },
+  };
+}
+
+function countOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function normalizeEpisode(row: Partial<EpisodeResult>): EpisodeResult {
+  return {
+    taskId: row.taskId ?? "",
+    scenarioId: row.scenarioId ?? "",
+    arm: row.arm ?? "baseline",
+    split: row.split ?? "held-out",
+    success: row.success === true,
+    incomplete: row.incomplete === true,
+    steps: typeof row.steps === "number" ? row.steps : 0,
+    inputTokens: typeof row.inputTokens === "number" ? row.inputTokens : 0,
+    outputTokens: typeof row.outputTokens === "number" ? row.outputTokens : 0,
+    cachedInputTokens: typeof row.cachedInputTokens === "number" ? row.cachedInputTokens : 0,
+    reasoningTokens: typeof row.reasoningTokens === "number" ? row.reasoningTokens : 0,
+    reused: row.reused === true,
+    stopReason: row.stopReason ?? "error",
+    capReason: row.capReason ?? null,
+    error: row.error ?? null,
+    runId: row.runId ?? "",
+    candidateHash: row.candidateHash ?? "",
+    passCount: countOrNull(row.passCount),
+    failCount: countOrNull(row.failCount),
+    numTests: countOrNull(row.numTests),
+    difficulty: countOrNull(row.difficulty),
+  };
+}
+
+function evaluationDetail(episodes: readonly EpisodeResult[]): ArmReport["evaluation"] {
+  const known = episodes.filter(
+    (episode) => episode.passCount !== null && episode.failCount !== null && episode.numTests !== null,
+  );
+  if (known.length === 0) return { passCount: null, failCount: null, numTests: null, knownTasks: 0 };
+  return {
+    passCount: known.reduce((sum, episode) => sum + (episode.passCount ?? 0), 0),
+    failCount: known.reduce((sum, episode) => sum + (episode.failCount ?? 0), 0),
+    numTests: known.reduce((sum, episode) => sum + (episode.numTests ?? 0), 0),
+    knownTasks: known.length,
+  };
+}
+
+function scenarioGoal(
+  episodes: readonly EpisodeResult[],
+): { scenarios: number; rate: number; excluded: number } {
+  const groups = new Map<string, EpisodeResult[]>();
+  for (const episode of episodes) {
+    const scores = groups.get(episode.scenarioId) ?? [];
+    scores.push(episode);
+    groups.set(episode.scenarioId, scores);
+  }
+  let passed = 0;
+  let counted = 0;
+  let excluded = 0;
+  for (const scores of groups.values()) {
+    if (scores.some((episode) => episode.incomplete || episode.stopReason === "error")) {
+      excluded += 1;
+      continue;
+    }
+    counted += 1;
+    if (scores.every((episode) => episode.success)) passed += 1;
+  }
+  return { scenarios: counted, rate: counted === 0 ? 0 : passed / counted, excluded };
+}
+
+let writeChain: Promise<unknown> = Promise.resolve();
+
+export function queueEpisode(path: string, episode: EpisodeResult): Promise<void> {
+  const run = writeChain.then(() => appendEpisode(path, episode));
+  writeChain = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
