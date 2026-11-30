@@ -71,7 +71,7 @@ node dist/benchmarks/appworld/run.js \
   --deployment "$AZURE_OPENAI_DEPLOYMENT"
 ```
 
-`--hard-cap-usd` and `--warn-usd` are required, and so are the three price variables. A live run does not fill in prices on its own. The key is not printed or written, and it is not passed to the bridge. Set `--deployment` or `AZURE_OPENAI_DEPLOYMENT`. The client calls the Azure Responses endpoint the same way the other live harnesses do, with free-text turns instead of a JSON schema.
+`--hard-cap-usd` and `--warn-usd` are required, and so are the three price variables. A live run does not fill in prices on its own. The key is not printed or written, and it is not passed to the bridge. Live runs use sandboxed execution. On macOS that is the default. Elsewhere pass `--no-sandbox`. Set `--deployment` or `AZURE_OPENAI_DEPLOYMENT`. The client calls the Azure Responses endpoint the same way the other live harnesses do, with free-text turns instead of a JSON schema.
 
 `--calibrate N` writes the held-out lock, then runs N train tasks with the baseline only and prints measured tokens per step, reasoning tokens, cache hit rate, and spend.
 

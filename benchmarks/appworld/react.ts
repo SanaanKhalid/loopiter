@@ -30,6 +30,8 @@ export interface EpisodeResult {
   capReason: CapStop["reason"] | null;
   error: string | null;
   runId: string;
+  /** Sha256 of the prompt or playbook this row was scored with. */
+  candidateHash: string;
 }
 
 export async function runEpisode(input: {
@@ -42,6 +44,7 @@ export async function runEpisode(input: {
   messagesFor: (task: TaskView & { sessionId: string }) => ChatMessage[] | Promise<ChatMessage[]>;
   context?: ModelCallContext;
   runId?: string;
+  candidateHash?: string;
   secrets?: readonly string[];
 }): Promise<EpisodeResult> {
   const opened = await input.env.open(input.taskId);
@@ -61,6 +64,7 @@ export async function runEpisode(input: {
     capReason: null,
     error: null,
     runId: input.runId ?? "",
+    candidateHash: input.candidateHash ?? "",
   });
   const infra = (error: unknown): EpisodeResult => ({
     ...blank(),

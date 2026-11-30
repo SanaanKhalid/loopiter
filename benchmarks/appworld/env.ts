@@ -207,6 +207,7 @@ export class PythonEnv implements EnvClient {
     private readonly size: number,
     private readonly parentEnv: NodeJS.ProcessEnv,
     private readonly timeoutMs = DEFAULT_BRIDGE_TIMEOUT_MS,
+    private readonly sandbox?: { execPath: string; profilePath: string },
   ) {}
 
   async split(name: AllowedSplit): Promise<string[]> {
@@ -345,7 +346,13 @@ export class PythonEnv implements EnvClient {
   }
 
   private async spawnReady(): Promise<BridgeProcess> {
-    const child = spawn(this.python, [this.bridgePath], {
+    const sandboxed = this.sandbox
+      ? {
+          command: this.sandbox.execPath,
+          args: ["-f", this.sandbox.profilePath, "--", this.python, this.bridgePath],
+        }
+      : { command: this.python, args: [this.bridgePath] };
+    const child = spawn(sandboxed.command, sandboxed.args, {
       env: bridgeChildEnv(this.parentEnv, this.appworldRoot),
       stdio: ["pipe", "pipe", "pipe", "pipe"],
     });

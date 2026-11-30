@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
+import { tmpdir, homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { repoRoot } from "../public/paths.js";
@@ -55,6 +56,15 @@ import {
 } from "./report.js";
 import { runEpisode, type EpisodeResult, type EpisodeSplit } from "./react.js";
 import { STRONG_PROMPT } from "./strong-prompt.js";
+import {
+  ensureRunConfig,
+  fingerprintOf,
+  readSavedGate,
+  savedGateFrom,
+  sha256Text,
+  writeSavedGate,
+} from "./resume.js";
+import { resolvePythonRoots, resolveSandbox, sandboxProfile } from "./sandbox.js";
 import { ensureHeldOutLock, planSplits } from "./splits.js";
 
 const AZURE_API_VERSION = "v1";
@@ -77,6 +87,8 @@ export interface RunOptions {
   signal?: AbortSignal;
   resume?: boolean;
   runId?: string;
+  /** Stable hash of the invocation. A resume with a different hash is refused. */
+  configFingerprint?: string;
 }
 
 export interface RunResult {
@@ -100,8 +112,35 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
   const prior = await readEpisodes(jsonlPath);
   if (prior.length > 0 && !options.resume)
     throw new Error("Episode log already has rows. Pass --resume to continue.");
+  const fingerprint =
+    options.configFingerprint ??
+    fingerprintOf({
+      arms: options.arms,
+      seed: options.seed,
+      lockSha256: plan.lock.sha256,
+      maxSteps: options.maxSteps,
+      demoTokenBudget: options.demoTokenBudget,
+      deployment: "",
+      prices: options.prices,
+      hardCapUsd: "",
+      warnUsd: "",
+      maxOutputTokens: 0,
+      reasoning: "",
+      promptSha256: sha256Text(options.reactPromptText ?? options.reactPromptPath ?? ""),
+      sandbox: false,
+    });
+  await ensureRunConfig(join(options.reportDir, "run-config.json"), fingerprint);
+  const savedGate = options.resume ? await readSavedGate(join(options.reportDir, "playbook-gate.json")) : null;
   const done = new Map<string, EpisodeResult>();
-  for (const row of prior) if (!row.incomplete) done.set(episodeKey(row), row);
+  for (const row of prior) {
+    if (row.incomplete) continue;
+    const gateSplit = row.split === "train" || row.split === "validation" || row.split === "audit";
+    if (gateSplit) continue;
+    if (row.arm === "playbook" && row.candidateHash !== (savedGate?.candidateHash ?? row.candidateHash))
+      continue;
+    if (row.arm === "playbook" && !savedGate?.complete) continue;
+    done.set(episodeKey(row), row);
+  }
   const runId = options.runId ?? randomBytes(8).toString("hex");
   const heldOut = new Map<ArmName, EpisodeResult[]>();
   const finishedArms = new Set<ArmName>();
@@ -169,6 +208,9 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
         runId,
         done,
         sink: armEpisodes,
+        candidateHash: sha256Text(
+          `${arm}\n${arm === "strong" ? "strong-prompt" : (options.reactPromptText ?? "")}`,
+        ),
         onEpisode: async () => {
           await publish(false);
         },
@@ -182,6 +224,17 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
     }
     if (options.arms.includes("playbook") && !stopped) {
       const baselineMessages = await messagesForArm(options, "baseline", [], []);
+      const gatePath = join(options.reportDir, "playbook-gate.json");
+      if (savedGate) {
+        playbook = {
+          state: savedGate.state,
+          reason: savedGate.reason,
+          bullets: savedGate.bullets,
+          servedBaseline: savedGate.servedBaseline,
+          episodes: [],
+          stopped: false,
+        };
+      } else
       playbook = await runPlaybookGate({
         env: options.env,
         model: options.model,
@@ -198,7 +251,6 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
         ...(options.signal ? { signal: options.signal } : {}),
         runId,
         onEpisode: async (episode) => {
-          if (done.has(episodeKey(episode))) return;
           addSpend(spend, episode, options.prices);
           await queueEpisode(jsonlPath, episode);
           await publish(false);
@@ -208,16 +260,20 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
         playbook.state === "completed" ||
         playbook.state === "no_improvement" ||
         playbook.state === "waiting_for_evidence";
+      if (!savedGate && gateSettled && !playbook.stopped)
+        await writeSavedGate(gatePath, savedGateFrom(playbook, runId));
       if (playbook.stopped || !gateSettled) {
         stopped = true;
         stopReason = playbook.reason;
         heldOut.set("playbook", []);
       } else if (playbook.servedBaseline) {
         finishedArms.add("playbook");
+        const reusedHash = sha256Text(JSON.stringify([]));
         const reused = (heldOut.get("baseline") ?? []).map((episode) => ({
           ...episode,
           arm: "playbook" as const,
           reused: true,
+          candidateHash: reusedHash,
         }));
         for (const episode of reused) {
           if (!done.has(episodeKey(episode))) await queueEpisode(jsonlPath, episode);
@@ -239,6 +295,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
           runId,
           done,
           sink: armEpisodes,
+          candidateHash: sha256Text(JSON.stringify(playbook.bullets)),
           onEpisode: async () => {
             await publish(false);
           },
@@ -326,6 +383,7 @@ async function runPool(input: {
   runId: string;
   done: Map<string, EpisodeResult>;
   sink: EpisodeResult[];
+  candidateHash: string;
   signal?: AbortSignal;
   onEpisode?: () => Promise<void>;
   onProgress?: (line: string) => void;
@@ -345,7 +403,12 @@ async function runPool(input: {
       const index = cursor++;
       const taskId = input.taskIds[index];
       if (taskId === undefined) return;
-      const key = episodeKey({ arm: input.arm, split: input.split, taskId });
+      const key = episodeKey({
+        arm: input.arm,
+        split: input.split,
+        taskId,
+        candidateHash: input.candidateHash,
+      });
       const prior = input.done.get(key);
       if (prior) {
         episodes.push(prior);
@@ -360,6 +423,7 @@ async function runPool(input: {
         maxSteps: input.maxSteps,
         messagesFor: input.messagesFor,
         runId: input.runId,
+        candidateHash: input.candidateHash,
         ...(input.signal ? { context: { signal: input.signal } } : {}),
       });
       addSpend(input.spend, episode, input.prices);
@@ -509,6 +573,25 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
         option(argv, "--bridge-timeout-seconds") ?? String(DEFAULT_BRIDGE_TIMEOUT_MS / 1000),
         "--bridge-timeout-seconds",
       ) * 1000;
+    const sandbox = resolveSandbox({
+      platform: process.platform,
+      noSandbox: argv.includes("--no-sandbox"),
+      sandboxExec: existsSync("/usr/bin/sandbox-exec"),
+    });
+    if (sandbox.warning) console.error(sandbox.warning);
+    let sandboxLaunch: { execPath: string; profilePath: string } | undefined;
+    if (sandbox.enabled) {
+      const profile = sandboxProfile({
+        appworldRoot: root,
+        pythonRoots: resolvePythonRoots(python),
+        bridgePath: bridge,
+        home: homedir(),
+        tempDir: tmpdir(),
+      });
+      const profilePath = join(tmpdir(), `loopiter-${randomBytes(4).toString("hex")}.sb`);
+      writeFileSync(profilePath, profile, { mode: 0o600 });
+      sandboxLaunch = { execPath: "/usr/bin/sandbox-exec", profilePath };
+    }
     const world = new PythonEnv(
       python,
       bridge,
@@ -516,6 +599,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
       positiveInt(option(argv, "--concurrency") ?? String(DEFAULT_CONCURRENCY), "--concurrency", 8),
       env,
       bridgeTimeoutMs,
+      sandboxLaunch,
     );
     const abort = new AbortController();
     const stop = () => {
@@ -606,6 +690,7 @@ async function calibrate(input: {
     runId: randomBytes(8).toString("hex"),
     done: new Map(),
     sink,
+    candidateHash: sha256Text("calibrate"),
   });
   const episodes = pool.episodes;
   const inputTokens = sum(episodes, (episode) => episode.inputTokens);

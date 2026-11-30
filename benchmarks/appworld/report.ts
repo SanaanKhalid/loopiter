@@ -31,6 +31,7 @@ export interface ArmReport {
   incomplete: boolean;
   scenarioGoalCompletion: number | null;
   scenarios: number;
+  scenariosExcluded: number;
   pairedVsBaseline: PairedComparison | null;
 }
 
@@ -78,8 +79,10 @@ export async function readEpisodes(path: string): Promise<EpisodeResult[]> {
   return rows;
 }
 
-export function episodeKey(episode: Pick<EpisodeResult, "arm" | "split" | "taskId">): string {
-  return `${episode.arm}\t${episode.split}\t${episode.taskId}`;
+export function episodeKey(
+  episode: Pick<EpisodeResult, "arm" | "split" | "taskId" | "candidateHash">,
+): string {
+  return `${episode.arm}\t${episode.split}\t${episode.taskId}\t${episode.candidateHash}`;
 }
 
 export async function appendEpisode(path: string, episode: EpisodeResult): Promise<void> {
@@ -103,7 +106,7 @@ export function armReport(
   const heldOut = episodes.filter((episode) => episode.split === "held-out");
   const scored = heldOut.filter((episode) => !episode.incomplete);
   const successes = scored.filter((episode) => episode.success).length;
-  const scenarios = scenarioGoal(scored);
+  const scenarios = scenarioGoal(heldOut);
   return {
     arm,
     tasks: scored.length,
@@ -113,6 +116,7 @@ export function armReport(
     incomplete,
     scenarioGoalCompletion: scenarios.scenarios === 0 ? null : scenarios.rate,
     scenarios: scenarios.scenarios,
+    scenariosExcluded: scenarios.excluded,
     pairedVsBaseline:
       arm === "baseline" || !baseline ? null : pairAgainst(baseline, scored),
   };
@@ -154,17 +158,27 @@ export function pairAgainst(
   };
 }
 
-function scenarioGoal(episodes: readonly EpisodeResult[]): { scenarios: number; rate: number } {
-  const groups = new Map<string, boolean[]>();
+function scenarioGoal(
+  episodes: readonly EpisodeResult[],
+): { scenarios: number; rate: number; excluded: number } {
+  const groups = new Map<string, EpisodeResult[]>();
   for (const episode of episodes) {
-    if (episode.incomplete) continue;
     const scores = groups.get(episode.scenarioId) ?? [];
-    scores.push(episode.success);
+    scores.push(episode);
     groups.set(episode.scenarioId, scores);
   }
   let passed = 0;
-  for (const scores of groups.values()) if (scores.every(Boolean)) passed += 1;
-  return { scenarios: groups.size, rate: groups.size === 0 ? 0 : passed / groups.size };
+  let counted = 0;
+  let excluded = 0;
+  for (const scores of groups.values()) {
+    if (scores.some((episode) => episode.incomplete || episode.stopReason === "error")) {
+      excluded += 1;
+      continue;
+    }
+    counted += 1;
+    if (scores.every((episode) => episode.success)) passed += 1;
+  }
+  return { scenarios: counted, rate: counted === 0 ? 0 : passed / counted, excluded };
 }
 
 let writeChain: Promise<unknown> = Promise.resolve();

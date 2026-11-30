@@ -38,7 +38,9 @@ import {
 import { decodeBullets, encodeBullets, playbookPolicy } from "./playbook.js";
 import { runEpisode } from "./react.js";
 import { readEpisodes } from "./report.js";
+import { armReport } from "./report.js";
 import { parseArms, runArms } from "./run.js";
+import { resolveSandbox, sandboxProfile, sbplString } from "./sandbox.js";
 import { ensureHeldOutLock, heldOutLock, planSplits, splitDev } from "./splits.js";
 
 const KEY = "super-secret-key-value";
@@ -532,12 +534,17 @@ test("retries record every attempt and stop when the next attempt would exceed t
   assert.ok(cappedLedger.totalMicroUsd > 0);
 });
 
-test("a forged protocol line on stdout is ignored", async () => {
+test("executed code cannot forge a protocol reply", async () => {
   const bridge = join(repoRoot(import.meta.url), "benchmarks/appworld/bridge.py");
-  const spoken = await speak(bridge, [{ id: 1, op: "protocol-selftest" }]);
-  assert.match(spoken.stdout, /pwned/);
-  assert.match(spoken.proto, /"pong": true/);
-  assert.equal(spoken.proto.includes("pwned"), false);
+  const spoken = await speak(bridge, [{ id: 1, op: "worker-probe" }], {
+    ...process.env,
+    LOOPITER_BRIDGE_TEST: "1",
+    CANARY_PARENT: "parent-canary",
+  });
+  assert.match(spoken.proto, /"forged": false/);
+  assert.match(spoken.proto, /"fd3": false/);
+  assert.equal(spoken.proto.includes('"pwned": true'), false);
+  assert.equal(spoken.proto.includes("parent-canary"), false);
 });
 
 test("the bridge child env does not receive model credentials", async () => {
@@ -552,14 +559,7 @@ test("the bridge child env does not receive model credentials", async () => {
   assert.equal(child.AZURE_OPENAI_API_KEY, undefined);
   assert.equal(child.AZURE_OPENAI_ENDPOINT, undefined);
   assert.equal(child.APPWORLD_ROOT, "/tmp/appworld-root");
-  const bridge = join(repoRoot(import.meta.url), "benchmarks/appworld/bridge.py");
-  const spoken = await speak(
-    bridge,
-    [{ id: 1, op: "env-check" }],
-    bridgeChildEnv(parent, "/tmp/appworld-root"),
-  );
-  assert.match(spoken.proto, /"azure_key": false/);
-  assert.match(spoken.proto, /"azure_endpoint": false/);
+  assert.equal(child.LOOPITER_BRIDGE_TEST, undefined);
 });
 
 test("a hung bridge is restarted and the episode is an infra error", async () => {
@@ -615,6 +615,114 @@ test("an aborted signal writes an incomplete report before any model call", asyn
   assert.equal(result.report.complete, false);
   assert.equal(result.report.stopped?.reason, "interrupted");
   assert.equal(model.calls.length, 0);
+});
+
+test("a scenario with an infrastructure error is not counted as passed", () => {
+  const report = armReport(
+    "baseline",
+    [
+      {
+        taskId: "normal_000",
+        scenarioId: "normal",
+        arm: "baseline",
+        split: "held-out",
+        success: true,
+        incomplete: false,
+        steps: 1,
+        inputTokens: 1,
+        outputTokens: 1,
+        cachedInputTokens: 0,
+        reasoningTokens: 0,
+        reused: false,
+        stopReason: "completed",
+        capReason: null,
+        error: null,
+        runId: "r",
+        candidateHash: "h",
+      },
+      {
+        taskId: "normal_001",
+        scenarioId: "normal",
+        arm: "baseline",
+        split: "held-out",
+        success: false,
+        incomplete: true,
+        steps: 1,
+        inputTokens: 1,
+        outputTokens: 1,
+        cachedInputTokens: 0,
+        reasoningTokens: 0,
+        reused: false,
+        stopReason: "error",
+        capReason: null,
+        error: "down",
+        runId: "r",
+        candidateHash: "h",
+      },
+    ],
+    null,
+    false,
+  );
+  assert.equal(report.scenarios, 0);
+  assert.equal(report.scenariosExcluded, 1);
+  assert.equal(report.scenarioGoalCompletion, null);
+});
+
+test("resume refuses a different configuration and keeps a finished gate", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-gate-resume-"));
+  const base = {
+    seed: 1,
+    arms: ["baseline", "playbook"] as const,
+    maxSteps: 1,
+    concurrency: 1,
+    demoTokenBudget: 100,
+    reportDir: directory,
+    reactPromptText: "baseline instructions",
+    prices: TEST_PRICES,
+    perCallTokens: 8_000,
+  };
+  const firstModel = bulletModel(true);
+  await runArms({ ...base, env: new FakeEnv(catalog()), model: firstModel });
+  const before = (await readEpisodes(join(directory, "episodes.jsonl"))).length;
+  await assert.rejects(
+    () => runArms({ ...base, env: new FakeEnv(catalog()), model: bulletModel(true), maxSteps: 2, resume: true }),
+    /configuration does not match/,
+  );
+  const second = bulletModel(true);
+  const resumed = await runArms({ ...base, env: new FakeEnv(catalog()), model: second, resume: true });
+  const after = (await readEpisodes(join(directory, "episodes.jsonl"))).length;
+  assert.equal(after, before);
+  assert.equal(second.calls.length, 0);
+  assert.equal(resumed.report.playbook?.state, "completed");
+  await writeFile(join(directory, "playbook-gate.json"), "{}\n");
+  const third = bulletModel(true);
+  const rerun = await runArms({ ...base, env: new FakeEnv(catalog()), model: third, resume: true });
+  const grown = (await readEpisodes(join(directory, "episodes.jsonl"))).length;
+  assert.ok(grown > before);
+  assert.ok(third.calls.length > 0);
+  assert.ok(rerun.report.spend.totalMicroUsd > 0);
+});
+
+test("sandbox profile denies the home directory and escapes paths", () => {
+  const home = "/Users/person";
+  const profile = sandboxProfile({
+    appworldRoot: `${home}/appworld`,
+    pythonRoots: ["/opt/homebrew/Cellar/python@3.12/3.12.1"],
+    bridgePath: `/tmp/bridge "quote".py`,
+    home,
+    tempDir: "/private/var/folders/xx",
+  });
+  assert.match(profile, /deny file-read\* file-write\* \(subpath "\/Users\/person"\)/);
+  assert.match(profile, /subpath "\/Users\/person\/\.ssh"/);
+  assert.match(profile, /subpath "\/Users\/person\/appworld"/);
+  assert.match(profile, /Cellar\/python@3\.12/);
+  assert.match(profile, /bridge \\"quote\\"\.py/);
+  assert.equal(sbplString('a"b\\c'), '"a\\"b\\\\c"');
+  assert.throws(
+    () => resolveSandbox({ platform: "linux", noSandbox: false, sandboxExec: false }),
+    /--no-sandbox/,
+  );
+  assert.equal(resolveSandbox({ platform: "darwin", noSandbox: false, sandboxExec: true }).enabled, true);
 });
 
 async function speak(

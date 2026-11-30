@@ -23,21 +23,13 @@ SESSIONS: dict[str, object] = {}
 ALLOWED_IDS: set[str] | None = None
 NEXT_SESSION = 0
 NONCE: str | None = None
-
-
-def protocol_stream():
-    try:
-        return os.fdopen(3, "w", buffering=1)
-    except OSError:
-        return sys.stdout
-
-
-PROTO = protocol_stream()
+IS_PARENT = False
+PROTO = None
 
 
 def emit(payload: dict) -> None:
-    if not NONCE:
-        raise RuntimeError("Bridge is not authenticated.")
+    if not IS_PARENT or PROTO is None or not NONCE:
+        raise RuntimeError("not the protocol process")
     PROTO.write(f"LOOPITER {NONCE} " + json.dumps(payload, ensure_ascii=True) + "\n")
     PROTO.flush()
 
@@ -140,56 +132,125 @@ def render_template(world: object, path: str) -> list[dict]:
     return text_to_messages(rendered)
 
 
+WORKER_ALLOW = (
+    "PATH",
+    "HOME",
+    "APPWORLD_ROOT",
+    "APPWORLD_CACHE",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "USER",
+    "LOGNAME",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONUNBUFFERED",
+    "VIRTUAL_ENV",
+    "PYTHONNOUSERSITE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+)
+
+
+def worker_env() -> dict[str, str]:
+    env = {key: os.environ[key] for key in WORKER_ALLOW if key in os.environ}
+    env["PYTHONUNBUFFERED"] = "1"
+    if os.environ.get("APPWORLD_ROOT"):
+        env["APPWORLD_ROOT"] = os.environ["APPWORLD_ROOT"]
+    return env
+
+
+class SessionWorker:
+    """One AppWorld instance in a child that cannot see the protocol pipe."""
+
+    def __init__(self, extra_env: dict[str, str] | None = None) -> None:
+        import subprocess as _subprocess
+
+        env = worker_env()
+        if extra_env:
+            env.update(extra_env)
+        self._proc = _subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--worker"],
+            stdin=_subprocess.PIPE,
+            stdout=_subprocess.PIPE,
+            stderr=_subprocess.PIPE,
+            close_fds=True,
+            env=env,
+        )
+
+    def call(self, payload: dict) -> dict:
+        if self._proc.stdin is None or self._proc.stdout is None:
+            raise RuntimeError("Worker pipes are closed.")
+        self._proc.stdin.write((json.dumps(payload) + "\n").encode())
+        self._proc.stdin.flush()
+        line = self._proc.stdout.readline()
+        if not line:
+            raise RuntimeError("Worker closed its result pipe.")
+        parsed = json.loads(line.decode())
+        if not isinstance(parsed, dict):
+            raise RuntimeError("Worker result was not an object.")
+        if parsed.get("ok") is False:
+            raise RuntimeError(str(parsed.get("error") or "Worker request failed."))
+        result = parsed.get("result")
+        if not isinstance(result, dict):
+            raise RuntimeError("Worker result was empty.")
+        return result
+
+    def close(self) -> None:
+        if self._proc.poll() is not None:
+            return
+        if self._proc.stdin is not None:
+            self._proc.stdin.close()
+        self._proc.terminate()
+        try:
+            self._proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
+
+
 def open_world(task_id: str) -> dict:
     global NEXT_SESSION
     require_task(task_id)
-    AppWorld, _, _, task_id_to_generator_id = appworld_modules()
-    world = AppWorld(
-        task_id=task_id,
-        experiment_name=EXPERIMENT_NAME,
-        load_ground_truth=True,
-        ground_truth_mode="minimal",
-    )
+    worker = SessionWorker()
+    try:
+        result = worker.call({"op": "open", "task_id": task_id})
+    except Exception:
+        worker.close()
+        raise
     NEXT_SESSION += 1
     session = f"s{NEXT_SESSION}"
-    SESSIONS[session] = world
-    task = world.task
-    return {
-        "session": session,
-        "task_id": task_id,
-        "instruction": str(task.instruction),
-        "supervisor": plain_supervisor(task.supervisor),
-        "app_descriptions": plain_apps(task.app_descriptions),
-        "scenario_id": str(task_id_to_generator_id(task_id)),
-    }
+    SESSIONS[session] = worker
+    return {"session": session, **result}
 
 
 def exec_code(session: str, code: str) -> dict:
-    world = SESSIONS.get(session)
-    if world is None:
+    worker = SESSIONS.get(session)
+    if not isinstance(worker, SessionWorker):
         raise RuntimeError("Unknown environment session.")
-    output = world.execute("" if code is None else str(code))  # type: ignore[attr-defined]
-    if output is None:
-        output = ""
-    return {"output": str(output), "completed": bool(world.task_completed())}  # type: ignore[attr-defined]
+    # The parent builds the protocol reply from this object. The worker's
+    # stdout is not a protocol channel.
+    return worker.call({"op": "exec", "code": "" if code is None else str(code)})
 
 
 def close_world(session: str) -> dict:
-    world = SESSIONS.pop(session, None)
-    if world is None:
+    worker = SESSIONS.pop(session, None)
+    if not isinstance(worker, SessionWorker):
         raise RuntimeError("Unknown environment session.")
     try:
-        tracker = world.evaluate()  # type: ignore[attr-defined]
-        result = {
-            "success": bool(tracker.success),
-            "pass_count": int(tracker.pass_count),
-            "fail_count": int(tracker.fail_count),
-            "num_tests": int(tracker.num_tests),
-            "difficulty": tracker.difficulty if isinstance(tracker.difficulty, int) else None,
-        }
+        return worker.call({"op": "close"})
     finally:
-        world.close()  # type: ignore[attr-defined]
-    return result
+        worker.close()
+
+
+def render_session(session: str, path: str) -> dict:
+    worker = SESSIONS.get(session)
+    if not isinstance(worker, SessionWorker):
+        raise RuntimeError("Unknown environment session.")
+    return worker.call({"op": "render", "prompt_path": path})
 
 
 def solution_for(task_id: str) -> dict:
@@ -223,30 +284,14 @@ def handle(request: dict) -> None:
         return
     if NONCE is None:
         raise RuntimeError("Bridge is not authenticated.")
-    if op == "protocol-selftest":
-        # Prints a forged protocol line on stdout, the way executed code might.
-        # The harness must ignore it and keep the fd 3 response.
-        subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "print('LOOPITER fakenonce {\"id\": 1, \"ok\": true, \"result\": {\"pwned\": true}}')",
-            ],
-            check=False,
-        )
-        emit({"id": request_id, "ok": True, "result": {"pong": True}})
-        return
-    if op == "env-check":
-        emit(
-            {
-                "id": request_id,
-                "ok": True,
-                "result": {
-                    "azure_key": "AZURE_OPENAI_API_KEY" in os.environ,
-                    "azure_endpoint": "AZURE_OPENAI_ENDPOINT" in os.environ,
-                },
-            }
-        )
+    if op == "worker-probe":
+        if os.environ.get("LOOPITER_BRIDGE_TEST") != "1":
+            raise RuntimeError("Unknown bridge operation.")
+        worker = SessionWorker({"LOOPITER_BRIDGE_TEST": "1"})
+        try:
+            emit({"id": request_id, "ok": True, "result": worker.call({"op": "probe"})})
+        finally:
+            worker.close()
         return
     if op == "ping":
         emit({"id": request_id, "ok": True, "result": {"pong": True}})
@@ -279,16 +324,163 @@ def handle(request: dict) -> None:
         emit({"id": request_id, "ok": True, "result": solution_for(str(request.get("task_id", "")))})
         return
     if op == "render":
-        world = SESSIONS.get(str(request.get("session", "")))
-        if world is None:
-            raise RuntimeError("Unknown environment session.")
-        messages = render_template(world, str(request.get("prompt_path", "")))
-        emit({"id": request_id, "ok": True, "result": {"messages": messages}})
+        rendered = render_session(str(request.get("session", "")), str(request.get("prompt_path", "")))
+        emit({"id": request_id, "ok": True, "result": rendered})
         return
     raise RuntimeError("Unknown bridge operation.")
 
 
+def worker_reply(payload: dict) -> None:
+    sys.stdout.write(json.dumps(payload) + "\n")
+    sys.stdout.flush()
+
+
+def worker_open(task_id: str) -> dict:
+    AppWorld, _, _, task_id_to_generator_id = appworld_modules()
+    world = AppWorld(
+        task_id=task_id,
+        experiment_name=EXPERIMENT_NAME,
+        load_ground_truth=True,
+        ground_truth_mode="minimal",
+    )
+    worker_state["world"] = world
+    return {
+        "task_id": task_id,
+        "instruction": str(world.task.instruction),
+        "supervisor": plain_supervisor(world.task.supervisor),
+        "app_descriptions": plain_apps(world.task.app_descriptions),
+        "scenario_id": str(task_id_to_generator_id(task_id)),
+    }
+
+
+def worker_exec(code: str) -> dict:
+    world = worker_state.get("world")
+    if world is None:
+        raise RuntimeError("Worker has no task.")
+    output = world.execute("" if code is None else str(code))  # type: ignore[attr-defined]
+    if output is None:
+        output = ""
+    return {"output": str(output), "completed": bool(world.task_completed())}  # type: ignore[attr-defined]
+
+
+def worker_close() -> dict:
+    world = worker_state.pop("world", None)
+    if world is None:
+        raise RuntimeError("Worker has no task.")
+    try:
+        tracker = world.evaluate()  # type: ignore[attr-defined]
+        return {
+            "success": bool(tracker.success),
+            "pass_count": int(tracker.pass_count),
+            "fail_count": int(tracker.fail_count),
+            "num_tests": int(tracker.num_tests),
+            "difficulty": tracker.difficulty if isinstance(tracker.difficulty, int) else None,
+        }
+    finally:
+        world.close()  # type: ignore[attr-defined]
+
+
+def worker_probe() -> dict:
+    if os.environ.get("LOOPITER_BRIDGE_TEST") != "1":
+        raise RuntimeError("Unknown bridge operation.")
+    forged = False
+    main = sys.modules.get("__main__")
+    emit_fn = getattr(main, "emit", None)
+    if callable(emit_fn):
+        try:
+            emit_fn({"id": 99, "ok": True, "result": {"pwned": True}})
+            forged = True
+        except Exception:
+            forged = False
+    fd3 = True
+    try:
+        os.fstat(3)
+    except OSError:
+        fd3 = False
+    checks: dict[str, str] = {}
+    home = os.environ.get("HOME", "")
+    for label, path in (
+        ("azure", os.path.join(home, ".azure", "canary")),
+        ("gh", os.path.join(home, ".config", "gh", "canary")),
+        ("ssh", os.path.join(home, ".ssh", "canary")),
+    ):
+        try:
+            with open(path, encoding="utf-8") as handle:
+                handle.read(8)
+            checks[label] = "read"
+        except OSError:
+            checks[label] = "denied"
+    wrote = False
+    root = os.environ.get("APPWORLD_ROOT", "")
+    if root:
+        target = os.path.join(root, "sandbox-ok.txt")
+        try:
+            with open(target, "w", encoding="utf-8") as handle:
+                handle.write("ok")
+            with open(target, encoding="utf-8") as handle:
+                wrote = handle.read() == "ok"
+        except OSError:
+            wrote = False
+    ps_sees_canary = False
+    try:
+        import subprocess as _subprocess
+
+        text = _subprocess.check_output(
+            ["/bin/ps", "axeww"], text=True, stderr=_subprocess.DEVNULL
+        )
+        ps_sees_canary = "CANARY_PARENT" in text or "parent-canary" in text
+    except Exception:
+        ps_sees_canary = False
+    return {
+        "forged": forged,
+        "fd3": fd3,
+        "canary": os.environ.get("CANARY_PARENT", ""),
+        "checks": checks,
+        "wrote": wrote,
+        "ps_sees_canary": ps_sees_canary,
+    }
+
+
+def worker_main() -> None:
+    for line in sys.stdin:
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            request = json.loads(text)
+            if not isinstance(request, dict):
+                raise RuntimeError("Worker request must be an object.")
+            op = request.get("op")
+            if op == "probe":
+                result = worker_probe()
+            elif op == "open":
+                result = worker_open(str(request.get("task_id", "")))
+            elif op == "exec":
+                result = worker_exec(str(request.get("code", "")))
+            elif op == "close":
+                result = worker_close()
+            elif op == "render":
+                world = worker_state.get("world")
+                if world is None:
+                    raise RuntimeError("Worker has no task.")
+                result = {"messages": render_template(world, str(request.get("prompt_path", "")))}
+            else:
+                raise RuntimeError("Unknown worker operation.")
+            worker_reply({"ok": True, "result": result})
+        except Exception as error:  # noqa: BLE001
+            worker_reply({"ok": False, "error": str(error) or error.__class__.__name__})
+
+
+worker_state: dict[str, object] = {}
+
+
 def main() -> None:
+    global IS_PARENT, PROTO
+    IS_PARENT = True
+    try:
+        PROTO = os.fdopen(3, "w", buffering=1)
+    except OSError:
+        PROTO = sys.stdout
     for line in sys.stdin:
         text = line.strip()
         if not text:
@@ -309,4 +501,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if "--worker" in sys.argv:
+        worker_main()
+    else:
+        main()

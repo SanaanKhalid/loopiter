@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { minimumDecisiveFloor } from "../../src/acceptance-gate.js";
 import type {
   AutonomyPolicy,
@@ -29,6 +30,10 @@ import type { EnvClient } from "./env.js";
 import { appendSystem, playbookBlock, type ChatMessage, type TaskView } from "./messages.js";
 import { CapStop, type ChatModel, type ModelCallContext } from "./model.js";
 import { runEpisode, type EpisodeResult, type EpisodeSplit } from "./react.js";
+
+function sha256Text(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
 
 const TERMINAL = new Set([
   "completed",
@@ -292,6 +297,7 @@ export async function runPlaybookGate(input: {
             model: input.model,
             taskId,
             runId: input.runId ?? "",
+            candidateHash: sha256Text("playbook-rollout"),
             arm: "playbook",
             split: "train",
             maxSteps: input.maxSteps,
@@ -347,6 +353,7 @@ export async function runPlaybookGate(input: {
               model: input.model,
               taskId,
               runId: input.runId ?? "",
+              candidateHash: sha256Text("baseline"),
               arm: "baseline",
               split: batch.partition,
               maxSteps: input.maxSteps,
@@ -368,6 +375,7 @@ export async function runPlaybookGate(input: {
             model: input.model,
             taskId,
             runId: input.runId ?? "",
+            candidateHash: sha256Text(JSON.stringify(bullets)),
             arm: "playbook",
             split: batch.partition,
             maxSteps: input.maxSteps,
@@ -457,6 +465,7 @@ async function scoreTask(
     messagesFor: (task: TaskView & { sessionId: string }) => ChatMessage[] | Promise<ChatMessage[]>;
     context?: ModelCallContext;
     runId?: string;
+    candidateHash?: string;
   },
   episodes: EpisodeResult[],
   halted: { cap: boolean; capReason: CapStop["reason"] },
