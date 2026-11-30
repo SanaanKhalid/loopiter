@@ -124,6 +124,7 @@ test(
         canary: string;
         checks: Record<string, string>;
         writes: Record<string, string>;
+        write_errors?: Record<string, string>;
         wrote: boolean;
         procargs: string;
         ps_sees_canary: boolean;
@@ -140,7 +141,14 @@ test(
     assert.equal(parsed.result.writes.site, "denied");
     assert.equal(parsed.result.writes.bridge, "denied");
     assert.equal(parsed.result.writes.ground_truth, "denied");
-    assert.equal(parsed.result.writes.output, "wrote", JSON.stringify(parsed.result));
+    assert.equal(
+      parsed.result.writes.output,
+      "wrote",
+      `${JSON.stringify(parsed.result.write_errors)}\n${profile
+        .split("\n")
+        .filter((line) => /file-write|folders|outputs|procargs/.test(line))
+        .join("\n")}`,
+    );
     assert.equal(parsed.result.wrote, true);
     assert.equal(parsed.result.procargs, "denied");
     assert.equal(parsed.result.ps_sees_canary, false);

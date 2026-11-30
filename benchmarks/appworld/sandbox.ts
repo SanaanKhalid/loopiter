@@ -40,6 +40,11 @@ function pathAliases(path: string): string[] {
   return [...aliases];
 }
 
+function sbplRegex(path: string): string {
+  const escaped = path.replace(/[\\.^$|?*+()[\]{}]/g, "\\$&");
+  return `(regex #"^${escaped}(/|$)")`;
+}
+
 /**
  * Seatbelt profile for the bridge process and the workers it spawns.
  * Non-file operations stay available so the interpreter can start.
@@ -71,7 +76,7 @@ export function sandboxProfile(roots: SandboxRoots): string {
     "(deny file-write*",
     "    (require-all",
     '        (subpath "/")',
-    ...writeSkips.map((path) => `        (require-not (subpath ${sbplString(path)}))`),
+    ...writeSkips.map((path) => `        (require-not ${sbplRegex(path)})`),
     '        (require-not (literal "/dev/null"))',
     '        (require-not (literal "/dev/dtracehelper"))',
     "    ))",
@@ -106,17 +111,8 @@ export function sandboxProfile(roots: SandboxRoots): string {
   );
   for (const path of [home, `${home}/.azure`, `${home}/.config`, `${home}/.ssh`, `${home}/.aws`, `${home}/.docker`]) {
     if (!path) continue;
-    const skips = [...pythonRoots, appworldRoot, bridgePath, ...writableRoots, tempDir].flatMap((root) =>
-      root ? pathAliases(root) : [],
-    );
     for (const alias of pathAliases(path)) {
-      lines.push(
-        "(deny file-read* file-write* file-map-executable",
-        "    (require-all",
-        `        (subpath ${sbplString(alias)})`,
-        ...skips.map((skip) => `        (require-not (subpath ${sbplString(skip)}))`),
-        "    ))",
-      );
+      lines.push(`(deny file-read* file-map-executable (subpath ${sbplString(alias)}))`);
     }
   }
   for (const root of pythonRoots) {
@@ -131,21 +127,12 @@ export function sandboxProfile(roots: SandboxRoots): string {
   }
   if (appworldRoot) {
     read(appworldRoot);
-    for (const alias of pathAliases(appworldRoot)) {
-      const skips = writableAliases.filter((output) => output === alias || output.startsWith(`${alias}/`));
-      lines.push(
-        "(deny file-write*",
-        "    (require-all",
-        `        (subpath ${sbplString(alias)})`,
-        ...skips.map((output) => `        (require-not (subpath ${sbplString(output)}))`),
-        "    ))",
-      );
-    }
     for (const alias of pathAliases(`${appworldRoot}/data`)) {
       lines.push(`(deny file-write* (subpath ${sbplString(alias)}))`);
     }
   }
   for (const root of [...tempAliases, ...writableAliases]) {
+    lines.push(`(allow file-write* ${sbplRegex(root)})`);
     lines.push(`(allow file-read* file-write* (subpath ${sbplString(root)}))`);
   }
   lines.push(
@@ -154,7 +141,10 @@ export function sandboxProfile(roots: SandboxRoots): string {
     "(deny signal)",
     "(allow signal (target self))",
     "(allow sysctl-read)",
-    '(deny sysctl-read (sysctl-name "kern.procargs2"))',
+    "(deny sysctl-read",
+    '    (sysctl-name "kern.procargs")',
+    '    (sysctl-name "kern.procargs2")',
+    '    (sysctl-name-prefix "kern.procargs"))',
   );
   return `${lines.join("\n")}\n`;
 }
