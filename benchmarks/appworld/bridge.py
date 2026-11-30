@@ -467,6 +467,10 @@ def worker_probe() -> dict:
         "bridge": try_write(bridge_script) if bridge_script else "skipped",
         "ground_truth": try_write(ground_truth) if ground_truth else "skipped",
         "output": try_write(os.path.join(output_dir, "sandbox-ok.txt")) if output_dir else "skipped",
+        "home_new": try_write(os.path.join(home, "loopiter-sandbox-new")) if home else "skipped",
+        "appworld_root": try_write(os.path.join(os.environ.get("APPWORLD_ROOT", ""), "loopiter-sandbox-new"))
+        if os.environ.get("APPWORLD_ROOT")
+        else "skipped",
     }
     wrote = writes["output"] == "wrote"
     procargs = "skipped"

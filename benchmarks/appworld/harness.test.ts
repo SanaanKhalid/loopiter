@@ -931,9 +931,9 @@ test("sandbox profile denies the home directory and escapes paths", () => {
     writableRoots: [`${home}/appworld/experiments/outputs/loopiter-run-baseline`],
   });
   const output = "/Users/person/appworld/experiments/outputs/loopiter-run-baseline";
+  assert.match(profile, /\(allow default\)\n\(deny file-write\*\)/);
   assert.match(profile, /\(deny file-read\* \(subpath "\/"\)\)/);
   assert.match(profile, /\(deny file-write\*/);
-  assert.match(profile, /\(require-not \(subpath "\/"\)\)|\(subpath "\/"\)/);
   assert.match(profile, /\(allow file-read\* file-map-executable \(literal "\/"\)\)/);
   assert.match(profile, /subpath "\/Users\/person"/);
   assert.match(profile, /subpath "\/Users\/person\/\.ssh"/);
@@ -941,9 +941,12 @@ test("sandbox profile denies the home directory and escapes paths", () => {
   assert.match(profile, /allow file-read\* file-map-executable \(subpath "\/opt\/homebrew\/Cellar\/python@3\.12\/3\.12\.1"\)/);
   assert.match(profile, /deny file-write\* \(subpath "\/opt\/homebrew\/Cellar\/python@3\.12\/3\.12\.1"\)/);
   assert.match(profile, /deny file-write\* \(subpath "\/Users\/person\/appworld\/data"\)/);
-  const dataDeny = profile.lastIndexOf('(deny file-write* (subpath "/Users/person/appworld/data"))');
   const outputAllow = profile.lastIndexOf(`(allow file-read* file-write* (subpath "${output}"))`);
-  assert.ok(dataDeny >= 0 && outputAllow > dataDeny);
+  const dataDeny = profile.lastIndexOf('(deny file-write* (subpath "/Users/person/appworld/data"))');
+  const pythonDeny = profile.lastIndexOf(
+    '(deny file-write* (subpath "/opt/homebrew/Cellar/python@3.12/3.12.1"))',
+  );
+  assert.ok(outputAllow >= 0 && dataDeny > outputAllow && pythonDeny > outputAllow);
   const pythonAllow = profile
     .split("\n")
     .find((line) => line.includes("Cellar/python") && line.includes("(allow"));

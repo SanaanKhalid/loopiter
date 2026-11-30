@@ -141,6 +141,8 @@ test(
     assert.equal(parsed.result.writes.site, "denied");
     assert.equal(parsed.result.writes.bridge, "denied");
     assert.equal(parsed.result.writes.ground_truth, "denied");
+    assert.equal(parsed.result.writes.home_new, "denied");
+    assert.equal(parsed.result.writes.appworld_root, "denied");
     assert.equal(
       parsed.result.writes.output,
       "wrote",
