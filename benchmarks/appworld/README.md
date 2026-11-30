@@ -25,7 +25,7 @@ The baseline arm loads AppWorld's ReAct instructions at runtime from the install
 1. `baseline`. The official ReAct prompt, up to `--max-steps`. The model writes a Python block, the bridge executes it, and the observation goes back on the next turn.
 2. `strong`. A hand-written prompt: read API docs through `apis`, take credentials from the supervisor app, paginate list calls, and finish with `complete_task`.
 3. `icl`. The baseline prompt plus train ground-truth solutions, packed until `--demo-token-budget`. Solutions are loaded only for train ids.
-4. `playbook`. One controller cycle. Propose runs the baseline agent on the train optimization ids, then a reflector and a curator. The candidate is a JSON list of bullets stored as text. It is not subject to the shared prompt cap. The controller gates it on the dev split. Held-out reuses the baseline result only when the served candidate is the baseline itself.
+4. `playbook`. One controller cycle. Propose runs the baseline agent on the train optimization ids, then a reflector and a curator. The candidate is a JSON list of bullets stored as text. It is not subject to the shared prompt cap. The controller gates it on the dev split. Held-out reuses the baseline result only when the served candidate is the baseline itself. The report directory keeps `playbook-candidate.json` and `playbook-decision.json` beside `report.json`, and the report names those files. They record the proposed bullets, the reflector and curator text, and the gate decision. Resume leaves the files in place.
 5. `gepa`. Named extension point. Selecting it stops the process. It is not implemented.
 
 ## Splits

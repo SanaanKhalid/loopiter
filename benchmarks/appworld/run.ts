@@ -15,6 +15,7 @@ import {
   DEFAULT_DEPLOYMENT,
   DEFAULT_MAX_STEPS,
   DEFAULT_SEED,
+  assertExperimentNamesStable,
   experimentName,
   assertImplementedArm,
   type AllowedSplit,
@@ -52,6 +53,8 @@ import {
   episodeKey,
   queueEpisode,
   readEpisodes,
+  readPlaybookEvidence,
+  writePlaybookEvidence,
   writeReport,
   type AppWorldReport,
 } from "./report.js";
@@ -106,6 +109,8 @@ export interface RunResult {
 export async function runArms(options: RunOptions): Promise<RunResult> {
   if (!options.arms.includes("baseline"))
     throw new Error("The baseline arm is required.");
+  const runId = options.runId ?? randomBytes(8).toString("hex");
+  assertExperimentNamesStable(runId, options.arms);
   const splits = {
     train: await options.env.split("train"),
     dev: await options.env.split("dev"),
@@ -148,10 +153,10 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
     if (row.arm === "playbook" && !savedGate?.complete) continue;
     done.set(episodeKey(row), row);
   }
-  const runId = options.runId ?? randomBytes(8).toString("hex");
   const heldOut = new Map<ArmName, EpisodeResult[]>();
   const finishedArms = new Set<ArmName>();
   let playbook: PlaybookGate | null = null;
+  let evidenceFiles: { candidate: string; decision: string } | null = savedGate?.evidence ?? null;
   let stopped = false;
   let stopReason = "";
   const spend = emptySpend();
@@ -181,6 +186,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
             reason: playbook.reason,
             servedBaseline: playbook.servedBaseline,
             bulletCount: playbook.bullets.length,
+            evidence: evidenceFiles,
           }
         : null,
       spend,
@@ -240,35 +246,48 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
           servedBaseline: savedGate.servedBaseline,
           episodes: [],
           stopped: false,
+          evidence: (await readPlaybookEvidence(options.reportDir)) ?? {
+            candidate: { bullets: savedGate.bullets, reflector: "", curator: "" },
+            decision: {
+              state: savedGate.state,
+              reason: savedGate.reason,
+              servedBaseline: savedGate.servedBaseline,
+              required: null,
+              validation: null,
+              audit: null,
+            },
+          },
         };
-      } else
-      playbook = await runPlaybookGate({
-        env: options.env,
-        model: options.model,
-        ids: {
-          optimization: plan.optimization,
-          validation: plan.validation,
-          audit: plan.audit,
-        },
-        maxSteps: options.maxSteps,
-        concurrency: options.concurrency,
-        baselineMessages,
-        perCallTokens: options.perCallTokens ?? 500_000,
-        ...(options.stepTimeoutMs === undefined ? {} : { stepTimeoutMs: options.stepTimeoutMs }),
-        ...(options.signal ? { signal: options.signal } : {}),
-        runId,
-        onEpisode: async (episode) => {
-          addSpend(spend, episode, options.prices);
-          await queueEpisode(jsonlPath, episode);
-          await publish(false);
-        },
-      });
+      } else {
+        playbook = await runPlaybookGate({
+          env: options.env,
+          model: options.model,
+          ids: {
+            optimization: plan.optimization,
+            validation: plan.validation,
+            audit: plan.audit,
+          },
+          maxSteps: options.maxSteps,
+          concurrency: options.concurrency,
+          baselineMessages,
+          perCallTokens: options.perCallTokens ?? 500_000,
+          ...(options.stepTimeoutMs === undefined ? {} : { stepTimeoutMs: options.stepTimeoutMs }),
+          ...(options.signal ? { signal: options.signal } : {}),
+          runId,
+          onEpisode: async (episode) => {
+            addSpend(spend, episode, options.prices);
+            await queueEpisode(jsonlPath, episode);
+            await publish(false);
+          },
+        });
+        evidenceFiles = await writePlaybookEvidence(options.reportDir, playbook.evidence);
+      }
       const gateSettled =
         playbook.state === "completed" ||
         playbook.state === "no_improvement" ||
         playbook.state === "waiting_for_evidence";
       if (!savedGate && gateSettled && !playbook.stopped)
-        await writeSavedGate(gatePath, savedGateFrom(playbook, runId));
+        await writeSavedGate(gatePath, savedGateFrom(playbook, runId, evidenceFiles));
       if (playbook.stopped || !gateSettled) {
         stopped = true;
         stopReason = playbook.reason;
@@ -588,6 +607,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
     if (sandbox.warning) console.error(sandbox.warning);
     const runId = randomBytes(8).toString("hex");
     const outputArms = [...new Set<ArmName>([...arms, "baseline"])];
+    assertExperimentNamesStable(runId, outputArms);
     const writableRoots = outputArms.map((arm) =>
       join(root, "experiments", "outputs", experimentName(runId, arm)),
     );

@@ -28,6 +28,7 @@ export interface SavedGate {
   candidateHash: string;
   servedBaseline: boolean;
   runId: string;
+  evidence: { candidate: string; decision: string } | null;
 }
 
 export function sha256Text(value: string): string {
@@ -97,7 +98,11 @@ export async function writeSavedGate(path: string, gate: SavedGate): Promise<voi
   await rename(temporary, path);
 }
 
-export function savedGateFrom(gate: PlaybookGate, runId: string): SavedGate {
+export function savedGateFrom(
+  gate: PlaybookGate,
+  runId: string,
+  evidence: { candidate: string; decision: string } | null,
+): SavedGate {
   const bullets = gate.servedBaseline ? [] : gate.bullets;
   return {
     complete: true,
@@ -107,5 +112,6 @@ export function savedGateFrom(gate: PlaybookGate, runId: string): SavedGate {
     candidateHash: sha256Text(JSON.stringify(bullets)),
     servedBaseline: gate.servedBaseline,
     runId,
+    evidence,
   };
 }

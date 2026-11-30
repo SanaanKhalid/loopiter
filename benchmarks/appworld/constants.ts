@@ -48,6 +48,27 @@ export function experimentName(runId: string, arm: string): string {
   return (cleaned || EXPERIMENT_NAME).slice(0, 120);
 }
 
+/** Same rules as bridge.py sanitize_experiment_name. */
+export function sanitizeExperimentName(raw: string): string {
+  const cleaned = (raw || "")
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/-{2,}/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return (cleaned || EXPERIMENT_NAME).slice(0, 120);
+}
+
+/** Refuse a run id whose output directory name would change in the bridge. */
+export function assertExperimentNamesStable(runId: string, arms: readonly string[]): void {
+  for (const arm of arms) {
+    const name = experimentName(runId, arm);
+    if (sanitizeExperimentName(name) !== name) {
+      throw new Error(
+        `Run id ${JSON.stringify(runId)} does not keep a stable output directory name for ${arm}.`,
+      );
+    }
+  }
+}
+
 export function assertAllowedSplit(name: string): asserts name is AllowedSplit {
   if (name === FORBIDDEN_SPLIT)
     throw new Error("The challenge split is not available to this harness.");
