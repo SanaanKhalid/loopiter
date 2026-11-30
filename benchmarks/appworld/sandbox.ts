@@ -25,6 +25,13 @@ export function sandboxProfile(roots: SandboxRoots): string {
   const lines = [
     "(version 1)",
     "(deny default)",
+    "; Inherited pipes have no path. Without this, the interpreter cannot read or write stdio.",
+    "(allow file-read* file-write* file-ioctl",
+    "    (vnode-type PIPE)",
+    "    (vnode-type SOCKET)",
+    "    (vnode-type CHARACTER-DEVICE)",
+    ")",
+    "(allow system-fcntl)",
     "(allow file-read* file-map-executable",
     '    (subpath "/usr")',
     '    (subpath "/bin")',

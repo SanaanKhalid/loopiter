@@ -26,9 +26,12 @@ test(
     const bridge = join(repoRoot(import.meta.url), "benchmarks/appworld/bridge.py");
     const python = process.env.APPWORLD_PYTHON || "python3";
     process.env.CANARY_PARENT = "parent-canary";
+    const pythonRoots = resolvePythonRoots(python);
+    const binary = pythonRoots[0];
+    if (!binary) throw new Error("Python executable was not resolved.");
     const profile = sandboxProfile({
       appworldRoot: appworld,
-      pythonRoots: resolvePythonRoots(python),
+      pythonRoots,
       bridgePath: bridge,
       home,
       tempDir: tmpdir(),
@@ -37,7 +40,7 @@ test(
     await writeFile(profilePath, profile);
     const child = spawn(
       "/usr/bin/sandbox-exec",
-      ["-f", profilePath, "--", python, bridge, "--worker"],
+      ["-f", profilePath, "--", binary, bridge, "--worker"],
       {
         stdio: ["pipe", "pipe", "pipe"],
         env: {
@@ -68,10 +71,10 @@ test(
     });
     child.stdin?.write(`${JSON.stringify({ op: "probe" })}\n`);
     child.stdin?.end();
-    const status = await new Promise<number>((resolve) => {
-      child.once("exit", (code) => resolve(code ?? 1));
+    const status = await new Promise<{ code: number; signal: NodeJS.Signals | null }>((resolve) => {
+      child.once("exit", (code, signal) => resolve({ code: code ?? 1, signal }));
     });
-    assert.equal(status, 0, `${stdout}\n${stderr}`);
+    assert.equal(status.code, 0, `signal=${status.signal ?? ""}\n${stdout}\n${stderr}`);
     const parsed = JSON.parse(stdout.trim()) as {
       ok: boolean;
       result: {
