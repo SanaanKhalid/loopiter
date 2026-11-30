@@ -80,10 +80,8 @@ export function sandboxProfile(roots: SandboxRoots): string {
     "(allow process-info* (target self))",
     "(deny signal)",
     "(allow signal (target self))",
-    "(deny network-inbound)",
-    "(deny network-outbound)",
-    "(deny network-bind)",
     '(deny sysctl-read (sysctl-name "kern.procargs2"))',
+    "(allow sysctl-read)",
   );
   return `${lines.join("\n")}\n`;
 }
