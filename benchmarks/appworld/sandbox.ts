@@ -86,6 +86,7 @@ export function sandboxProfile(roots: SandboxRoots): string {
     "(allow default)",
     '(deny file-read* (subpath "/"))',
     '(allow file-read* file-map-executable (literal "/"))',
+    '(allow file-read-metadata file-test-existence (subpath "/"))',
   ];
   const denyWrite = (path: string) => {
     if (!path || writeAllowed.has(path)) return;
