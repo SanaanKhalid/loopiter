@@ -140,7 +140,7 @@ test(
     assert.equal(parsed.result.writes.site, "denied");
     assert.equal(parsed.result.writes.bridge, "denied");
     assert.equal(parsed.result.writes.ground_truth, "denied");
-    assert.equal(parsed.result.writes.output, "wrote");
+    assert.equal(parsed.result.writes.output, "wrote", JSON.stringify(parsed.result));
     assert.equal(parsed.result.wrote, true);
     assert.equal(parsed.result.procargs, "denied");
     assert.equal(parsed.result.ps_sees_canary, false);

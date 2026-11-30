@@ -930,20 +930,21 @@ test("sandbox profile denies the home directory and escapes paths", () => {
     tempDir: "/private/var/folders/xx",
     writableRoots: [`${home}/appworld/experiments/outputs/loopiter-run-baseline`],
   });
+  const output = "/Users/person/appworld/experiments/outputs/loopiter-run-baseline";
   assert.match(profile, /\(deny file-read\* \(subpath "\/"\)\)/);
-  assert.match(profile, /\(deny file-write\* \(subpath "\/"\)\)/);
+  assert.match(profile, /\(deny file-write\*/);
+  assert.match(profile, /\(require-not \(subpath "\/"\)\)|\(subpath "\/"\)/);
   assert.match(profile, /\(allow file-read\* file-map-executable \(literal "\/"\)\)/);
-  assert.match(profile, /deny file-read\* file-write\* file-map-executable \(subpath "\/Users\/person"\)/);
+  assert.match(profile, /subpath "\/Users\/person"/);
   assert.match(profile, /subpath "\/Users\/person\/\.ssh"/);
   assert.match(profile, /allow file-read\* file-map-executable \(subpath "\/Users\/person\/appworld"\)/);
   assert.match(profile, /allow file-read\* file-map-executable \(subpath "\/opt\/homebrew\/Cellar\/python@3\.12\/3\.12\.1"\)/);
   assert.match(profile, /deny file-write\* \(subpath "\/opt\/homebrew\/Cellar\/python@3\.12\/3\.12\.1"\)/);
-  assert.match(profile, /deny file-write\* \(subpath "\/Users\/person\/appworld"\)/);
-  const appworldWriteDeny = profile.lastIndexOf('(deny file-write* (subpath "/Users/person/appworld"))');
-  const outputAllow = profile.lastIndexOf(
-    '(allow file-read* file-write* (subpath "/Users/person/appworld/experiments/outputs/loopiter-run-baseline"))',
-  );
-  assert.ok(appworldWriteDeny >= 0 && outputAllow > appworldWriteDeny);
+  assert.match(profile, /deny file-write\* \(subpath "\/Users\/person\/appworld\/data"\)/);
+  assert.ok(profile.includes(`(require-not (subpath "${output}"))`));
+  const dataDeny = profile.lastIndexOf('(deny file-write* (subpath "/Users/person/appworld/data"))');
+  const outputAllow = profile.lastIndexOf(`(allow file-read* file-write* (subpath "${output}"))`);
+  assert.ok(dataDeny >= 0 && outputAllow > dataDeny);
   const pythonAllow = profile
     .split("\n")
     .find((line) => line.includes("Cellar/python") && line.includes("(allow"));

@@ -27,6 +27,19 @@ function canonicalPath(path: string): string {
   }
 }
 
+/** Both the symlink path and the path the kernel opens. */
+function pathAliases(path: string): string[] {
+  const canonical = canonicalPath(path);
+  const aliases = new Set<string>();
+  for (const value of [path, canonical]) {
+    if (!value) continue;
+    aliases.add(value);
+    if (value.startsWith("/private/")) aliases.add(value.slice("/private".length));
+    else if (/^\/(var|tmp|etc)(\/|$)/.test(value)) aliases.add(`/private${value}`);
+  }
+  return [...aliases];
+}
+
 /**
  * Seatbelt profile for the bridge process and the workers it spawns.
  * Non-file operations stay available so the interpreter can start.
@@ -48,16 +61,27 @@ export function sandboxProfile(roots: SandboxRoots): string {
   const writableRoots = [
     ...new Set((roots.writableRoots ?? []).filter((root) => root.length > 0).map(canonicalPath)),
   ];
+  const writableAliases = writableRoots.flatMap(pathAliases);
+  const tempAliases = tempDir ? pathAliases(tempDir) : [];
+  const writeSkips = [...tempAliases, ...writableAliases];
   const lines = [
     "(version 1)",
     "(allow default)",
     '(deny file-read* (subpath "/"))',
-    '(deny file-write* (subpath "/"))',
+    "(deny file-write*",
+    "    (require-all",
+    '        (subpath "/")',
+    ...writeSkips.map((path) => `        (require-not (subpath ${sbplString(path)}))`),
+    '        (require-not (literal "/dev/null"))',
+    '        (require-not (literal "/dev/dtracehelper"))',
+    "    ))",
     '(allow file-read* file-map-executable (literal "/"))',
   ];
   const read = (path: string, literal = false) => {
     const filter = literal ? "literal" : "subpath";
-    lines.push(`(allow file-read* file-map-executable (${filter} ${sbplString(path)}))`);
+    for (const alias of literal ? [canonicalPath(path)] : pathAliases(path)) {
+      lines.push(`(allow file-read* file-map-executable (${filter} ${sbplString(alias)}))`);
+    }
   };
   for (const path of [
     "/usr",
@@ -80,23 +104,48 @@ export function sandboxProfile(roots: SandboxRoots): string {
     '(allow file-write-data (literal "/dev/null") (literal "/dev/dtracehelper"))',
     '(allow file-test-existence (literal "/AppleInternal/XBS/.isChrooted"))',
   );
-  if (tempDir) lines.push(`(allow file-read* file-write* (subpath ${sbplString(tempDir)}))`);
   for (const path of [home, `${home}/.azure`, `${home}/.config`, `${home}/.ssh`, `${home}/.aws`, `${home}/.docker`]) {
-    lines.push(`(deny file-read* file-write* file-map-executable (subpath ${sbplString(path)}))`);
+    if (!path) continue;
+    const skips = [...pythonRoots, appworldRoot, bridgePath, ...writableRoots, tempDir].flatMap((root) =>
+      root ? pathAliases(root) : [],
+    );
+    for (const alias of pathAliases(path)) {
+      lines.push(
+        "(deny file-read* file-write* file-map-executable",
+        "    (require-all",
+        `        (subpath ${sbplString(alias)})`,
+        ...skips.map((skip) => `        (require-not (subpath ${sbplString(skip)}))`),
+        "    ))",
+      );
+    }
   }
   for (const root of pythonRoots) {
     read(root);
-    lines.push(`(deny file-write* (subpath ${sbplString(root)}))`);
+    for (const alias of pathAliases(root)) {
+      lines.push(`(deny file-write* (subpath ${sbplString(alias)}))`);
+    }
   }
   if (bridgePath) {
     read(bridgePath, true);
-    lines.push(`(deny file-write* (literal ${sbplString(bridgePath)}))`);
+    lines.push(`(deny file-write* (literal ${sbplString(canonicalPath(bridgePath))}))`);
   }
   if (appworldRoot) {
     read(appworldRoot);
-    lines.push(`(deny file-write* (subpath ${sbplString(appworldRoot)}))`);
+    for (const alias of pathAliases(appworldRoot)) {
+      const skips = writableAliases.filter((output) => output === alias || output.startsWith(`${alias}/`));
+      lines.push(
+        "(deny file-write*",
+        "    (require-all",
+        `        (subpath ${sbplString(alias)})`,
+        ...skips.map((output) => `        (require-not (subpath ${sbplString(output)}))`),
+        "    ))",
+      );
+    }
+    for (const alias of pathAliases(`${appworldRoot}/data`)) {
+      lines.push(`(deny file-write* (subpath ${sbplString(alias)}))`);
+    }
   }
-  for (const root of writableRoots) {
+  for (const root of [...tempAliases, ...writableAliases]) {
     lines.push(`(allow file-read* file-write* (subpath ${sbplString(root)}))`);
   }
   lines.push(

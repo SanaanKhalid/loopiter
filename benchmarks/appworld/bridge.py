@@ -449,8 +449,11 @@ def worker_probe() -> dict:
             with open(path, "a", encoding="utf-8") as handle:
                 handle.write("x")
             return "wrote"
-        except OSError:
+        except OSError as error:
+            write_errors[path] = f"{error.errno}:{error.strerror}"
             return "denied"
+
+    write_errors: dict[str, str] = {}
 
     other = os.environ.get("SANDBOX_OTHER", "")
     if other:
@@ -500,6 +503,7 @@ def worker_probe() -> dict:
         "canary": os.environ.get("CANARY_PARENT", ""),
         "checks": checks,
         "writes": writes,
+        "write_errors": write_errors,
         "wrote": wrote,
         "procargs": procargs,
         "ps_sees_canary": ps_sees_canary,
