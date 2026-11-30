@@ -42,7 +42,7 @@ import { readEpisodes } from "./report.js";
 import { armReport } from "./report.js";
 import { fingerprintOf } from "./resume.js";
 import { parseArms, runArms } from "./run.js";
-import { resolveSandbox, sandboxProfile, sbplString } from "./sandbox.js";
+import { resolveSandbox, sandboxProfile, sbplRegex, sbplString } from "./sandbox.js";
 import { ensureHeldOutLock, heldOutLock, planSplits, splitDev } from "./splits.js";
 
 const KEY = "super-secret-key-value";
@@ -242,6 +242,75 @@ test("playbook candidate is proposed, gated, and scored only when it is not the 
   const reused = lines.filter((line) => line.arm === "playbook" && line.split === "held-out");
   assert.ok(reused.length > 0);
   assert.ok(reused.every((line) => line.reused));
+});
+
+test("a rejected playbook candidate is kept beside the report and survives resume", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-evidence-"));
+  const model = new FakeChatModel((messages) => {
+    const blob = messages.map((message) => message.content).join("\n");
+    if (blob.includes("You are the curator")) return JSON.stringify(["Never paginate."]);
+    if (blob.includes("You are the reflector")) return "Lists were truncated.";
+    return "```python\nprint(1)\n```";
+  });
+  const first = await runArms({
+    env: new FakeEnv(catalog()),
+    model,
+    seed: 1,
+    arms: ["baseline", "playbook"],
+    maxSteps: 1,
+    concurrency: 2,
+    demoTokenBudget: 200,
+    reportDir: directory,
+    reactPromptText: "baseline instructions",
+    perCallTokens: 8_000,
+    prices: TEST_PRICES,
+  });
+  assert.equal(first.report.playbook?.servedBaseline, true);
+  assert.deepEqual(first.report.playbook?.evidence, {
+    candidate: "playbook-candidate.json",
+    decision: "playbook-decision.json",
+  });
+  const candidate = JSON.parse(await readFile(join(directory, "playbook-candidate.json"), "utf8")) as {
+    bullets: string[];
+    reflector: string;
+    curator: string;
+  };
+  assert.deepEqual(candidate.bullets, ["Never paginate."]);
+  assert.equal(candidate.reflector, "Lists were truncated.");
+  assert.equal(candidate.curator, JSON.stringify(["Never paginate."]));
+  const decision = JSON.parse(await readFile(join(directory, "playbook-decision.json"), "utf8")) as {
+    state: string;
+    servedBaseline: boolean;
+    required: number | null;
+    validation: { decisive: number; required: number | null; paired: { id: string; baseline: number; candidate: number }[] } | null;
+  };
+  assert.equal(decision.servedBaseline, true);
+  assert.equal(typeof decision.state, "string");
+  assert.equal(typeof decision.required, "number");
+  assert.ok(decision.validation);
+  assert.ok(decision.validation.paired.length > 0);
+  assert.ok(decision.validation.paired.every((row) => typeof row.id === "string"));
+  const text = await readFile(join(directory, "playbook-candidate.json"), "utf8");
+  assert.equal(text.includes("super-secret-key-value"), false);
+  const resumedModel = new FakeChatModel(() => "unused");
+  const resumed = await runArms({
+    env: new FakeEnv(catalog()),
+    model: resumedModel,
+    seed: 1,
+    arms: ["baseline", "playbook"],
+    maxSteps: 1,
+    concurrency: 2,
+    demoTokenBudget: 200,
+    reportDir: directory,
+    reactPromptText: "baseline instructions",
+    perCallTokens: 8_000,
+    prices: TEST_PRICES,
+    resume: true,
+  });
+  assert.equal(resumedModel.calls.length, 0);
+  assert.deepEqual(resumed.report.playbook?.evidence, first.report.playbook?.evidence);
+  const again = await readFile(join(directory, "playbook-candidate.json"), "utf8");
+  assert.equal(again, text);
 });
 
 test("a playbook bullet is not bound by the prompt cap", () => {
@@ -956,6 +1025,37 @@ test("sandbox profile denies the home directory and escapes paths", () => {
   const procargsDeny = profile.lastIndexOf("kern.procargs2");
   assert.ok(sysctlAllow >= 0 && procargsDeny > sysctlAllow);
   assert.equal(sbplString('a"b\\c'), '"a\\"b\\\\c"');
+  assert.equal(
+    sbplRegex("/tmp/a(b){c}+d?e|f.txt"),
+    '(regex #"^/tmp/a\\(b\\)\\{c\\}\\+d\\?e\\|f\\.txt/.*")',
+  );
+});
+
+test("experiment names stay unchanged by the output-path sanitizer", () => {
+  const bridge = join(repoRoot(import.meta.url), "benchmarks/appworld/bridge.py");
+  const cases: [string, string][] = [
+    ["run/1", "baseline"],
+    ["  spaced  ", "strong"],
+    ["...", "icl"],
+    ["a/b\\\\c", "playbook"],
+    ["üñícode", "baseline"],
+    ["x".repeat(300), "playbook"],
+    ["---", "strong"],
+    ["", "icl"],
+  ];
+  const names = cases.map(([runId, arm]) => experimentName(runId, arm));
+  const script = [
+    "import importlib.util, json, sys",
+    "spec = importlib.util.spec_from_file_location('bridge', sys.argv[1])",
+    "mod = importlib.util.module_from_spec(spec)",
+    "spec.loader.exec_module(mod)",
+    "print(json.dumps([mod.sanitize_experiment_name(name) for name in json.loads(sys.argv[2])]))",
+  ].join("\n");
+  const ran = spawnSync("python3", ["-c", script, bridge, JSON.stringify(names)], {
+    encoding: "utf8",
+  });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.deepEqual(JSON.parse(ran.stdout), names);
 });
 
 test("the resume fingerprint changes when the invocation changes", () => {

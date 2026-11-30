@@ -44,8 +44,9 @@ function pathAliases(path: string): string[] {
   return [...aliases];
 }
 
-function sbplRegex(path: string): string {
-  const escaped = path.replace(/[\\.^$*[\]]/g, "\\$&");
+/** Escape a path for a Seatbelt regular expression. */
+export function sbplRegex(path: string): string {
+  const escaped = path.replace(/[\\.^$*+?()[\]{}|]/g, "\\$&");
   return `(regex #"^${escaped}/.*")`;
 }
 

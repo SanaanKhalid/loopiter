@@ -49,6 +49,35 @@ export interface PlaybookBullets {
   bullets: string[];
 }
 
+export interface PlaybookPairedResult {
+  id: string;
+  baseline: number;
+  candidate: number;
+}
+
+export interface PlaybookSplitDecision {
+  decisive: number | null;
+  required: number | null;
+  paired: PlaybookPairedResult[];
+}
+
+/** Proposed text and the gate record. This is not the served prompt. */
+export interface PlaybookEvidence {
+  candidate: {
+    bullets: string[];
+    reflector: string;
+    curator: string;
+  };
+  decision: {
+    state: string;
+    reason: string;
+    servedBaseline: boolean;
+    required: number | null;
+    validation: PlaybookSplitDecision | null;
+    audit: PlaybookSplitDecision | null;
+  };
+}
+
 export interface PlaybookGate {
   state: string;
   reason: string;
@@ -56,6 +85,7 @@ export interface PlaybookGate {
   servedBaseline: boolean;
   episodes: EpisodeResult[];
   stopped: boolean;
+  evidence: PlaybookEvidence;
 }
 
 export function parseBullets(text: string): string[] {
@@ -266,6 +296,9 @@ export async function runPlaybookGate(input: {
 }): Promise<PlaybookGate> {
   const episodes: EpisodeResult[] = [];
   const halted = { cap: false, capReason: "total_cap" as CapStop["reason"] };
+  let reflectorText = "";
+  let curatorText = "";
+  let proposedBullets: string[] = [];
   const baselineScore = new Map<string, number>();
   const registry = new PlaybookRegistry();
   const policy = playbookPolicy({
@@ -336,7 +369,11 @@ export async function runPlaybookGate(input: {
         ],
         callContext(context, input.signal),
       );
-      return [encodeBullets(parseBullets(curated.text))];
+      reflectorText = lessons.text;
+      curatorText = curated.text;
+      const encoded = encodeBullets(parseBullets(curated.text));
+      proposedBullets = decodeBullets(encoded);
+      return [encoded];
     },
     evaluationBatchSize: 1,
     evaluateBatch: async (batch, context) => {
@@ -438,19 +475,67 @@ export async function runPlaybookGate(input: {
     if (guard > 500) throw new Error("Playbook controller did not finish.");
   }
   const accepted = !halted.cap && result.state === "completed";
-  let bullets: string[] = [];
-  if (accepted && result.candidateIds[0]) {
-    const candidate = await loop.getCandidate(result.candidateIds[0]);
-    bullets = candidate ? decodeBullets(candidate.proposedChange) : [];
+  const candidateId = result.candidateIds[0];
+  if (candidateId) {
+    const candidate = await loop.getCandidate(candidateId);
+    if (candidate) proposedBullets = decodeBullets(candidate.proposedChange);
   }
-  const servedBaseline = halted.cap || !accepted || servedIsBaseline(bullets);
+  const servedBaseline = halted.cap || !accepted || servedIsBaseline(proposedBullets);
+  const stored = result.runId ? await controller.getRun(result.runId) : undefined;
+  const comparisons = stored?.data.comparisons ?? {};
+  const validationComparison = candidateId ? comparisons[candidateId] : undefined;
+  const acceptance = stored?.data.acceptance;
+  const evidence: PlaybookEvidence = {
+    candidate: {
+      bullets: proposedBullets,
+      reflector: reflectorText,
+      curator: curatorText,
+    },
+    decision: {
+      state: halted.cap ? "failed" : result.state,
+      reason: halted.cap ? halted.capReason : result.reason,
+      servedBaseline,
+      required: policy.objective.minimumValidationDecisive ?? null,
+      validation: splitDecision(
+        validationComparison,
+        policy.objective.minimumValidationDecisive ?? null,
+        acceptance?.split === "validation" ? acceptance : undefined,
+      ),
+      audit: splitDecision(
+        stored?.data.audit,
+        policy.objective.minimumAuditDecisive ?? null,
+        acceptance?.split === "audit" ? acceptance : undefined,
+      ),
+    },
+  };
   return {
-    state: halted.cap ? "failed" : result.state,
-    reason: halted.cap ? halted.capReason : result.reason,
-    bullets: servedBaseline ? [] : bullets,
+    state: evidence.decision.state,
+    reason: evidence.decision.reason,
+    bullets: servedBaseline ? [] : proposedBullets,
     servedBaseline,
     episodes,
     stopped: halted.cap,
+    evidence,
+  };
+}
+
+function splitDecision(
+  comparison: { cases?: { id?: string; baseline?: number; candidate?: number }[] } | undefined,
+  required: number | null,
+  acceptance: { decisive: number | null; required: number | null } | undefined,
+): PlaybookSplitDecision | null {
+  const cases = comparison?.cases ?? [];
+  const paired = cases
+    .filter((row): row is { id: string; baseline: number; candidate: number } =>
+      typeof row.id === "string" && typeof row.baseline === "number" && typeof row.candidate === "number",
+    )
+    .map((row) => ({ id: row.id, baseline: row.baseline, candidate: row.candidate }));
+  if (!comparison && !acceptance) return null;
+  const counted = paired.reduce((count, row) => count + (row.baseline === row.candidate ? 0 : 1), 0);
+  return {
+    decisive: acceptance ? acceptance.decisive : comparison ? counted : null,
+    required: acceptance?.required ?? required,
+    paired,
   };
 }
 

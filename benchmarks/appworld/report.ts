@@ -1,12 +1,13 @@
 import { randomBytes } from "node:crypto";
 import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import {
   exactMcNemar,
   pairedBootstrapInterval,
   type PairedBootstrapInterval,
 } from "../public/analysis.js";
 import type { ArmName } from "./constants.js";
+import type { PlaybookEvidence } from "./playbook.js";
 import type { EpisodeResult } from "./react.js";
 
 export interface PairedComparison {
@@ -54,6 +55,8 @@ export interface AppWorldReport {
     reason: string;
     servedBaseline: boolean;
     bulletCount: number;
+    /** Files beside this report. Null when the playbook arm did not run. */
+    evidence: { candidate: string; decision: string } | null;
   } | null;
   spend: {
     totalMicroUsd: number;
@@ -95,6 +98,36 @@ export function episodeKey(
 export async function appendEpisode(path: string, episode: EpisodeResult): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
   await appendFile(path, `${JSON.stringify(episode)}\n`, { mode: 0o600 });
+}
+
+export const PLAYBOOK_CANDIDATE_FILE = "playbook-candidate.json";
+export const PLAYBOOK_DECISION_FILE = "playbook-decision.json";
+
+export async function readPlaybookEvidence(directory: string): Promise<PlaybookEvidence | null> {
+  try {
+    const candidate = JSON.parse(await readFile(join(directory, PLAYBOOK_CANDIDATE_FILE), "utf8")) as PlaybookEvidence["candidate"];
+    const decision = JSON.parse(await readFile(join(directory, PLAYBOOK_DECISION_FILE), "utf8")) as PlaybookEvidence["decision"];
+    if (!candidate || !Array.isArray(candidate.bullets) || !decision) return null;
+    return { candidate, decision };
+  } catch {
+    return null;
+  }
+}
+
+export async function writePlaybookEvidence(
+  directory: string,
+  evidence: PlaybookEvidence,
+): Promise<{ candidate: string; decision: string }> {
+  await writeJson(join(directory, PLAYBOOK_CANDIDATE_FILE), evidence.candidate);
+  await writeJson(join(directory, PLAYBOOK_DECISION_FILE), evidence.decision);
+  return { candidate: PLAYBOOK_CANDIDATE_FILE, decision: PLAYBOOK_DECISION_FILE };
+}
+
+async function writeJson(path: string, value: unknown): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+  await rename(temporary, path);
 }
 
 export async function writeReport(path: string, report: AppWorldReport): Promise<void> {

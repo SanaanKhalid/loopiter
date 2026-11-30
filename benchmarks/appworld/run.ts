@@ -52,6 +52,8 @@ import {
   episodeKey,
   queueEpisode,
   readEpisodes,
+  readPlaybookEvidence,
+  writePlaybookEvidence,
   writeReport,
   type AppWorldReport,
 } from "./report.js";
@@ -152,6 +154,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
   const heldOut = new Map<ArmName, EpisodeResult[]>();
   const finishedArms = new Set<ArmName>();
   let playbook: PlaybookGate | null = null;
+  let evidenceFiles: { candidate: string; decision: string } | null = savedGate?.evidence ?? null;
   let stopped = false;
   let stopReason = "";
   const spend = emptySpend();
@@ -181,6 +184,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
             reason: playbook.reason,
             servedBaseline: playbook.servedBaseline,
             bulletCount: playbook.bullets.length,
+            evidence: evidenceFiles,
           }
         : null,
       spend,
@@ -240,35 +244,48 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
           servedBaseline: savedGate.servedBaseline,
           episodes: [],
           stopped: false,
+          evidence: (await readPlaybookEvidence(options.reportDir)) ?? {
+            candidate: { bullets: savedGate.bullets, reflector: "", curator: "" },
+            decision: {
+              state: savedGate.state,
+              reason: savedGate.reason,
+              servedBaseline: savedGate.servedBaseline,
+              required: null,
+              validation: null,
+              audit: null,
+            },
+          },
         };
-      } else
-      playbook = await runPlaybookGate({
-        env: options.env,
-        model: options.model,
-        ids: {
-          optimization: plan.optimization,
-          validation: plan.validation,
-          audit: plan.audit,
-        },
-        maxSteps: options.maxSteps,
-        concurrency: options.concurrency,
-        baselineMessages,
-        perCallTokens: options.perCallTokens ?? 500_000,
-        ...(options.stepTimeoutMs === undefined ? {} : { stepTimeoutMs: options.stepTimeoutMs }),
-        ...(options.signal ? { signal: options.signal } : {}),
-        runId,
-        onEpisode: async (episode) => {
-          addSpend(spend, episode, options.prices);
-          await queueEpisode(jsonlPath, episode);
-          await publish(false);
-        },
-      });
+      } else {
+        playbook = await runPlaybookGate({
+          env: options.env,
+          model: options.model,
+          ids: {
+            optimization: plan.optimization,
+            validation: plan.validation,
+            audit: plan.audit,
+          },
+          maxSteps: options.maxSteps,
+          concurrency: options.concurrency,
+          baselineMessages,
+          perCallTokens: options.perCallTokens ?? 500_000,
+          ...(options.stepTimeoutMs === undefined ? {} : { stepTimeoutMs: options.stepTimeoutMs }),
+          ...(options.signal ? { signal: options.signal } : {}),
+          runId,
+          onEpisode: async (episode) => {
+            addSpend(spend, episode, options.prices);
+            await queueEpisode(jsonlPath, episode);
+            await publish(false);
+          },
+        });
+        evidenceFiles = await writePlaybookEvidence(options.reportDir, playbook.evidence);
+      }
       const gateSettled =
         playbook.state === "completed" ||
         playbook.state === "no_improvement" ||
         playbook.state === "waiting_for_evidence";
       if (!savedGate && gateSettled && !playbook.stopped)
-        await writeSavedGate(gatePath, savedGateFrom(playbook, runId));
+        await writeSavedGate(gatePath, savedGateFrom(playbook, runId, evidenceFiles));
       if (playbook.stopped || !gateSettled) {
         stopped = true;
         stopReason = playbook.reason;
