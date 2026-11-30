@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
-import { DEFAULT_BRIDGE_TIMEOUT_MS, assertAllowedSplit, type TaskSource } from "./constants.js";
+import { DEFAULT_BRIDGE_TIMEOUT_MS, assertAllowedSplit, type AllowedSplit, type TaskSource } from "./constants.js";
 import type { ChatMessage, DemoExample, TaskView } from "./messages.js";
 
 export interface ExecResult {
@@ -463,12 +463,16 @@ export class FakeEnv implements EnvClient {
       instruction: `Solve ${taskId}`,
       code: "apis.supervisor.complete_task()",
     }),
+    private readonly mode: TaskSource = "official",
+    private readonly challengeIds: readonly string[] = [],
   ) {}
 
   async split(name: string): Promise<string[]> {
-    assertAllowedSplit(name, "official");
+    assertAllowedSplit(name, this.mode);
     this.splitCalls.push(name);
-    return [...this.splits[name as "train" | "dev" | "test_normal"]];
+    if (name === "test_challenge") return [...this.challengeIds];
+    const split = name as AllowedSplit;
+    return [...this.splits[split]];
   }
 
   async open(taskId: string, _experimentName = "loopiter"): Promise<TaskView & { sessionId: string }> {

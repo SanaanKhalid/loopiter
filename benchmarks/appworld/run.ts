@@ -17,6 +17,7 @@ import {
   CHALLENGE_TASKS_PER_SCENARIO,
   DEFAULT_CHALLENGE_SCENARIOS,
   DEFAULT_SEED,
+  assertExperimentNamesStable,
   experimentName,
   assertImplementedArm,
   parseTaskSource,
@@ -56,6 +57,8 @@ import {
   episodeKey,
   queueEpisode,
   readEpisodes,
+  readPlaybookEvidence,
+  writePlaybookEvidence,
   writeReport,
   type AppWorldReport,
 } from "./report.js";
@@ -119,6 +122,8 @@ export interface RunResult {
 export async function runArms(options: RunOptions): Promise<RunResult> {
   if (!options.arms.includes("baseline"))
     throw new Error("The baseline arm is required.");
+  const runId = options.runId ?? randomBytes(8).toString("hex");
+  assertExperimentNamesStable(runId, options.arms);
   const source = options.source ?? "official";
   const loaded = await loadPlan(options.env, source, options.seed, options.challengeSizes);
   const plan = loaded.plan;
@@ -160,10 +165,10 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
     if (row.arm === "playbook" && !savedGate?.complete) continue;
     done.set(episodeKey(row), row);
   }
-  const runId = options.runId ?? randomBytes(8).toString("hex");
   const heldOut = new Map<ArmName, EpisodeResult[]>();
   const finishedArms = new Set<ArmName>();
   let playbook: PlaybookGate | null = null;
+  let evidenceFiles: { candidate: string; decision: string } | null = savedGate?.evidence ?? null;
   let stopped = false;
   let stopReason = "";
   const spend = emptySpend();
@@ -193,6 +198,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
             reason: playbook.reason,
             servedBaseline: playbook.servedBaseline,
             bulletCount: playbook.bullets.length,
+            evidence: evidenceFiles,
           }
         : null,
       spend,
@@ -206,17 +212,13 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
       stopped = true;
       stopReason = "interrupted";
     }
+    const iclDemos =
+      options.arms.includes("icl") && !stopped
+        ? await loadDemos(options.env, iclTrainIds(officialTrain), options.seed, options.demoTokenBudget)
+        : [];
     for (const arm of ["baseline", "strong", "icl"] as const) {
       if (!options.arms.includes(arm) || stopped) continue;
-      const demos =
-        arm === "icl"
-          ? await loadDemos(
-              options.env,
-              iclTrainIds(source, officialTrain, plan.optimization),
-              options.seed,
-              options.demoTokenBudget,
-            )
-          : [];
+      const demos = arm === "icl" ? iclDemos : [];
       const messagesFor = await messagesForArm(options, arm, demos, []);
       const armEpisodes: EpisodeResult[] = [];
       heldOut.set(arm, armEpisodes);
@@ -257,35 +259,48 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
           servedBaseline: savedGate.servedBaseline,
           episodes: [],
           stopped: false,
+          evidence: (await readPlaybookEvidence(options.reportDir)) ?? {
+            candidate: { bullets: savedGate.bullets, reflector: "", curator: "" },
+            decision: {
+              state: savedGate.state,
+              reason: savedGate.reason,
+              servedBaseline: savedGate.servedBaseline,
+              required: null,
+              validation: null,
+              audit: null,
+            },
+          },
         };
-      } else
-      playbook = await runPlaybookGate({
-        env: options.env,
-        model: options.model,
-        ids: {
-          optimization: plan.optimization,
-          validation: plan.validation,
-          audit: plan.audit,
-        },
-        maxSteps: options.maxSteps,
-        concurrency: options.concurrency,
-        baselineMessages,
-        perCallTokens: options.perCallTokens ?? 500_000,
-        ...(options.stepTimeoutMs === undefined ? {} : { stepTimeoutMs: options.stepTimeoutMs }),
-        ...(options.signal ? { signal: options.signal } : {}),
-        runId,
-        onEpisode: async (episode) => {
-          addSpend(spend, episode, options.prices);
-          await queueEpisode(jsonlPath, episode);
-          await publish(false);
-        },
-      });
+      } else {
+        playbook = await runPlaybookGate({
+          env: options.env,
+          model: options.model,
+          ids: {
+            optimization: plan.optimization,
+            validation: plan.validation,
+            audit: plan.audit,
+          },
+          maxSteps: options.maxSteps,
+          concurrency: options.concurrency,
+          baselineMessages,
+          perCallTokens: options.perCallTokens ?? 500_000,
+          ...(options.stepTimeoutMs === undefined ? {} : { stepTimeoutMs: options.stepTimeoutMs }),
+          ...(options.signal ? { signal: options.signal } : {}),
+          runId,
+          onEpisode: async (episode) => {
+            addSpend(spend, episode, options.prices);
+            await queueEpisode(jsonlPath, episode);
+            await publish(false);
+          },
+        });
+        evidenceFiles = await writePlaybookEvidence(options.reportDir, playbook.evidence);
+      }
       const gateSettled =
         playbook.state === "completed" ||
         playbook.state === "no_improvement" ||
         playbook.state === "waiting_for_evidence";
       if (!savedGate && gateSettled && !playbook.stopped)
-        await writeSavedGate(gatePath, savedGateFrom(playbook, runId));
+        await writeSavedGate(gatePath, savedGateFrom(playbook, runId, evidenceFiles));
       if (playbook.stopped || !gateSettled) {
         stopped = true;
         stopReason = playbook.reason;
@@ -369,12 +384,9 @@ async function messagesForArm(
   return async (task) => plainMessages(text, task, extra);
 }
 
-export function iclTrainIds(
-  source: TaskSource,
-  officialTrain: readonly string[],
-  challengeTrain: readonly string[],
-): readonly string[] {
-  return source === "test_challenge" ? challengeTrain : officialTrain;
+/** In-context demos always come from the official train split. */
+export function iclTrainIds(officialTrain: readonly string[]): readonly string[] {
+  return [...officialTrain];
 }
 
 async function loadPlan(
@@ -385,9 +397,10 @@ async function loadPlan(
 ): Promise<{ plan: PilotSplits; officialTrain: readonly string[] }> {
   if (source === "test_challenge") {
     const ids = await env.split("test_challenge");
+    const officialTrain = await env.split("train");
     return {
       plan: planChallengeSplits(ids, seed, sizes ?? { ...DEFAULT_CHALLENGE_SCENARIOS }),
-      officialTrain: [],
+      officialTrain,
     };
   }
   const splits = {
@@ -654,6 +667,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
     if (sandbox.warning) console.error(sandbox.warning);
     const runId = randomBytes(8).toString("hex");
     const outputArms = [...new Set<ArmName>([...arms, "baseline"])];
+    assertExperimentNamesStable(runId, outputArms);
     const writableRoots = outputArms.map((arm) =>
       join(root, "experiments", "outputs", experimentName(runId, arm)),
     );
@@ -765,7 +779,7 @@ async function calibrate(input: {
 }): Promise<boolean> {
   const loaded = await loadPlan(input.world, input.source, input.seed, input.challengeSizes);
   await ensureHeldOutLock(join(input.reportDir, "held-out.lock.json"), loaded.plan.lock);
-  const train = iclTrainIds(input.source, loaded.officialTrain, loaded.plan.optimization);
+  const train = input.source === "test_challenge" ? loaded.plan.optimization : loaded.officialTrain;
   const ids = shuffle([...train].sort(), mulberry32(input.seed)).slice(0, input.count);
   const spend = emptySpend();
   const sink: EpisodeResult[] = [];

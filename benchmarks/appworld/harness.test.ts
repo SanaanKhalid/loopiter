@@ -20,6 +20,7 @@ import {
   VALIDATION_COUNT,
   assertAllowedSplit,
   experimentName,
+  sanitizeExperimentName,
   type AllowedSplit,
 } from "./constants.js";
 import { bridgeChildEnv, FakeEnv, PythonEnv } from "./env.js";
@@ -42,9 +43,9 @@ import { decodeBullets, encodeBullets, playbookPolicy } from "./playbook.js";
 import { runEpisode } from "./react.js";
 import { readEpisodes } from "./report.js";
 import { armReport } from "./report.js";
-import { fingerprintOf } from "./resume.js";
+import { fingerprintOf, sha256Text } from "./resume.js";
 import { iclTrainIds, loadDemos, parseArms, runArms } from "./run.js";
-import { resolveSandbox, sandboxProfile, sbplString } from "./sandbox.js";
+import { resolveSandbox, sandboxProfile, sbplRegex, sbplString } from "./sandbox.js";
 import {
   ensureHeldOutLock,
   heldOutLock,
@@ -257,6 +258,75 @@ test("playbook candidate is proposed, gated, and scored only when it is not the 
   assert.ok(reused.every((line) => line.reused));
 });
 
+test("a rejected playbook candidate is kept beside the report and survives resume", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-evidence-"));
+  const model = new FakeChatModel((messages) => {
+    const blob = messages.map((message) => message.content).join("\n");
+    if (blob.includes("You are the curator")) return JSON.stringify(["Never paginate."]);
+    if (blob.includes("You are the reflector")) return "Lists were truncated.";
+    return "```python\nprint(1)\n```";
+  });
+  const first = await runArms({
+    env: new FakeEnv(catalog()),
+    model,
+    seed: 1,
+    arms: ["baseline", "playbook"],
+    maxSteps: 1,
+    concurrency: 2,
+    demoTokenBudget: 200,
+    reportDir: directory,
+    reactPromptText: "baseline instructions",
+    perCallTokens: 8_000,
+    prices: TEST_PRICES,
+  });
+  assert.equal(first.report.playbook?.servedBaseline, true);
+  assert.deepEqual(first.report.playbook?.evidence, {
+    candidate: "playbook-candidate.json",
+    decision: "playbook-decision.json",
+  });
+  const candidate = JSON.parse(await readFile(join(directory, "playbook-candidate.json"), "utf8")) as {
+    bullets: string[];
+    reflector: string;
+    curator: string;
+  };
+  assert.deepEqual(candidate.bullets, ["Never paginate."]);
+  assert.equal(candidate.reflector, "Lists were truncated.");
+  assert.equal(candidate.curator, JSON.stringify(["Never paginate."]));
+  const decision = JSON.parse(await readFile(join(directory, "playbook-decision.json"), "utf8")) as {
+    state: string;
+    servedBaseline: boolean;
+    required: number | null;
+    validation: { decisive: number; required: number | null; paired: { id: string; baseline: number; candidate: number }[] } | null;
+  };
+  assert.equal(decision.servedBaseline, true);
+  assert.equal(typeof decision.state, "string");
+  assert.equal(typeof decision.required, "number");
+  assert.ok(decision.validation);
+  assert.ok(decision.validation.paired.length > 0);
+  assert.ok(decision.validation.paired.every((row) => typeof row.id === "string"));
+  const text = await readFile(join(directory, "playbook-candidate.json"), "utf8");
+  assert.equal(text.includes("super-secret-key-value"), false);
+  const resumedModel = new FakeChatModel(() => "unused");
+  const resumed = await runArms({
+    env: new FakeEnv(catalog()),
+    model: resumedModel,
+    seed: 1,
+    arms: ["baseline", "playbook"],
+    maxSteps: 1,
+    concurrency: 2,
+    demoTokenBudget: 200,
+    reportDir: directory,
+    reactPromptText: "baseline instructions",
+    perCallTokens: 8_000,
+    prices: TEST_PRICES,
+    resume: true,
+  });
+  assert.equal(resumedModel.calls.length, 0);
+  assert.deepEqual(resumed.report.playbook?.evidence, first.report.playbook?.evidence);
+  const again = await readFile(join(directory, "playbook-candidate.json"), "utf8");
+  assert.equal(again, text);
+});
+
 test("a playbook bullet is not bound by the prompt cap", () => {
   const policy = playbookPolicy({ perCallTokens: 8_000, maxSteps: 1 });
   const bullet = "y".repeat(PROMPT_CAP + 32);
@@ -328,31 +398,65 @@ test("challenge scenarios stay inside one split", () => {
   const official = planSplits(catalog(), 1);
   assert.equal(official.lock.split, "test_normal");
   assert.equal(locksMatch(official.lock, { ...official.lock, split: "test_challenge" }), false);
-  assert.equal(
-    iclTrainIds("official", official.optimization.concat(["train_extra"]), first.optimization).includes("train_extra"),
-    true,
-  );
-  const challengeTrain = iclTrainIds("test_challenge", ["train_extra"], first.optimization);
-  assert.deepEqual(challengeTrain, first.optimization);
-  for (const id of [...first.validation, ...first.audit, ...first.heldOut]) {
-    assert.equal(challengeTrain.includes(id), false);
+  const officialTrain = official.optimization.concat(["train_extra"]);
+  assert.equal(iclTrainIds(officialTrain).includes("train_extra"), true);
+  const challengeDemos = iclTrainIds(officialTrain);
+  assert.deepEqual(challengeDemos, officialTrain);
+  for (const id of [...first.optimization, ...first.validation, ...first.audit, ...first.heldOut]) {
+    assert.equal(challengeDemos.includes(id), false);
   }
 });
 
-test("in-context demos use only the active train slice", async () => {
-  const trainSlice = ["train_000", "train_001", "train_002"];
-  const env = new FakeEnv({
-    train: [...trainSlice, "train_050"],
-    dev: ["dev_000"],
-    test_normal: ["normal_000"],
-  });
-  const chosen = iclTrainIds("test_challenge", ["train_050", "dev_000", "normal_000"], trainSlice);
-  const demos = await loadDemos(env, chosen, 1, 4_000);
-  assert.ok(demos.length > 0);
-  assert.ok(env.solutionCalls.every((id) => trainSlice.includes(id)));
-  assert.equal(env.solutionCalls.includes("train_050"), false);
-  assert.equal(env.solutionCalls.includes("dev_000"), false);
-  assert.equal(env.solutionCalls.includes("normal_000"), false);
+test("challenge-mode demos use the official train split before any arm runs", async () => {
+  const officialTrain = ["train_000", "train_001", "train_002"];
+  const challengeIds = ["ch0_1", "ch0_2", "ch0_3", "ch1_1", "ch1_2", "ch1_3", "ch2_1", "ch2_2", "ch2_3", "ch3_1", "ch3_2", "ch3_3"];
+  const env = new FakeEnv(
+    { train: officialTrain, dev: ["dev_000"], test_normal: ["normal_000"] },
+    undefined,
+    undefined,
+    "test_challenge",
+    challengeIds,
+  );
+  const events: string[] = [];
+  const readSolution = env.solution.bind(env);
+  env.solution = async (taskId: string) => {
+    events.push(`solution:${taskId}`);
+    return readSolution(taskId);
+  };
+  env.open = async () => {
+    events.push("open");
+    throw new Error("arm started");
+  };
+  await assert.rejects(
+    () => env.solution("ch0_1"),
+    /train tasks only/,
+  );
+  events.length = 0;
+  const reportDir = await mkdtemp(join(tmpdir(), "appworld-icl-"));
+  await assert.rejects(
+    () =>
+      runArms({
+        env,
+        model: new FakeChatModel(() => "```python\nprint(1)\n```"),
+        seed: 1,
+        arms: ["baseline", "strong", "icl"],
+        maxSteps: 1,
+        concurrency: 1,
+        demoTokenBudget: 4_000,
+        reportDir,
+        reactPromptText: "baseline instructions",
+        prices: TEST_PRICES,
+        source: "test_challenge",
+        challengeSizes: { train: 1, validation: 1, audit: 1, heldOut: 1 },
+        runId: "icl-order",
+      }),
+    /arm started/,
+  );
+  const solutions = events.filter((event) => event.startsWith("solution:")).map((event) => event.slice("solution:".length));
+  assert.ok(solutions.length > 0);
+  assert.ok(solutions.every((id) => officialTrain.includes(id)));
+  assert.equal(events.indexOf("open") > solutions.length - 1, true);
+  assert.equal(events[0]?.startsWith("solution:"), true);
 });
 
 test("the challenge split and the gepa arm are refused", () => {
@@ -387,6 +491,24 @@ test("the bridge refuses the challenge split without importing AppWorld", async 
   );
   assert.equal(allowed.status, 0, allowed.stderr);
   assert.equal(allowed.stdout.trim(), "False True True");
+  const solutions = spawnSync(
+    "python3",
+    [
+      "-c",
+      "import importlib.util,sys; spec=importlib.util.spec_from_file_location('bridge', sys.argv[1]); mod=importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); official={'train_000'};\n"
+      + "mod.require_official_train('train_000', official)\n"
+      + "raised=False\n"
+      + "try:\n"
+      + "    mod.require_official_train('ch0_1', official)\n"
+      + "except RuntimeError:\n"
+      + "    raised=True\n"
+      + "print('refused' if raised else 'allowed')",
+      bridge,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(solutions.status, 0, solutions.stderr);
+  assert.equal(solutions.stdout.trim(), "refused");
 });
 
 test("the api key is not present in model errors or the estimate", async () => {
@@ -1089,6 +1211,74 @@ test("sandbox profile denies the home directory and escapes paths", () => {
   const procargsDeny = profile.lastIndexOf("kern.procargs2");
   assert.ok(sysctlAllow >= 0 && procargsDeny > sysctlAllow);
   assert.equal(sbplString('a"b\\c'), '"a\\"b\\\\c"');
+  assert.equal(
+    sbplRegex("/tmp/a(b){c}+d?e|f.txt"),
+    '(regex #"^/tmp/a\\(b\\)\\{c\\}\\+d\\?e\\|f\\.txt/.*")',
+  );
+});
+
+test("experiment names stay unchanged by the output-path sanitizer", () => {
+  const bridge = join(repoRoot(import.meta.url), "benchmarks/appworld/bridge.py");
+  const cases: [string, string][] = [
+    ["run/1", "baseline"],
+    ["  spaced  ", "strong"],
+    ["...", "icl"],
+    ["a/b\\\\c", "playbook"],
+    ["üñícode", "baseline"],
+    ["x".repeat(300), "playbook"],
+    ["---", "strong"],
+    ["", "icl"],
+  ];
+  const names = cases.map(([runId, arm]) => experimentName(runId, arm));
+  const unstable = `${"a".repeat(110)}!${"b".repeat(10)}`;
+  const extra = ["a b", "---", experimentName(unstable, "baseline"), experimentName(unstable, "playbook")];
+  const script = [
+    "import importlib.util, json, sys",
+    "spec = importlib.util.spec_from_file_location('bridge', sys.argv[1])",
+    "mod = importlib.util.module_from_spec(spec)",
+    "spec.loader.exec_module(mod)",
+    "print(json.dumps([mod.sanitize_experiment_name(name) for name in json.loads(sys.argv[2])]))",
+  ].join("\n");
+  const ran = spawnSync("python3", ["-c", script, bridge, JSON.stringify([...names, ...extra])], {
+    encoding: "utf8",
+  });
+  assert.equal(ran.status, 0, ran.stderr);
+  const sanitized = JSON.parse(ran.stdout) as string[];
+  assert.deepEqual(sanitized.slice(0, names.length), names);
+  assert.deepEqual(
+    sanitized.slice(names.length),
+    extra.map((name) => sanitizeExperimentName(name)),
+  );
+  assert.notEqual(sanitizeExperimentName(experimentName(unstable, "baseline")), experimentName(unstable, "baseline"));
+});
+
+test("an unstable run id is rejected before the environment starts", async () => {
+  const runId = `${"a".repeat(110)}!${"b".repeat(10)}`;
+  const env = new FakeEnv(catalog());
+  const reportDir = await mkdtemp(join(tmpdir(), "appworld-unstable-"));
+  let started = false;
+  env.split = async () => {
+    started = true;
+    throw new Error("environment was started");
+  };
+  await assert.rejects(
+    () =>
+      runArms({
+        env,
+        model: new FakeChatModel(() => "unused"),
+        seed: 1,
+        arms: ["baseline"],
+        maxSteps: 1,
+        concurrency: 1,
+        demoTokenBudget: 100,
+        reportDir,
+        reactPromptText: "baseline instructions",
+        prices: TEST_PRICES,
+        runId,
+      }),
+    /stable output directory/,
+  );
+  assert.equal(started, false);
 });
 
 test("the resume fingerprint changes when the invocation changes", () => {
@@ -1108,7 +1298,25 @@ test("the resume fingerprint changes when the invocation changes", () => {
     sandbox: true,
     source: "official" as const,
   };
+  const legacy = sha256Text(
+    JSON.stringify({
+      arms: [...base.arms],
+      seed: base.seed,
+      lockSha256: base.lockSha256,
+      maxSteps: base.maxSteps,
+      demoTokenBudget: base.demoTokenBudget,
+      deployment: base.deployment,
+      prices: base.prices,
+      hardCapUsd: base.hardCapUsd,
+      warnUsd: base.warnUsd,
+      maxOutputTokens: base.maxOutputTokens,
+      reasoning: base.reasoning,
+      promptSha256: base.promptSha256,
+      sandbox: base.sandbox,
+    }),
+  );
   const first = fingerprintOf(base);
+  assert.equal(first, legacy);
   for (const patch of [
     { deployment: "deployment-b" },
     { hardCapUsd: "4" },
