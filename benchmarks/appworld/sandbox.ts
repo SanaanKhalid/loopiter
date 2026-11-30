@@ -41,8 +41,8 @@ function pathAliases(path: string): string[] {
 }
 
 function sbplRegex(path: string): string {
-  const escaped = path.replace(/[\\.^$|?*+()[\]{}]/g, "\\$&");
-  return `(regex #"^${escaped}($|/.*)")`;
+  const escaped = path.replace(/[\\.^$*[\]]/g, "\\$&");
+  return `(regex #"^${escaped}/.*")`;
 }
 
 /**

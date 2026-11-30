@@ -941,7 +941,7 @@ test("sandbox profile denies the home directory and escapes paths", () => {
   assert.match(profile, /allow file-read\* file-map-executable \(subpath "\/opt\/homebrew\/Cellar\/python@3\.12\/3\.12\.1"\)/);
   assert.match(profile, /deny file-write\* \(subpath "\/opt\/homebrew\/Cellar\/python@3\.12\/3\.12\.1"\)/);
   assert.match(profile, /deny file-write\* \(subpath "\/Users\/person\/appworld\/data"\)/);
-  assert.ok(profile.includes(`require-not (regex #"^${output}($|/.*)")`));
+  assert.ok(profile.includes(`require-not (regex #"^${output}/.*")`));
   const dataDeny = profile.lastIndexOf('(deny file-write* (subpath "/Users/person/appworld/data"))');
   const outputAllow = profile.lastIndexOf(`(allow file-read* file-write* (subpath "${output}"))`);
   assert.ok(dataDeny >= 0 && outputAllow > dataDeny);
