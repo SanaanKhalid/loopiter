@@ -21,6 +21,15 @@ FORBIDDEN_SPLIT = "test_challenge"
 EXPERIMENT_NAME = "loopiter"
 
 
+def split_allowed(name: object, source: object = "official") -> bool:
+    if not isinstance(name, str):
+        return False
+    mode = source if isinstance(source, str) else "official"
+    if name == FORBIDDEN_SPLIT:
+        return mode == "test_challenge"
+    return name in ALLOWED_SPLITS
+
+
 def sanitize_experiment_name(raw: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", raw or "")
     cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-")
@@ -315,9 +324,10 @@ def handle(request: dict) -> None:
         return
     if op == "split":
         name = request.get("name")
-        if name == FORBIDDEN_SPLIT:
-            raise RuntimeError("The challenge split is not available to this harness.")
-        if name not in ALLOWED_SPLITS:
+        source = request.get("source", "official")
+        if not split_allowed(name, source):
+            if name == FORBIDDEN_SPLIT:
+                raise RuntimeError("The challenge split is not available to this harness.")
             raise RuntimeError("Unknown split.")
         _, load_task_ids, _, _ = appworld_modules()
         emit({"id": request_id, "ok": True, "result": {"ids": list(load_task_ids(name))}})

@@ -8,6 +8,7 @@
 
 ### Minor
 
+- The AppWorld harness can take every split from the challenge list. Scenarios stay inside one split. The official source is unchanged, and `gepa` stays refused. `--estimate` accepts the challenge source.
 - AppWorld sessions stay distinct when more than one bridge process is running, and each episode keeps the scenario of the task it ran.
 - AppWorld keeps each arm's task outputs separate. Episode records store the evaluator pass, fail, and test counts when that run produced them. Older records leave those counts unknown.
 - Add an AppWorld benchmark harness and a playbook candidate type. The harness drives tasks through a local Python bridge, scores AppWorld task success, and can gate a playbook with the improvement controller. Tests use a fake model and a fake environment. The challenge split is refused. Reports and the held-out lock stay in the report directory and are not committed.

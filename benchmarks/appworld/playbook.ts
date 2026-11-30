@@ -103,10 +103,16 @@ export function servedIsBaseline(bullets: readonly string[]): boolean {
 export function playbookPolicy(input: {
   perCallTokens: number;
   maxSteps: number;
+  optimization?: number;
+  validation?: number;
+  audit?: number;
 }): AutonomyPolicy {
   const confidence = 0.9;
   const decisive = minimumDecisiveFloor(confidence);
-  const proposeCalls = OPTIMIZATION_COUNT * input.maxSteps + 2;
+  const optimization = input.optimization ?? OPTIMIZATION_COUNT;
+  const validation = input.validation ?? VALIDATION_COUNT;
+  const audit = input.audit ?? AUDIT_COUNT;
+  const proposeCalls = optimization * input.maxSteps + 2;
   const evaluateCalls = 2 * input.maxSteps;
   const reservationCalls = Math.max(proposeCalls, evaluateCalls);
   return {
@@ -140,11 +146,11 @@ export function playbookPolicy(input: {
       { metric: "latencyMs", comparator: "lte", value: 3_600_000 },
     ],
     trustedSources: [TRUSTED_SOURCE],
-    minimumNewUnits: OPTIMIZATION_COUNT,
-    minimumValidationUnits: VALIDATION_COUNT,
-    minimumAuditUnits: AUDIT_COUNT,
+    minimumNewUnits: optimization,
+    minimumValidationUnits: validation,
+    minimumAuditUnits: audit,
     outcomeMaturityMs: 0,
-    maximumRows: OPTIMIZATION_COUNT,
+    maximumRows: optimization,
     daily: {
       modelRequests: 50_000,
       tokens: input.perCallTokens * 20_000,
@@ -271,6 +277,9 @@ export async function runPlaybookGate(input: {
   const policy = playbookPolicy({
     perCallTokens: input.perCallTokens,
     maxSteps: input.maxSteps,
+    optimization: input.ids.optimization.length,
+    validation: input.ids.validation.length,
+    audit: input.ids.audit.length,
   });
   const configuration = { task: "appworld", candidate: "playbook" };
   const workflow: ImprovementWorkflow = {

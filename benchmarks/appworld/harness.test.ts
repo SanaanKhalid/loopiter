@@ -11,6 +11,8 @@ import { PROMPT_CAP } from "../public/constants.js";
 import { repoRoot } from "../public/paths.js";
 import {
   AUDIT_COUNT,
+  CHALLENGE_TASKS_PER_SCENARIO,
+  DEFAULT_CHALLENGE_SCENARIOS,
   FORBIDDEN_SPLIT,
   HELD_OUT_COUNT,
   OPTIMIZATION_COUNT,
@@ -41,9 +43,17 @@ import { runEpisode } from "./react.js";
 import { readEpisodes } from "./report.js";
 import { armReport } from "./report.js";
 import { fingerprintOf } from "./resume.js";
-import { parseArms, runArms } from "./run.js";
+import { iclTrainIds, loadDemos, parseArms, runArms } from "./run.js";
 import { resolveSandbox, sandboxProfile, sbplString } from "./sandbox.js";
-import { ensureHeldOutLock, heldOutLock, planSplits, splitDev } from "./splits.js";
+import {
+  ensureHeldOutLock,
+  heldOutLock,
+  locksMatch,
+  planChallengeSplits,
+  planSplits,
+  scenarioId,
+  splitDev,
+} from "./splits.js";
 
 const KEY = "super-secret-key-value";
 const PRICE_ENV = {
@@ -190,6 +200,9 @@ test("dev split is the first 28 ids and the remaining 29", () => {
   assert.equal(plan.lock.count, HELD_OUT_COUNT);
   assert.equal(plan.validation[0], "dev_000");
   assert.equal(plan.audit.at(-1), "dev_056");
+  assert.equal(plan.validation.length, VALIDATION_COUNT);
+  assert.equal(plan.audit.length, AUDIT_COUNT);
+  assert.equal(plan.lock.split, "test_normal");
 });
 
 test("playbook candidate is proposed, gated, and scored only when it is not the baseline", async () => {
@@ -253,11 +266,98 @@ test("a playbook bullet is not bound by the prompt cap", () => {
   validateChange(change, policy.changeSchema);
   assert.equal(policy.objective.minimumImprovement, 0.05);
   assert.equal(policy.objective.acceptance, "confidence");
+  const sized = playbookPolicy({ perCallTokens: 8_000, maxSteps: 1, optimization: 9, validation: 6, audit: 6 });
+  assert.equal(policy.minimumValidationUnits, VALIDATION_COUNT);
+  assert.equal(policy.minimumAuditUnits, AUDIT_COUNT);
+  assert.equal(sized.minimumValidationUnits, 6);
+  assert.equal(sized.minimumAuditUnits, 6);
+  assert.equal(sized.objective.minimumValidationDecisive, policy.objective.minimumValidationDecisive);
+  assert.equal(sized.objective.confidence, policy.objective.confidence);
+  assert.equal(sized.objective.minimumImprovement, policy.objective.minimumImprovement);
   assert.deepEqual(decodeBullets(change), [bullet]);
+});
+
+test("challenge scenarios stay inside one split", () => {
+  const scenarios = 90;
+  const ids: string[] = [];
+  for (let scenario = 0; scenario < scenarios; scenario += 1) {
+    const name = `sc${String(scenario).padStart(3, "0")}`;
+    ids.push(`${name}_3`, `${name}_1`, `${name}_2`);
+  }
+  const sizes = { ...DEFAULT_CHALLENGE_SCENARIOS };
+  const first = planChallengeSplits(ids, 1, sizes);
+  const again = planChallengeSplits([...ids].reverse(), 1, sizes);
+  assert.deepEqual(again, first);
+  assert.notDeepEqual(planChallengeSplits(ids, 2, sizes).optimization, first.optimization);
+  const parts = [first.optimization, first.validation, first.audit, first.heldOut];
+  const seen = new Set<string>();
+  const scenariosSeen = new Map<string, number>();
+  for (const [index, part] of parts.entries()) {
+    for (const id of part) {
+      assert.equal(seen.has(id), false);
+      seen.add(id);
+      const scenario = scenarioId(id);
+      const prior = scenariosSeen.get(scenario);
+      assert.ok(prior === undefined || prior === index);
+      scenariosSeen.set(scenario, index);
+    }
+  }
+  assert.equal(first.optimization.length, sizes.train * CHALLENGE_TASKS_PER_SCENARIO);
+  assert.equal(first.validation.length, sizes.validation * CHALLENGE_TASKS_PER_SCENARIO);
+  assert.equal(first.audit.length, sizes.audit * CHALLENGE_TASKS_PER_SCENARIO);
+  assert.equal(first.heldOut.length, sizes.heldOut * CHALLENGE_TASKS_PER_SCENARIO);
+  assert.equal(first.lock.split, "test_challenge");
+  const uneven = planChallengeSplits(["odd_2", "odd_1", "a_1", "b_1", "c_1"], 7, {
+    train: 1,
+    validation: 1,
+    audit: 1,
+    heldOut: 1,
+  });
+  const oddParts = [uneven.optimization, uneven.validation, uneven.audit, uneven.heldOut].filter((part) =>
+    part.some((id) => id.startsWith("odd_")),
+  );
+  assert.equal(oddParts.length, 1);
+  assert.deepEqual(
+    oddParts[0]?.filter((id) => id.startsWith("odd_")).sort(),
+    ["odd_1", "odd_2"],
+  );
+  assert.throws(
+    () => planChallengeSplits(ids, 1, { train: 80, validation: 20, audit: 20, heldOut: 20 }),
+    /scenarios/,
+  );
+  const official = planSplits(catalog(), 1);
+  assert.equal(official.lock.split, "test_normal");
+  assert.equal(locksMatch(official.lock, { ...official.lock, split: "test_challenge" }), false);
+  assert.equal(
+    iclTrainIds("official", official.optimization.concat(["train_extra"]), first.optimization).includes("train_extra"),
+    true,
+  );
+  const challengeTrain = iclTrainIds("test_challenge", ["train_extra"], first.optimization);
+  assert.deepEqual(challengeTrain, first.optimization);
+  for (const id of [...first.validation, ...first.audit, ...first.heldOut]) {
+    assert.equal(challengeTrain.includes(id), false);
+  }
+});
+
+test("in-context demos use only the active train slice", async () => {
+  const trainSlice = ["train_000", "train_001", "train_002"];
+  const env = new FakeEnv({
+    train: [...trainSlice, "train_050"],
+    dev: ["dev_000"],
+    test_normal: ["normal_000"],
+  });
+  const chosen = iclTrainIds("test_challenge", ["train_050", "dev_000", "normal_000"], trainSlice);
+  const demos = await loadDemos(env, chosen, 1, 4_000);
+  assert.ok(demos.length > 0);
+  assert.ok(env.solutionCalls.every((id) => trainSlice.includes(id)));
+  assert.equal(env.solutionCalls.includes("train_050"), false);
+  assert.equal(env.solutionCalls.includes("dev_000"), false);
+  assert.equal(env.solutionCalls.includes("normal_000"), false);
 });
 
 test("the challenge split and the gepa arm are refused", () => {
   assert.throws(() => assertAllowedSplit(FORBIDDEN_SPLIT), /challenge/);
+  assert.doesNotThrow(() => assertAllowedSplit(FORBIDDEN_SPLIT, "test_challenge"));
   assert.throws(() => parseArms("baseline,gepa"), /extension point/);
   assert.deepEqual(parseArms("playbook,baseline,strong"), ["baseline", "strong", "playbook"]);
 });
@@ -276,6 +376,17 @@ test("the bridge refuses the challenge split without importing AppWorld", async 
   assert.match(spoken.proto, /"pong": true/);
   assert.match(spoken.proto, /challenge split/);
   assert.equal(spoken.proto.includes("appworld"), false);
+  const allowed = spawnSync(
+    "python3",
+    [
+      "-c",
+      "import importlib.util,sys; spec=importlib.util.spec_from_file_location('bridge', sys.argv[1]); mod=importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); print(mod.split_allowed('test_challenge','official'), mod.split_allowed('test_challenge','test_challenge'), mod.split_allowed('train','official'))",
+      bridge,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(allowed.status, 0, allowed.stderr);
+  assert.equal(allowed.stdout.trim(), "False True True");
 });
 
 test("the api key is not present in model errors or the estimate", async () => {
@@ -343,6 +454,28 @@ test("the api key is not present in model errors or the estimate", async () => {
   assert.match(text, /low:/);
   assert.match(text, /likely:/);
   assert.match(text, /high:/);
+  const challenge = spawnSync(
+    process.execPath,
+    [
+      "dist/benchmarks/appworld/run.js",
+      "--estimate",
+      "--source",
+      "test_challenge",
+      "--seeds",
+      "1",
+      "--arms",
+      "baseline,strong,icl,playbook",
+    ],
+    {
+      cwd: root,
+      encoding: "utf8",
+      env: { ...process.env, ...PRICE_ENV, AZURE_OPENAI_API_KEY: KEY },
+    },
+  );
+  assert.equal(challenge.status, 0, challenge.stderr);
+  assert.match(challenge.stdout, /Source: test_challenge/);
+  assert.match(challenge.stdout, /No provider calls were made/);
+  assert.equal(challenge.stdout.includes(KEY), false);
 });
 
 test("missing prices are refused for a live run and for an estimate", () => {
@@ -973,6 +1106,7 @@ test("the resume fingerprint changes when the invocation changes", () => {
     reasoning: "low",
     promptSha256: "prompt",
     sandbox: true,
+    source: "official" as const,
   };
   const first = fingerprintOf(base);
   for (const patch of [
@@ -982,6 +1116,7 @@ test("the resume fingerprint changes when the invocation changes", () => {
     { maxOutputTokens: 256 },
     { reasoning: "high" },
     { sandbox: false },
+    { source: "test_challenge" as const },
   ]) {
     assert.notEqual(fingerprintOf({ ...base, ...patch }), first);
   }

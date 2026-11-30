@@ -43,28 +43,33 @@ export interface CostProfile {
 export function estimatePlan(input: {
   seedCount: number;
   arms: readonly ArmName[];
+  counts?: { heldOut: number; optimization: number; validation: number; audit: number };
 }): EstimatePlan {
   const seeds = input.seedCount;
+  const heldOut = input.counts?.heldOut ?? HELD_OUT_COUNT;
+  const optimization = input.counts?.optimization ?? OPTIMIZATION_COUNT;
+  const validation = input.counts?.validation ?? VALIDATION_COUNT;
+  const audit = input.counts?.audit ?? AUDIT_COUNT;
   const has = (arm: ArmName) => input.arms.includes(arm);
   const episodes = {
-    baselineHeldOut: has("baseline") ? HELD_OUT_COUNT * seeds : 0,
-    strongHeldOut: has("strong") ? HELD_OUT_COUNT * seeds : 0,
-    iclHeldOut: has("icl") ? HELD_OUT_COUNT * seeds : 0,
-    generator: has("playbook") ? OPTIMIZATION_COUNT * seeds : 0,
-    validationBaseline: has("playbook") ? VALIDATION_COUNT * seeds : 0,
-    validationPlaybook: has("playbook") ? VALIDATION_COUNT * seeds : 0,
-    auditBaseline: has("playbook") ? AUDIT_COUNT * seeds : 0,
-    auditPlaybook: has("playbook") ? AUDIT_COUNT * seeds : 0,
-    playbookHeldOut: has("playbook") ? HELD_OUT_COUNT * seeds : 0,
+    baselineHeldOut: has("baseline") ? heldOut * seeds : 0,
+    strongHeldOut: has("strong") ? heldOut * seeds : 0,
+    iclHeldOut: has("icl") ? heldOut * seeds : 0,
+    generator: has("playbook") ? optimization * seeds : 0,
+    validationBaseline: has("playbook") ? validation * seeds : 0,
+    validationPlaybook: has("playbook") ? validation * seeds : 0,
+    auditBaseline: has("playbook") ? audit * seeds : 0,
+    auditPlaybook: has("playbook") ? audit * seeds : 0,
+    playbookHeldOut: has("playbook") ? heldOut * seeds : 0,
   };
   const episodeCount = Object.values(episodes).reduce((sum, value) => sum + value, 0);
   return {
     seedCount: seeds,
     arms: input.arms,
-    heldOut: HELD_OUT_COUNT,
-    optimization: OPTIMIZATION_COUNT,
-    validation: VALIDATION_COUNT,
-    audit: AUDIT_COUNT,
+    heldOut,
+    optimization,
+    validation,
+    audit,
     episodes,
     reflectorCalls: has("playbook") ? seeds : 0,
     curatorCalls: has("playbook") ? seeds : 0,
@@ -120,10 +125,12 @@ export function renderEstimate(input: {
   prices: LivePrices;
   maxSteps: number;
   deployment: string;
+  source?: string;
 }): string {
   const profiles = costProfiles(input.maxSteps);
   const lines = [
     "AppWorld live estimate",
+    `Source: ${input.source ?? "official"}`,
     `Arms: ${input.plan.arms.join(", ")}`,
     `Seeds: ${input.plan.seedCount}`,
     `Held-out tasks: ${input.plan.heldOut}`,

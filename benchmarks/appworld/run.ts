@@ -14,11 +14,15 @@ import {
   DEFAULT_DEMO_TOKEN_BUDGET,
   DEFAULT_DEPLOYMENT,
   DEFAULT_MAX_STEPS,
+  CHALLENGE_TASKS_PER_SCENARIO,
+  DEFAULT_CHALLENGE_SCENARIOS,
   DEFAULT_SEED,
   experimentName,
   assertImplementedArm,
+  parseTaskSource,
   type AllowedSplit,
   type ArmName,
+  type TaskSource,
 } from "./constants.js";
 import { PythonEnv, type EnvClient } from "./env.js";
 import { estimatePlan, renderEstimate } from "./estimate.js";
@@ -66,7 +70,14 @@ import {
   writeSavedGate,
 } from "./resume.js";
 import { resolvePythonRoots, resolveSandbox, sandboxProfile } from "./sandbox.js";
-import { ensureHeldOutLock, planSplits } from "./splits.js";
+import {
+  challengeScenarioSizes,
+  ensureHeldOutLock,
+  planChallengeSplits,
+  planSplits,
+  type ChallengeScenarioSizes,
+  type PilotSplits,
+} from "./splits.js";
 
 const AZURE_API_VERSION = "v1";
 
@@ -94,6 +105,8 @@ export interface RunOptions {
   maxOutputTokens?: number;
   reasoning?: string;
   sandbox?: boolean;
+  source?: TaskSource;
+  challengeSizes?: ChallengeScenarioSizes;
   /** Stable hash of the invocation. A resume with a different hash is refused. */
   configFingerprint?: string;
 }
@@ -106,12 +119,10 @@ export interface RunResult {
 export async function runArms(options: RunOptions): Promise<RunResult> {
   if (!options.arms.includes("baseline"))
     throw new Error("The baseline arm is required.");
-  const splits = {
-    train: await options.env.split("train"),
-    dev: await options.env.split("dev"),
-    test_normal: await options.env.split("test_normal"),
-  } satisfies Record<AllowedSplit, string[]>;
-  const plan = planSplits(splits, options.seed);
+  const source = options.source ?? "official";
+  const loaded = await loadPlan(options.env, source, options.seed, options.challengeSizes);
+  const plan = loaded.plan;
+  const officialTrain = loaded.officialTrain;
   const lockPath = join(options.reportDir, "held-out.lock.json");
   await ensureHeldOutLock(lockPath, plan.lock);
   const jsonlPath = join(options.reportDir, "episodes.jsonl");
@@ -135,6 +146,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
       reasoning: options.reasoning ?? "",
       promptSha256: sha256Text(options.reactPromptText ?? options.reactPromptPath ?? ""),
       sandbox: options.sandbox ?? false,
+      source,
     });
   await ensureRunConfig(join(options.reportDir, "run-config.json"), fingerprint);
   const savedGate = options.resume ? await readSavedGate(join(options.reportDir, "playbook-gate.json")) : null;
@@ -198,7 +210,12 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
       if (!options.arms.includes(arm) || stopped) continue;
       const demos =
         arm === "icl"
-          ? await loadDemos(options.env, splits.train, options.seed, options.demoTokenBudget)
+          ? await loadDemos(
+              options.env,
+              iclTrainIds(source, officialTrain, plan.optimization),
+              options.seed,
+              options.demoTokenBudget,
+            )
           : [];
       const messagesFor = await messagesForArm(options, arm, demos, []);
       const armEpisodes: EpisodeResult[] = [];
@@ -352,7 +369,36 @@ async function messagesForArm(
   return async (task) => plainMessages(text, task, extra);
 }
 
-async function loadDemos(
+export function iclTrainIds(
+  source: TaskSource,
+  officialTrain: readonly string[],
+  challengeTrain: readonly string[],
+): readonly string[] {
+  return source === "test_challenge" ? challengeTrain : officialTrain;
+}
+
+async function loadPlan(
+  env: EnvClient,
+  source: TaskSource,
+  seed: number,
+  sizes: ChallengeScenarioSizes | undefined,
+): Promise<{ plan: PilotSplits; officialTrain: readonly string[] }> {
+  if (source === "test_challenge") {
+    const ids = await env.split("test_challenge");
+    return {
+      plan: planChallengeSplits(ids, seed, sizes ?? { ...DEFAULT_CHALLENGE_SCENARIOS }),
+      officialTrain: [],
+    };
+  }
+  const splits = {
+    train: await env.split("train"),
+    dev: await env.split("dev"),
+    test_normal: await env.split("test_normal"),
+  } satisfies Record<AllowedSplit, string[]>;
+  return { plan: planSplits(splits, seed), officialTrain: splits.train };
+}
+
+export async function loadDemos(
   env: EnvClient,
   trainIds: readonly string[],
   seed: number,
@@ -522,13 +568,33 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
     const prices = pricesFromEnv(env);
     const deployment =
       option(argv, "--deployment") ?? (env.AZURE_OPENAI_DEPLOYMENT?.trim() || DEFAULT_DEPLOYMENT);
+    const source = parseTaskSource(option(argv, "--source"));
+    const scenarioFlags = {
+      train: option(argv, "--train-scenarios"),
+      validation: option(argv, "--validation-scenarios"),
+      audit: option(argv, "--audit-scenarios"),
+      heldOut: option(argv, "--held-out-scenarios"),
+    };
+    if (source === "official" && Object.values(scenarioFlags).some((value) => value !== undefined))
+      throw new Error("Scenario sizes are only used with --source test_challenge.");
+    const challengeSizes = source === "test_challenge" ? challengeScenarioSizes(scenarioFlags) : undefined;
     if (argv.includes("--estimate")) {
+      const counts =
+        source === "test_challenge" && challengeSizes
+          ? {
+              optimization: challengeSizes.train * CHALLENGE_TASKS_PER_SCENARIO,
+              validation: challengeSizes.validation * CHALLENGE_TASKS_PER_SCENARIO,
+              audit: challengeSizes.audit * CHALLENGE_TASKS_PER_SCENARIO,
+              heldOut: challengeSizes.heldOut * CHALLENGE_TASKS_PER_SCENARIO,
+            }
+          : undefined;
       process.stdout.write(
         renderEstimate({
-          plan: estimatePlan({ seedCount: 1, arms }),
+          plan: estimatePlan({ seedCount: 1, arms, ...(counts ? { counts } : {}) }),
           prices,
           maxSteps,
           deployment,
+          source,
         }),
       );
       return 0;
@@ -614,6 +680,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
       env,
       bridgeTimeoutMs,
       sandboxLaunch,
+      source,
     );
     const abort = new AbortController();
     const stop = () => {
@@ -635,12 +702,16 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
           prices,
           concurrency: positiveInt(option(argv, "--concurrency") ?? String(DEFAULT_CONCURRENCY), "--concurrency", 8),
           runId,
+          source,
+          ...(challengeSizes ? { challengeSizes } : {}),
         });
         return capped ? 1 : 0;
       }
       const result = await runArms({
         env: world,
         model,
+        source,
+        ...(challengeSizes ? { challengeSizes } : {}),
         seed,
         arms,
         maxSteps,
@@ -689,12 +760,12 @@ async function calibrate(input: {
   prices: LivePrices;
   concurrency: number;
   runId: string;
+  source: TaskSource;
+  challengeSizes?: ChallengeScenarioSizes;
 }): Promise<boolean> {
-  const train = await input.world.split("train");
-  const dev = await input.world.split("dev");
-  const testNormal = await input.world.split("test_normal");
-  const plan = planSplits({ train, dev, test_normal: testNormal }, input.seed);
-  await ensureHeldOutLock(join(input.reportDir, "held-out.lock.json"), plan.lock);
+  const loaded = await loadPlan(input.world, input.source, input.seed, input.challengeSizes);
+  await ensureHeldOutLock(join(input.reportDir, "held-out.lock.json"), loaded.plan.lock);
+  const train = iclTrainIds(input.source, loaded.officialTrain, loaded.plan.optimization);
   const ids = shuffle([...train].sort(), mulberry32(input.seed)).slice(0, input.count);
   const spend = emptySpend();
   const sink: EpisodeResult[] = [];

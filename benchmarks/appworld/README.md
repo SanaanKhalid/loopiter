@@ -32,7 +32,7 @@ The baseline arm loads AppWorld's ReAct instructions at runtime from the install
 
 Optimization ids are a seeded sample of the train split. Demos use train only. The dev split is divided into validation and audit by sorted id. Held-out is a seeded sample of the normal test split.
 
-The sample seed is `--seed`. `--seeds` must be 1. Before any model call the runner writes the held-out lock in `--report-dir` (ids, seed, and the SHA-256 of the id list). A different lock already in that directory stops the run. Lock files and reports are not committed. Pass `--resume` to continue a report directory that already has episode rows; a second run without it is refused.
+The sample seed is `--seed`. `--seeds` must be 1. `--source official` is the default and uses the train, dev, and normal-test lists. `--source test_challenge` builds every split from the challenge list. Tasks that share a scenario stay in one split. `--train-scenarios`, `--validation-scenarios`, `--audit-scenarios`, and `--held-out-scenarios` change those scenario counts when they fit. In-context demos use that run's train slice. `gepa` stays refused. Before any model call the runner writes the held-out lock in `--report-dir` (ids, seed, source, and the SHA-256 of the id list). A lock from a different source or id list stops the run. Lock files and reports are not committed. Pass `--resume` to continue a report directory that already has episode rows; a second run without it is refused. `--estimate --source test_challenge` prints the plan without a model call.
 
 Held-out ids are not passed to propose, reflect, or curate.
 
