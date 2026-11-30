@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -15,6 +15,7 @@ import {
   DEFAULT_DEPLOYMENT,
   DEFAULT_MAX_STEPS,
   DEFAULT_SEED,
+  experimentName,
   assertImplementedArm,
   type AllowedSplit,
   type ArmName,
@@ -87,6 +88,12 @@ export interface RunOptions {
   signal?: AbortSignal;
   resume?: boolean;
   runId?: string;
+  deployment?: string;
+  hardCapUsd?: string;
+  warnUsd?: string;
+  maxOutputTokens?: number;
+  reasoning?: string;
+  sandbox?: boolean;
   /** Stable hash of the invocation. A resume with a different hash is refused. */
   configFingerprint?: string;
 }
@@ -120,14 +127,14 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
       lockSha256: plan.lock.sha256,
       maxSteps: options.maxSteps,
       demoTokenBudget: options.demoTokenBudget,
-      deployment: "",
+      deployment: options.deployment ?? "",
       prices: options.prices,
-      hardCapUsd: "",
-      warnUsd: "",
-      maxOutputTokens: 0,
-      reasoning: "",
+      hardCapUsd: options.hardCapUsd ?? "",
+      warnUsd: options.warnUsd ?? "",
+      maxOutputTokens: options.maxOutputTokens ?? 0,
+      reasoning: options.reasoning ?? "",
       promptSha256: sha256Text(options.reactPromptText ?? options.reactPromptPath ?? ""),
-      sandbox: false,
+      sandbox: options.sandbox ?? false,
     });
   await ensureRunConfig(join(options.reportDir, "run-config.json"), fingerprint);
   const savedGate = options.resume ? await readSavedGate(join(options.reportDir, "playbook-gate.json")) : null;
@@ -579,6 +586,12 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
       sandboxExec: existsSync("/usr/bin/sandbox-exec"),
     });
     if (sandbox.warning) console.error(sandbox.warning);
+    const runId = randomBytes(8).toString("hex");
+    const outputArms = [...new Set<ArmName>([...arms, "baseline"])];
+    const writableRoots = outputArms.map((arm) =>
+      join(root, "experiments", "outputs", experimentName(runId, arm)),
+    );
+    for (const directory of writableRoots) mkdirSync(directory, { recursive: true });
     let sandboxLaunch: { execPath: string; profilePath: string } | undefined;
     if (sandbox.enabled) {
       const profile = sandboxProfile({
@@ -587,7 +600,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
         bridgePath: bridge,
         home: homedir(),
         tempDir: tmpdir(),
-        checkoutRoot: repoRoot(import.meta.url),
+        writableRoots,
       });
       const profilePath = join(tmpdir(), `loopiter-${randomBytes(4).toString("hex")}.sb`);
       writeFileSync(profilePath, profile, { mode: 0o600 });
@@ -621,6 +634,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
           prompt,
           prices,
           concurrency: positiveInt(option(argv, "--concurrency") ?? String(DEFAULT_CONCURRENCY), "--concurrency", 8),
+          runId,
         });
         return capped ? 1 : 0;
       }
@@ -642,6 +656,13 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
         prices,
         signal: abort.signal,
         resume: argv.includes("--resume"),
+        runId,
+        deployment,
+        hardCapUsd: hardCap,
+        warnUsd: warn,
+        maxOutputTokens: maxOutput,
+        reasoning: reasoningEffort ?? "",
+        sandbox: sandbox.enabled,
         onProgress: (line) => process.stderr.write(`${redactSecrets(line, [apiKey])}\n`),
       });
       process.stdout.write(`${result.report.complete ? "complete" : "incomplete"} ${join(reportDir, "report.json")}\n`);
@@ -667,6 +688,7 @@ async function calibrate(input: {
   prompt: string;
   prices: LivePrices;
   concurrency: number;
+  runId: string;
 }): Promise<boolean> {
   const train = await input.world.split("train");
   const dev = await input.world.split("dev");
@@ -688,7 +710,7 @@ async function calibrate(input: {
     jsonlPath: join(input.reportDir, "calibrate.jsonl"),
     spend,
     prices: input.prices,
-    runId: randomBytes(8).toString("hex"),
+    runId: input.runId,
     done: new Map(),
     sink,
     candidateHash: sha256Text("calibrate"),

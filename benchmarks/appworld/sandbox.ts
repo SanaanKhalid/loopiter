@@ -8,8 +8,8 @@ export interface SandboxRoots {
   bridgePath: string;
   home: string;
   tempDir: string;
-  /** Checkout to keep closed, aside from the bridge script itself. */
-  checkoutRoot?: string;
+  /** Per-run experiment output directories. These are the only writable task paths. */
+  writableRoots?: readonly string[];
 }
 
 /** Quote a path for an SBPL string. */
@@ -29,8 +29,11 @@ function canonicalPath(path: string): string {
 
 /**
  * Seatbelt profile for the bridge process and the workers it spawns.
- * Reads and writes are limited to the AppWorld root, the Python prefix,
- * and the system locations a local interpreter needs.
+ * Non-file operations stay available so the interpreter can start.
+ * File reads and writes are denied, then opened only for the interpreter,
+ * the bridge script, AppWorld data, system libraries, a temporary directory,
+ * and the per-run output directories. Python prefixes are read-only.
+ * A later rule wins.
  */
 export function sandboxProfile(roots: SandboxRoots): string {
   const pythonRoots = [
@@ -40,55 +43,49 @@ export function sandboxProfile(roots: SandboxRoots): string {
   const tempDir = canonicalPath(roots.tempDir);
   const home = canonicalPath(roots.home);
   const bridgePath = canonicalPath(roots.bridgePath);
-  const checkoutRoot = roots.checkoutRoot ? canonicalPath(roots.checkoutRoot) : "";
-  const lines = ["(version 1)", "(allow default)"];
-  const allow = (path: string, literal = false) => {
+  const writableRoots = [
+    ...new Set((roots.writableRoots ?? []).filter((root) => root.length > 0).map(canonicalPath)),
+  ];
+  const lines = ["(version 1)", "(allow default)", "(deny file-read*)", "(deny file-write*)"];
+  const read = (path: string, literal = false) => {
     const filter = literal ? "literal" : "subpath";
-    lines.push(
-      `(allow file-read* file-write* file-map-executable (${filter} ${sbplString(path)}))`,
-    );
+    lines.push(`(allow file-read* file-map-executable (${filter} ${sbplString(path)}))`);
   };
-  for (const root of [...pythonRoots, appworldRoot, tempDir].filter((root) => root.length > 0)) {
-    allow(root);
+  const write = (path: string) => {
+    lines.push(`(allow file-read* file-write* (subpath ${sbplString(path)}))`);
+  };
+  for (const path of ["/usr", "/bin", "/sbin", "/System", "/Library", "/private/etc", "/opt/homebrew", "/usr/local", "/dev"]) {
+    read(path);
   }
-  if (bridgePath) allow(bridgePath, true);
-  // A later rule wins. Close home after the temp allow, because the temp
-  // directory can contain it, then open the interpreter and AppWorld root again.
-  for (const path of [
-    home,
-    `${home}/.azure`,
-    `${home}/.config`,
-    `${home}/.ssh`,
-    `${home}/.aws`,
-    `${home}/.docker`,
-  ]) {
-    lines.push(`(deny file-read* file-write* file-map-executable (subpath ${sbplString(path)}))`);
+  lines.push(
+    '(allow file-ioctl (literal "/dev/null"))',
+    '(allow file-ioctl (literal "/dev/dtracehelper"))',
+    '(allow file-write* (literal "/dev/null"))',
+    "(allow file-read* file-write* (vnode-type SOCKET))",
+    "(allow file-read* file-write* (vnode-type TTY))",
+  );
+  for (const root of pythonRoots) read(root);
+  if (bridgePath) read(bridgePath, true);
+  if (appworldRoot) read(appworldRoot);
+  if (tempDir) write(tempDir);
+  for (const path of [home, `${home}/.azure`, `${home}/.config`, `${home}/.ssh`, `${home}/.aws`, `${home}/.docker`]) {
+    lines.push(`(deny file-read* file-write* (subpath ${sbplString(path)}))`);
   }
-  if (checkoutRoot) {
-    lines.push(
-      `(deny file-read* file-write* file-map-executable (subpath ${sbplString(checkoutRoot)}))`,
-    );
-  }
-  for (const root of [...pythonRoots, appworldRoot].filter((root) => root.length > 0)) {
-    allow(root);
-  }
-  if (bridgePath) {
-    lines.push(`(allow file-read* file-map-executable (literal ${sbplString(bridgePath)}))`);
-  }
+  for (const root of writableRoots) write(root);
   lines.push(
     "(deny process-info*)",
     "(allow process-info* (target self))",
     "(deny signal)",
     "(allow signal (target self))",
-    '(deny sysctl-read (sysctl-name "kern.procargs2"))',
     "(allow sysctl-read)",
+    '(deny sysctl-read (sysctl-name "kern.procargs2"))',
   );
   return `${lines.join("\n")}\n`;
 }
 
 export function resolvePythonRoots(python: string): string[] {
   const script =
-    "import json,os,sys; print(json.dumps([os.path.realpath(sys.executable), sys.prefix, sys.base_prefix]))";
+    "import json,os,site,sys; roots=[os.path.realpath(sys.executable), sys.prefix, sys.base_prefix]; roots.extend(getattr(site, 'getsitepackages', lambda: [])()); print(json.dumps(roots))";
   const raw = execFileSync(python, ["-c", script], { encoding: "utf8" });
   const parsed = JSON.parse(raw) as unknown;
   if (!Array.isArray(parsed)) throw new Error("Python prefix probe failed.");

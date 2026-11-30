@@ -40,6 +40,7 @@ import { decodeBullets, encodeBullets, playbookPolicy } from "./playbook.js";
 import { runEpisode } from "./react.js";
 import { readEpisodes } from "./report.js";
 import { armReport } from "./report.js";
+import { fingerprintOf } from "./resume.js";
 import { parseArms, runArms } from "./run.js";
 import { resolveSandbox, sandboxProfile, sbplString } from "./sandbox.js";
 import { ensureHeldOutLock, heldOutLock, planSplits, splitDev } from "./splits.js";
@@ -928,12 +929,47 @@ test("sandbox profile denies the home directory and escapes paths", () => {
     home,
     tempDir: "/private/var/folders/xx",
   });
-  assert.match(profile, /deny file-read\* file-write\* file-map-executable \(subpath "\/Users\/person"\)/);
+  assert.match(profile, /\(deny file-read\*\)/);
+  assert.match(profile, /\(deny file-write\*\)/);
+  assert.match(profile, /deny file-read\* file-write\* \(subpath "\/Users\/person"\)/);
   assert.match(profile, /subpath "\/Users\/person\/\.ssh"/);
-  assert.match(profile, /subpath "\/Users\/person\/appworld"/);
-  assert.match(profile, /Cellar\/python@3\.12/);
+  assert.match(profile, /allow file-read\* file-map-executable \(subpath "\/Users\/person\/appworld"\)/);
+  assert.match(profile, /allow file-read\* file-map-executable \(subpath "\/opt\/homebrew\/Cellar\/python@3\.12\/3\.12\.1"\)/);
   assert.match(profile, /bridge \\"quote\\"\.py/);
+  const sysctlAllow = profile.indexOf("(allow sysctl-read)");
+  const procargsDeny = profile.lastIndexOf("kern.procargs2");
+  assert.ok(sysctlAllow >= 0 && procargsDeny > sysctlAllow);
   assert.equal(sbplString('a"b\\c'), '"a\\"b\\\\c"');
+});
+
+test("the resume fingerprint changes when the invocation changes", () => {
+  const base = {
+    arms: ["baseline"],
+    seed: 1,
+    lockSha256: "lock",
+    maxSteps: 4,
+    demoTokenBudget: 100,
+    deployment: "deployment-a",
+    prices: TEST_PRICES,
+    hardCapUsd: "3",
+    warnUsd: "1",
+    maxOutputTokens: 128,
+    reasoning: "low",
+    promptSha256: "prompt",
+    sandbox: true,
+  };
+  const first = fingerprintOf(base);
+  for (const patch of [
+    { deployment: "deployment-b" },
+    { hardCapUsd: "4" },
+    { warnUsd: "2" },
+    { maxOutputTokens: 256 },
+    { reasoning: "high" },
+    { sandbox: false },
+  ]) {
+    assert.notEqual(fingerprintOf({ ...base, ...patch }), first);
+  }
+  assert.equal(fingerprintOf(base), first);
   assert.throws(
     () => resolveSandbox({ platform: "linux", noSandbox: false, sandboxExec: false }),
     /--no-sandbox/,

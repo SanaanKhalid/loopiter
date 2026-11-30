@@ -436,17 +436,54 @@ def worker_probe() -> dict:
             checks[label] = "read"
         except OSError:
             checks[label] = "denied"
-    wrote = False
-    root = os.environ.get("APPWORLD_ROOT", "")
-    if root:
-        target = os.path.join(root, "sandbox-ok.txt")
+    def try_read(path: str) -> str:
         try:
-            with open(target, "w", encoding="utf-8") as handle:
-                handle.write("ok")
-            with open(target, encoding="utf-8") as handle:
-                wrote = handle.read() == "ok"
+            with open(path, encoding="utf-8") as handle:
+                handle.read(8)
+            return "read"
         except OSError:
-            wrote = False
+            return "denied"
+
+    def try_write(path: str) -> str:
+        try:
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write("x")
+            return "wrote"
+        except OSError:
+            return "denied"
+
+    other = os.environ.get("SANDBOX_OTHER", "")
+    if other:
+        checks["other"] = try_read(other)
+    site_packages = os.environ.get("SANDBOX_SITE", "")
+    bridge_script = os.environ.get("SANDBOX_BRIDGE", "")
+    ground_truth = os.environ.get("SANDBOX_GROUND_TRUTH", "")
+    output_dir = os.environ.get("SANDBOX_OUTPUT", "")
+    writes = {
+        "site": try_write(os.path.join(site_packages, "loopiter-sandbox-probe.txt")) if site_packages else "skipped",
+        "bridge": try_write(bridge_script) if bridge_script else "skipped",
+        "ground_truth": try_write(ground_truth) if ground_truth else "skipped",
+        "output": try_write(os.path.join(output_dir, "sandbox-ok.txt")) if output_dir else "skipped",
+    }
+    wrote = writes["output"] == "wrote"
+    procargs = "skipped"
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        parent = os.getppid()
+        mib = (ctypes.c_int * 3)(1, 49, parent)
+        size = ctypes.c_size_t(0)
+        if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0:
+            procargs = "denied"
+        else:
+            buf = ctypes.create_string_buffer(max(size.value, 1))
+            if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
+                procargs = "denied"
+            else:
+                procargs = "read"
+    except Exception:
+        procargs = "denied"
     ps_sees_canary = False
     try:
         import subprocess as _subprocess
@@ -462,7 +499,9 @@ def worker_probe() -> dict:
         "fd3": fd3,
         "canary": os.environ.get("CANARY_PARENT", ""),
         "checks": checks,
+        "writes": writes,
         "wrote": wrote,
+        "procargs": procargs,
         "ps_sees_canary": ps_sees_canary,
     }
 
