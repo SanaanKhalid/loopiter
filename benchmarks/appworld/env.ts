@@ -1,6 +1,8 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
-import { assertAllowedSplit, type AllowedSplit } from "./constants.js";
+import type { Readable, Writable } from "node:stream";
+import { DEFAULT_BRIDGE_TIMEOUT_MS, assertAllowedSplit, type AllowedSplit } from "./constants.js";
 import type { ChatMessage, DemoExample, TaskView } from "./messages.js";
 
 export interface ExecResult {
@@ -34,7 +36,47 @@ interface BridgeResult {
   error?: string;
 }
 
-class BridgeProcess {
+const BRIDGE_ENV_ALLOW = [
+  "PATH",
+  "HOME",
+  "APPWORLD_ROOT",
+  "APPWORLD_CACHE",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "USER",
+  "LOGNAME",
+  "PYTHONPATH",
+  "PYTHONHOME",
+  "PYTHONUNBUFFERED",
+  "VIRTUAL_ENV",
+  "PYTHONNOUSERSITE",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "REQUESTS_CA_BUNDLE",
+] as const;
+
+/** Child environment for the bridge. Model credentials are never copied. */
+export function bridgeChildEnv(
+  parent: NodeJS.ProcessEnv,
+  appworldRoot: string,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    APPWORLD_ROOT: appworldRoot,
+    PYTHONUNBUFFERED: "1",
+  };
+  for (const key of BRIDGE_ENV_ALLOW) {
+    if (key === "APPWORLD_ROOT" || key === "PYTHONUNBUFFERED") continue;
+    const value = parent[key];
+    if (typeof value === "string") env[key] = value;
+  }
+  return env;
+}
+
+export class BridgeProcess {
   private nextId = 1;
   private readonly pending = new Map<
     number,
@@ -42,13 +84,22 @@ class BridgeProcess {
   >();
   private chain: Promise<unknown> = Promise.resolve();
   private stderr = "";
-  private closed = false;
+  closed = false;
+  readonly prefix: string;
 
-  constructor(private readonly child: ChildProcessWithoutNullStreams) {
-    const lines = createInterface({ input: child.stdout });
+  constructor(
+    private readonly child: ChildProcess,
+    private readonly stdin: Writable,
+    proto: Readable,
+    stderr: Readable,
+    readonly nonce: string,
+    private readonly timeoutMs: number,
+  ) {
+    this.prefix = `LOOPITER ${nonce} `;
+    const lines = createInterface({ input: proto });
     lines.on("line", (line) => this.onLine(line));
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk: string) => {
+    stderr.setEncoding("utf8");
+    stderr.on("data", (chunk: string) => {
       this.stderr = `${this.stderr}${chunk}`.slice(-4_000);
     });
     child.on("exit", (code) => {
@@ -72,7 +123,7 @@ class BridgeProcess {
 
   async stop(): Promise<void> {
     if (this.closed) return;
-    this.child.stdin.end();
+    this.stdin.end();
     await new Promise<void>((resolve) => {
       const timer = setTimeout(() => {
         this.child.kill("SIGKILL");
@@ -89,21 +140,34 @@ class BridgeProcess {
     if (this.closed) return Promise.reject(new Error("AppWorld bridge is closed."));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.child.stdin.write(`${JSON.stringify({ ...body, id })}\n`, (error) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        this.closed = true;
+        this.child.kill("SIGKILL");
+        reject(new Error("AppWorld bridge request timed out."));
+      }, this.timeoutMs);
+      const finish = (fn: () => void) => {
+        clearTimeout(timer);
+        fn();
+      };
+      this.pending.set(id, {
+        resolve: (value) => finish(() => resolve(value)),
+        reject: (error) => finish(() => reject(error)),
+      });
+      this.stdin.write(`${JSON.stringify({ ...body, id })}\n`, (error) => {
         if (error) {
           this.pending.delete(id);
-          reject(error);
+          finish(() => reject(error));
         }
       });
     });
   }
 
   private onLine(line: string): void {
-    if (!line.startsWith("LOOPITER ")) return;
+    if (!line.startsWith(this.prefix)) return;
     let parsed: BridgeResult;
     try {
-      parsed = JSON.parse(line.slice("LOOPITER ".length)) as BridgeResult;
+      parsed = JSON.parse(line.slice(this.prefix.length)) as BridgeResult;
     } catch {
       return;
     }
@@ -134,12 +198,15 @@ export class PythonEnv implements EnvClient {
   private readonly bound = new Map<string, BridgeProcess>();
   private readonly scenarios = new Map<string, string>();
 
+  readonly nonce = randomBytes(16).toString("hex");
+
   constructor(
     private readonly python: string,
     private readonly bridgePath: string,
     private readonly appworldRoot: string,
     private readonly size: number,
     private readonly parentEnv: NodeJS.ProcessEnv,
+    private readonly timeoutMs = DEFAULT_BRIDGE_TIMEOUT_MS,
   ) {}
 
   async split(name: AllowedSplit): Promise<string[]> {
@@ -251,34 +318,57 @@ export class PythonEnv implements EnvClient {
   }
 
   private async acquire(): Promise<BridgeProcess> {
-    const ready = this.idle.pop();
-    if (ready) return ready;
-    if (this.all.length < this.size) {
-      const created = this.spawn();
-      this.all.push(created);
-      return created;
+    while (this.idle.length > 0) {
+      const ready = this.idle.pop();
+      if (ready && !ready.closed) return ready;
+      if (ready) this.remove(ready);
     }
+    if (this.all.length < this.size) return this.spawnReady();
     return new Promise((resolve) => this.waiters.push(resolve));
   }
 
   private release(process: BridgeProcess): void {
+    if (process.closed) {
+      this.remove(process);
+      return;
+    }
     const waiter = this.waiters.shift();
     if (waiter) waiter(process);
     else this.idle.push(process);
   }
 
-  private spawn(): BridgeProcess {
-    const env = { ...this.parentEnv };
-    delete env.AZURE_OPENAI_API_KEY;
-    delete env.OPENAI_API_KEY;
-    env.APPWORLD_ROOT = this.appworldRoot;
-    env.PYTHONUNBUFFERED = "1";
-    const child = spawn(this.python, [this.bridgePath], {
-      env,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    return new BridgeProcess(child);
+  private remove(process: BridgeProcess): void {
+    const all = this.all.indexOf(process);
+    if (all >= 0) this.all.splice(all, 1);
+    const idle = this.idle.indexOf(process);
+    if (idle >= 0) this.idle.splice(idle, 1);
   }
+
+  private async spawnReady(): Promise<BridgeProcess> {
+    const child = spawn(this.python, [this.bridgePath], {
+      env: bridgeChildEnv(this.parentEnv, this.appworldRoot),
+      stdio: ["pipe", "pipe", "pipe", "pipe"],
+    });
+    const stdin = child.stdin;
+    const stderr = child.stderr;
+    const proto = child.stdio[3];
+    if (!stdin || !stderr || !proto || !isReadable(proto))
+      throw new Error("AppWorld bridge pipes were not created.");
+    const process = new BridgeProcess(child, stdin, proto, stderr, this.nonce, this.timeoutMs);
+    this.all.push(process);
+    try {
+      await process.request({ op: "auth", nonce: this.nonce });
+      return process;
+    } catch (error) {
+      this.remove(process);
+      await process.stop();
+      throw error;
+    }
+  }
+}
+
+function isReadable(value: unknown): value is Readable {
+  return Boolean(value) && typeof value === "object" && "read" in (value as object);
 }
 
 function supervisorOf(value: unknown): TaskView["supervisor"] {
@@ -324,6 +414,8 @@ export interface FakeTask {
 export class FakeEnv implements EnvClient {
   readonly solutionCalls: string[] = [];
   readonly splitCalls: string[] = [];
+  readonly closeAttempts: string[] = [];
+  failAllCloses = false;
   private sessions = new Map<
     string,
     { taskId: string; completed: boolean; next: number }
@@ -386,7 +478,9 @@ export class FakeEnv implements EnvClient {
   async close(sessionId: string): Promise<TaskScore> {
     const session = this.sessions.get(sessionId);
     if (!session) throw new Error("Unknown environment session.");
+    this.closeAttempts.push(session.taskId);
     this.sessions.delete(sessionId);
+    if (this.failAllCloses) throw new Error("close failed");
     const task = this.tasks(session.taskId);
     const success = session.completed && task.successOnComplete;
     return {

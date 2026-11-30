@@ -255,9 +255,12 @@ export async function runPlaybookGate(input: {
   perCallTokens: number;
   stepTimeoutMs?: number;
   clock?: () => Date;
+  signal?: AbortSignal;
+  runId?: string;
+  onEpisode?: (episode: EpisodeResult) => Promise<void> | void;
 }): Promise<PlaybookGate> {
   const episodes: EpisodeResult[] = [];
-  const halted = { cap: false };
+  const halted = { cap: false, capReason: "total_cap" as CapStop["reason"] };
   const baselineScore = new Map<string, number>();
   const registry = new PlaybookRegistry();
   const policy = playbookPolicy({
@@ -288,15 +291,19 @@ export async function runPlaybookGate(input: {
             env: input.env,
             model: input.model,
             taskId,
+            runId: input.runId ?? "",
             arm: "playbook",
             split: "train",
             maxSteps: input.maxSteps,
             messagesFor: input.baselineMessages,
-            context: callContext(context),
+            context: callContext(context, input.signal),
           },
           episodes,
           halted,
+          input.onEpisode,
         );
+        // The first cycle tells the reflector only the id, success bit, and step count.
+        // A later cycle that adds trajectories must keep them on these optimization ids.
         summaries.push(
           `${episode.taskId} success=${episode.success ? 1 : 0} steps=${episode.steps}`,
         );
@@ -310,7 +317,7 @@ export async function runPlaybookGate(input: {
           },
           { role: "user", content: summaries.join("\n") },
         ],
-        callContext(context),
+        callContext(context, input.signal),
       );
       const curated = await input.model.complete(
         [
@@ -321,7 +328,7 @@ export async function runPlaybookGate(input: {
           },
           { role: "user", content: lessons.text },
         ],
-        callContext(context),
+        callContext(context, input.signal),
       );
       return [encodeBullets(parseBullets(curated.text))];
     },
@@ -332,20 +339,6 @@ export async function runPlaybookGate(input: {
       const cases = [];
       for (const example of batch.examples) {
         const taskId = taskIdOf(example);
-        const candidate = await scoreTask(
-          {
-            env: input.env,
-            model: input.model,
-            taskId,
-            arm: "playbook",
-            split: batch.partition,
-            maxSteps: input.maxSteps,
-            messagesFor: async (task) => appendSystem(await input.baselineMessages(task), extra),
-            context: callContext(context),
-          },
-          episodes,
-          halted,
-        );
         let baseline = baselineScore.get(taskId);
         if (baseline === undefined) {
           const episode = await scoreTask(
@@ -353,18 +346,40 @@ export async function runPlaybookGate(input: {
               env: input.env,
               model: input.model,
               taskId,
+              runId: input.runId ?? "",
               arm: "baseline",
               split: batch.partition,
               maxSteps: input.maxSteps,
               messagesFor: input.baselineMessages,
-              context: callContext(context),
+              context: callContext(context, input.signal),
             },
             episodes,
             halted,
+            input.onEpisode,
           );
+          if (episode.stopReason === "error")
+            throw new Error(`Baseline episode for ${taskId} failed. The task is excluded from both sides.`);
           baseline = episode.success ? 1 : 0;
           baselineScore.set(taskId, baseline);
         }
+        const candidate = await scoreTask(
+          {
+            env: input.env,
+            model: input.model,
+            taskId,
+            runId: input.runId ?? "",
+            arm: "playbook",
+            split: batch.partition,
+            maxSteps: input.maxSteps,
+            messagesFor: async (task) => appendSystem(await input.baselineMessages(task), extra),
+            context: callContext(context, input.signal),
+          },
+          episodes,
+          halted,
+          input.onEpisode,
+        );
+        if (candidate.stopReason === "error")
+          throw new Error(`Candidate episode for ${taskId} failed. The task is excluded from both sides.`);
         cases.push({
           id: example.id,
           baseline,
@@ -423,7 +438,7 @@ export async function runPlaybookGate(input: {
   const servedBaseline = halted.cap || !accepted || servedIsBaseline(bullets);
   return {
     state: halted.cap ? "failed" : result.state,
-    reason: halted.cap ? "total_cap" : result.reason,
+    reason: halted.cap ? halted.capReason : result.reason,
     bullets: servedBaseline ? [] : bullets,
     servedBaseline,
     episodes,
@@ -441,21 +456,32 @@ async function scoreTask(
     maxSteps: number;
     messagesFor: (task: TaskView & { sessionId: string }) => ChatMessage[] | Promise<ChatMessage[]>;
     context?: ModelCallContext;
+    runId?: string;
   },
   episodes: EpisodeResult[],
-  halted: { cap: boolean },
+  halted: { cap: boolean; capReason: CapStop["reason"] },
+  onEpisode?: (episode: EpisodeResult) => Promise<void> | void,
 ): Promise<EpisodeResult> {
-  const episode = await runEpisode(input);
-  episodes.push(episode);
-  if (episode.stopReason === "cap") {
-    halted.cap = true;
-    throw new CapStop("total_cap");
-  }
+  const finish = async (episode: EpisodeResult) => {
+    episodes.push(episode);
+    await onEpisode?.(episode);
+    if (episode.stopReason === "cap") {
+      halted.cap = true;
+      halted.capReason = episode.capReason ?? "total_cap";
+      throw new CapStop(halted.capReason);
+    }
+    if (episode.stopReason === "interrupted") throw new Error("Interrupted.");
+    return episode;
+  };
+  let episode = await finish(await runEpisode(input));
+  if (input.arm === "baseline" && episode.stopReason === "error")
+    episode = await finish(await runEpisode(input));
   return episode;
 }
 
-function callContext(context: CallbackContext): ModelCallContext {
-  return { meter: context.meter.bind(context), signal: context.signal };
+function callContext(context: CallbackContext, extra?: AbortSignal): ModelCallContext {
+  const signal = extra ? AbortSignal.any([context.signal, extra]) : context.signal;
+  return { meter: context.meter.bind(context), signal };
 }
 
 function taskIdOf(row: DatasetRow): string {

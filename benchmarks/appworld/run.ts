@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -7,6 +8,7 @@ import { formatUsd } from "../kb-qa/money.js";
 import { mulberry32, shuffle } from "../kb-qa/stats.js";
 import {
   ARMS,
+  DEFAULT_BRIDGE_TIMEOUT_MS,
   DEFAULT_CONCURRENCY,
   DEFAULT_DEMO_TOKEN_BUDGET,
   DEFAULT_DEPLOYMENT,
@@ -43,7 +45,14 @@ import {
   type ChatModel,
 } from "./model.js";
 import { runPlaybookGate, type PlaybookGate } from "./playbook.js";
-import { armReport, queueEpisode, writeReport, type AppWorldReport } from "./report.js";
+import {
+  armReport,
+  episodeKey,
+  queueEpisode,
+  readEpisodes,
+  writeReport,
+  type AppWorldReport,
+} from "./report.js";
 import { runEpisode, type EpisodeResult, type EpisodeSplit } from "./react.js";
 import { STRONG_PROMPT } from "./strong-prompt.js";
 import { ensureHeldOutLock, planSplits } from "./splits.js";
@@ -64,6 +73,10 @@ export interface RunOptions {
   perCallTokens?: number;
   stepTimeoutMs?: number;
   onProgress?: (line: string) => void;
+  prices: LivePrices;
+  signal?: AbortSignal;
+  resume?: boolean;
+  runId?: string;
 }
 
 export interface RunResult {
@@ -84,6 +97,12 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
   await ensureHeldOutLock(lockPath, plan.lock);
   const jsonlPath = join(options.reportDir, "episodes.jsonl");
   const reportPath = join(options.reportDir, "report.json");
+  const prior = await readEpisodes(jsonlPath);
+  if (prior.length > 0 && !options.resume)
+    throw new Error("Episode log already has rows. Pass --resume to continue.");
+  const done = new Map<string, EpisodeResult>();
+  for (const row of prior) if (!row.incomplete) done.set(episodeKey(row), row);
+  const runId = options.runId ?? randomBytes(8).toString("hex");
   const heldOut = new Map<ArmName, EpisodeResult[]>();
   const finishedArms = new Set<ArmName>();
   let playbook: PlaybookGate | null = null;
@@ -96,6 +115,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
     const report: AppWorldReport = {
       schemaVersion: 1,
       complete,
+      runId,
       seed: options.seed,
       stopped: stopped ? { reason: stopReason } : null,
       arms: options.arms
@@ -124,6 +144,10 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
   };
 
   try {
+    if (options.signal?.aborted) {
+      stopped = true;
+      stopReason = "interrupted";
+    }
     for (const arm of ["baseline", "strong", "icl"] as const) {
       if (!options.arms.includes(arm) || stopped) continue;
       const demos =
@@ -131,6 +155,8 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
           ? await loadDemos(options.env, splits.train, options.seed, options.demoTokenBudget)
           : [];
       const messagesFor = await messagesForArm(options, arm, demos, []);
+      const armEpisodes: EpisodeResult[] = [];
+      heldOut.set(arm, armEpisodes);
       const episodes = await runPool({
         ...options,
         taskIds: plan.heldOut,
@@ -139,11 +165,17 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
         messagesFor,
         jsonlPath,
         spend,
+        prices: options.prices,
+        runId,
+        done,
+        sink: armEpisodes,
+        onEpisode: async () => {
+          await publish(false);
+        },
       });
-      heldOut.set(arm, episodes.episodes);
       if (episodes.stopped) {
         stopped = true;
-        stopReason = "total_cap";
+        stopReason = episodes.reason;
       } else finishedArms.add(arm);
       await publish(false);
       options.onProgress?.(`${arm} held-out ${episodes.episodes.length}/${plan.heldOut.length}`);
@@ -163,18 +195,22 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
         baselineMessages,
         perCallTokens: options.perCallTokens ?? 500_000,
         ...(options.stepTimeoutMs === undefined ? {} : { stepTimeoutMs: options.stepTimeoutMs }),
+        ...(options.signal ? { signal: options.signal } : {}),
+        runId,
+        onEpisode: async (episode) => {
+          if (done.has(episodeKey(episode))) return;
+          addSpend(spend, episode, options.prices);
+          await queueEpisode(jsonlPath, episode);
+          await publish(false);
+        },
       });
-      for (const episode of playbook.episodes) {
-        addSpend(spend, episode);
-        await queueEpisode(jsonlPath, episode);
-      }
       const gateSettled =
         playbook.state === "completed" ||
         playbook.state === "no_improvement" ||
         playbook.state === "waiting_for_evidence";
       if (playbook.stopped || !gateSettled) {
         stopped = true;
-        stopReason = playbook.stopped ? "total_cap" : playbook.reason;
+        stopReason = playbook.reason;
         heldOut.set("playbook", []);
       } else if (playbook.servedBaseline) {
         finishedArms.add("playbook");
@@ -183,10 +219,14 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
           arm: "playbook" as const,
           reused: true,
         }));
-        for (const episode of reused) await queueEpisode(jsonlPath, episode);
+        for (const episode of reused) {
+          if (!done.has(episodeKey(episode))) await queueEpisode(jsonlPath, episode);
+        }
         heldOut.set("playbook", reused);
       } else {
         const messagesFor = await messagesForArm(options, "playbook", [], playbook.bullets);
+        const armEpisodes: EpisodeResult[] = [];
+        heldOut.set("playbook", armEpisodes);
         const episodes = await runPool({
           ...options,
           taskIds: plan.heldOut,
@@ -195,11 +235,17 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
           messagesFor,
           jsonlPath,
           spend,
+          prices: options.prices,
+          runId,
+          done,
+          sink: armEpisodes,
+          onEpisode: async () => {
+            await publish(false);
+          },
         });
-        heldOut.set("playbook", episodes.episodes);
         if (episodes.stopped) {
           stopped = true;
-          stopReason = "total_cap";
+          stopReason = episodes.reason;
         } else finishedArms.add("playbook");
       }
       await publish(false);
@@ -276,17 +322,35 @@ async function runPool(input: {
   messagesFor: (task: TaskView & { sessionId: string }) => ChatMessage[] | Promise<ChatMessage[]>;
   jsonlPath: string;
   spend: AppWorldReport["spend"];
+  prices: LivePrices;
+  runId: string;
+  done: Map<string, EpisodeResult>;
+  sink: EpisodeResult[];
+  signal?: AbortSignal;
+  onEpisode?: () => Promise<void>;
   onProgress?: (line: string) => void;
-}): Promise<{ episodes: EpisodeResult[]; stopped: boolean }> {
-  const episodes: EpisodeResult[] = [];
+}): Promise<{ episodes: EpisodeResult[]; stopped: boolean; reason: string }> {
+  const episodes = input.sink;
   let stopped = false;
+  let reason = "";
   let cursor = 0;
-  const workers = Array.from({ length: Math.min(input.concurrency, input.taskIds.length) }, async () => {
+  const width = Math.min(input.concurrency, Math.max(input.taskIds.length, 1));
+  const workers = Array.from({ length: width }, async () => {
     for (;;) {
-      if (stopped) return;
+      if (stopped || input.signal?.aborted) {
+        stopped = true;
+        if (!reason) reason = "interrupted";
+        return;
+      }
       const index = cursor++;
       const taskId = input.taskIds[index];
       if (taskId === undefined) return;
+      const key = episodeKey({ arm: input.arm, split: input.split, taskId });
+      const prior = input.done.get(key);
+      if (prior) {
+        episodes.push(prior);
+        continue;
+      }
       const episode = await runEpisode({
         env: input.env,
         model: input.model,
@@ -295,18 +359,25 @@ async function runPool(input: {
         split: input.split,
         maxSteps: input.maxSteps,
         messagesFor: input.messagesFor,
+        runId: input.runId,
+        ...(input.signal ? { context: { signal: input.signal } } : {}),
       });
-      addSpend(input.spend, episode);
+      addSpend(input.spend, episode, input.prices);
       await queueEpisode(input.jsonlPath, episode);
+      input.done.set(key, episode);
       episodes.push(episode);
+      await input.onEpisode?.();
       input.onProgress?.(
         `${input.arm} ${input.split} ${episodes.length}/${input.taskIds.length} ${episode.success ? "pass" : "fail"}`,
       );
-      if (episode.stopReason === "cap") stopped = true;
+      if (episode.stopReason === "cap" || episode.stopReason === "interrupted") {
+        stopped = true;
+        reason = episode.capReason ?? episode.stopReason;
+      }
     }
   });
   await Promise.all(workers);
-  return { episodes, stopped };
+  return { episodes, stopped, reason };
 }
 
 function emptySpend(): AppWorldReport["spend"] {
@@ -320,7 +391,20 @@ function emptySpend(): AppWorldReport["spend"] {
   };
 }
 
-function addSpend(spend: AppWorldReport["spend"], episode: EpisodeResult): void {
+function addSpend(
+  spend: AppWorldReport["spend"],
+  episode: EpisodeResult,
+  prices: LivePrices,
+): void {
+  if (episode.reused) return;
+  spend.totalMicroUsd += liveCostMicroUsd(
+    {
+      input: episode.inputTokens,
+      output: episode.outputTokens,
+      cached: Math.min(episode.cachedInputTokens, episode.inputTokens),
+    },
+    prices,
+  );
   spend.calls += episode.steps;
   spend.inputTokens += episode.inputTokens;
   spend.outputTokens += episode.outputTokens;
@@ -364,7 +448,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
     if (seeds !== 1) throw new Error("This harness runs one seed. Pass --seeds 1.");
     const seed = positiveInt(option(argv, "--seed") ?? String(DEFAULT_SEED), "--seed");
     const maxSteps = positiveInt(option(argv, "--max-steps") ?? String(DEFAULT_MAX_STEPS), "--max-steps", DEFAULT_MAX_STEPS);
-    const prices = pricesFromEnv(env, false);
+    const prices = pricesFromEnv(env);
     const deployment =
       option(argv, "--deployment") ?? (env.AZURE_OPENAI_DEPLOYMENT?.trim() || DEFAULT_DEPLOYMENT);
     if (argv.includes("--estimate")) {
@@ -420,13 +504,25 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
       stopAtWarn: argv.includes("--stop-at-warn"),
       secrets: [apiKey, ...secrets],
     });
+    const bridgeTimeoutMs =
+      positiveInt(
+        option(argv, "--bridge-timeout-seconds") ?? String(DEFAULT_BRIDGE_TIMEOUT_MS / 1000),
+        "--bridge-timeout-seconds",
+      ) * 1000;
     const world = new PythonEnv(
       python,
       bridge,
       root,
       positiveInt(option(argv, "--concurrency") ?? String(DEFAULT_CONCURRENCY), "--concurrency", 8),
       env,
+      bridgeTimeoutMs,
     );
+    const abort = new AbortController();
+    const stop = () => {
+      abort.abort();
+    };
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
     try {
       if (argv.includes("--calibrate")) {
         const count = positiveInt(option(argv, "--calibrate") ?? "1", "--calibrate");
@@ -458,11 +554,16 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
         reactPromptPath: prompt,
         perCallTokens: 500_000,
         stepTimeoutMs: 7_200_000,
+        prices,
+        signal: abort.signal,
+        resume: argv.includes("--resume"),
         onProgress: (line) => process.stderr.write(`${redactSecrets(line, [apiKey])}\n`),
       });
       process.stdout.write(`${result.report.complete ? "complete" : "incomplete"} ${join(reportDir, "report.json")}\n`);
       return result.stopped ? 1 : 0;
     } finally {
+      process.off("SIGINT", stop);
+      process.off("SIGTERM", stop);
       await world.closeAll();
     }
   } catch (error) {
@@ -489,6 +590,7 @@ async function calibrate(input: {
   await ensureHeldOutLock(join(input.reportDir, "held-out.lock.json"), plan.lock);
   const ids = shuffle([...train].sort(), mulberry32(input.seed)).slice(0, input.count);
   const spend = emptySpend();
+  const sink: EpisodeResult[] = [];
   const pool = await runPool({
     env: input.world,
     model: input.model,
@@ -500,6 +602,10 @@ async function calibrate(input: {
     messagesFor: (task) => input.world.render(task.sessionId, input.prompt),
     jsonlPath: join(input.reportDir, "calibrate.jsonl"),
     spend,
+    prices: input.prices,
+    runId: randomBytes(8).toString("hex"),
+    done: new Map(),
+    sink,
   });
   const episodes = pool.episodes;
   const inputTokens = sum(episodes, (episode) => episode.inputTokens);

@@ -16,7 +16,7 @@ import {
   type TokenUse,
 } from "../kb-qa/live.js";
 import { rateLimitDelayMs, readUsage } from "../../examples/prompt-improvement/provider.js";
-import { DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_PRICES, MAX_OUTPUT_TOKENS } from "./constants.js";
+import { DEFAULT_MAX_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS } from "./constants.js";
 import type { ChatMessage } from "./messages.js";
 
 export type { ChatMessage } from "./messages.js";
@@ -55,42 +55,32 @@ export class AuthStop extends Error {
   }
 }
 
-export function pricesFromEnv(env: NodeJS.ProcessEnv, requireExplicit: boolean): LivePrices {
+/** Live and estimate runs both require the three price variables. There is no built-in price table. */
+export function pricesFromEnv(env: NodeJS.ProcessEnv): LivePrices {
   return {
-    inputUsdPerMillion: priceOf(env, LIVE_ENV.priceInput, DEFAULT_PRICES.inputUsdPerMillion, requireExplicit),
-    cachedInputUsdPerMillion: priceOf(
-      env,
-      LIVE_ENV.priceCached,
-      DEFAULT_PRICES.cachedInputUsdPerMillion,
-      false,
-    ),
-    outputUsdPerMillion: priceOf(
-      env,
-      LIVE_ENV.priceOutput,
-      DEFAULT_PRICES.outputUsdPerMillion,
-      requireExplicit,
-    ),
+    inputUsdPerMillion: priceOf(env, LIVE_ENV.priceInput, false),
+    cachedInputUsdPerMillion: priceOf(env, LIVE_ENV.priceCached, true),
+    outputUsdPerMillion: priceOf(env, LIVE_ENV.priceOutput, false),
   };
 }
 
-function priceOf(
-  env: NodeJS.ProcessEnv,
-  name: string,
-  fallback: number,
-  required: boolean,
-): number {
+function priceOf(env: NodeJS.ProcessEnv, name: string, allowZero: boolean): number {
   const raw = env[name];
-  if (raw === undefined || raw.trim() === "") {
-    if (required) throw new LiveGateError(`Missing ${name}. Refusing to start.`);
-    return fallback;
-  }
+  if (raw === undefined || raw.trim() === "")
+    throw new LiveGateError(`Missing ${name}. Refusing to start.`);
   if (!/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(raw.trim()))
-    throw new LiveGateError(`${name} must be a finite number greater than or equal to zero.`);
+    throw new LiveGateError(
+      allowZero
+        ? `${name} must be a finite number greater than or equal to zero.`
+        : `${name} must be a finite number greater than zero.`,
+    );
   const value = Number(raw.trim());
-  if (!Number.isFinite(value) || value < 0)
-    throw new LiveGateError(`${name} must be a finite number greater than or equal to zero.`);
-  if (required && !(value > 0))
-    throw new LiveGateError(`${name} must be a finite number greater than zero.`);
+  if (!Number.isFinite(value) || value < 0 || (!allowZero && !(value > 0)))
+    throw new LiveGateError(
+      allowZero
+        ? `${name} must be a finite number greater than or equal to zero.`
+        : `${name} must be a finite number greater than zero.`,
+    );
   return value;
 }
 
@@ -141,6 +131,7 @@ export class BudgetedModel implements ChatModel {
   private readonly tokens: TokenMinuteWindow;
   private readonly requests: RequestMinuteWindow;
   readonly secrets: readonly string[];
+  private readonly sleeper: (ms: number) => Promise<void>;
 
   constructor(
     private readonly inner: ChatModel,
@@ -160,6 +151,7 @@ export class BudgetedModel implements ChatModel {
     this.secrets = options.secrets;
     const now = options.now ?? Date.now;
     const sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.sleeper = sleep;
     this.tokens = new TokenMinuteWindow(pacedTokenLimit(options.maxTokensPerMinute), now, sleep);
     this.requests = new RequestMinuteWindow(
       pacedTokenLimit(options.maxRequestsPerMinute),
@@ -172,46 +164,67 @@ export class BudgetedModel implements ChatModel {
   readonly stopAtWarn: boolean;
 
   async complete(messages: readonly ChatMessage[], context?: ModelCallContext): Promise<ChatResult> {
-    context?.signal?.throwIfAborted();
-    const worst = worstCaseUse(messages, this.maxOutputTokens);
-    const held = await this.lock(async () => {
-      if (!this.ledger.allow(worst, this.stopAtWarn))
-        throw new CapStop(this.ledger.stopReason ?? "total_cap");
-      return this.ledger.beginAttempt(worst, context?.signal);
-    });
-    let sent = false;
-    let settled = false;
-    try {
-      await this.requests.acquire(undefined, context?.signal);
-      await this.tokens.acquire(worst.input + worst.output, undefined, context?.signal);
-      const run = async () => {
-        sent = true;
-        return this.inner.complete(messages, context);
-      };
-      const result = context?.meter
-        ? await context.meter(worst.input + worst.output, async () => {
-            const value = await run();
-            const tokens = value.inputTokens + value.outputTokens;
-            return { value, tokens };
-          })
-        : await run();
-      const actual: TokenUse = {
-        input: result.inputTokens,
-        output: result.outputTokens,
-        cached: Math.min(result.cachedInputTokens, result.inputTokens),
-      };
-      await this.lock(() => this.ledger.finishAttempt(held, actual, true, context?.signal));
-      settled = true;
-      return result;
-    } catch (error) {
-      if (!settled) {
-        if (sent)
-          await this.lock(() => this.ledger.finishAttempt(held, worst, false, context?.signal));
-        else await this.lock(() => this.ledger.releaseAttempt(held, context?.signal));
+    const maxAttempts = 4;
+    let last: Error | null = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      context?.signal?.throwIfAborted();
+      const worst = worstCaseUse(messages, this.maxOutputTokens);
+      const held = await this.lock(async () => {
+        if (!this.ledger.allow(worst, this.stopAtWarn))
+          throw new CapStop(this.ledger.stopReason ?? "total_cap");
+        return this.ledger.beginAttempt(worst, context?.signal);
+      });
+      let sent = false;
+      let settled = false;
+      try {
+        await this.requests.acquire(undefined, context?.signal);
+        await this.tokens.acquire(worst.input + worst.output, undefined, context?.signal);
+        const run = async () => {
+          sent = true;
+          return this.inner.complete(messages, context);
+        };
+        const result = context?.meter
+          ? await context.meter(worst.input + worst.output, async () => {
+              const value = await run();
+              const tokens = value.inputTokens + value.outputTokens;
+              return { value, tokens };
+            })
+          : await run();
+        const actual: TokenUse = {
+          input: result.inputTokens,
+          output: result.outputTokens,
+          cached: Math.min(result.cachedInputTokens, result.inputTokens),
+        };
+        await this.lock(() => this.ledger.finishAttempt(held, actual, true, context?.signal));
+        settled = true;
+        return result;
+      } catch (error) {
+        if (!settled) {
+          if (sent)
+            await this.lock(() => this.ledger.finishAttempt(held, worst, false, context?.signal));
+          else await this.lock(() => this.ledger.releaseAttempt(held, context?.signal));
+        }
+        if (error instanceof CapStop || error instanceof AuthStop) throw error;
+        const redacted = new Error(redactSecrets(errorText(error), this.secrets));
+        if (error instanceof RetryableStatus && attempt < maxAttempts) {
+          last = redacted;
+          const wait = rateLimitDelayMs({
+            headers: error.headers,
+            retryIndex: attempt,
+            maxWaitMs: 60_000,
+            random: Math.random,
+          });
+          await this.sleep(wait);
+          continue;
+        }
+        throw redacted;
       }
-      if (error instanceof CapStop || error instanceof AuthStop) throw error;
-      throw new Error(redactSecrets(errorText(error), this.secrets));
     }
+    throw last ?? new Error("Model request failed.");
+  }
+
+  private sleep(ms: number): Promise<void> {
+    return this.sleeper(ms);
   }
 }
 
@@ -248,25 +261,7 @@ export class AzureChatModel implements ChatModel {
   constructor(private readonly options: AzureChatOptions) {}
 
   async complete(messages: readonly ChatMessage[], context?: ModelCallContext): Promise<ChatResult> {
-    let last: Error | null = null;
-    for (let attempt = 1; attempt <= 4; attempt += 1) {
-      try {
-        return await this.once(messages, context);
-      } catch (error) {
-        if (error instanceof AuthStop) throw error;
-        if (!(error instanceof RetryableStatus) || attempt === 4) throw error;
-        last = error;
-        const wait = rateLimitDelayMs({
-          headers: error.headers,
-          retryIndex: attempt,
-          maxWaitMs: 60_000,
-          random: Math.random,
-        });
-        await new Promise((resolve) => setTimeout(resolve, wait));
-        context?.signal?.throwIfAborted();
-      }
-    }
-    throw last ?? new Error("Model request failed.");
+    return this.once(messages, context);
   }
 
   private async once(messages: readonly ChatMessage[], context?: ModelCallContext): Promise<ChatResult> {
@@ -288,7 +283,10 @@ export class AzureChatModel implements ChatModel {
         body: JSON.stringify(requestBody(messages, this.options)),
       });
     } catch (error) {
-      if (signal.aborted && !context?.signal?.aborted) throw new RetryableStatus(408, new Headers());
+      if (context?.signal?.aborted) throw error;
+      const name = error && typeof error === "object" ? (error as { name?: string }).name : "";
+      if (name === "TimeoutError" || name === "AbortError" || signal.aborted)
+        throw new RetryableStatus(408, new Headers());
       throw error;
     }
     if (!response.ok) {

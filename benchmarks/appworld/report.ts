@@ -1,4 +1,5 @@
-import { appendFile, mkdir, rename, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import {
   exactMcNemar,
@@ -26,6 +27,7 @@ export interface ArmReport {
   tasks: number;
   successes: number;
   rate: number;
+  infraErrors: number;
   incomplete: boolean;
   scenarioGoalCompletion: number | null;
   scenarios: number;
@@ -35,6 +37,7 @@ export interface ArmReport {
 export interface AppWorldReport {
   schemaVersion: 1;
   complete: boolean;
+  runId: string;
   seed: number;
   stopped: { reason: string } | null;
   arms: ArmReport[];
@@ -54,6 +57,31 @@ export interface AppWorldReport {
   };
 }
 
+/** Parses a JSONL log. A torn final line, or any line that is not JSON, is skipped. */
+export async function readEpisodes(path: string): Promise<EpisodeResult[]> {
+  let text: string;
+  try {
+    text = await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+  const rows: EpisodeResult[] = [];
+  for (const line of text.split("\n")) {
+    if (!line) continue;
+    try {
+      rows.push(JSON.parse(line) as EpisodeResult);
+    } catch {
+      // A crash can leave a partial last line. Ignore it.
+    }
+  }
+  return rows;
+}
+
+export function episodeKey(episode: Pick<EpisodeResult, "arm" | "split" | "taskId">): string {
+  return `${episode.arm}\t${episode.split}\t${episode.taskId}`;
+}
+
 export async function appendEpisode(path: string, episode: EpisodeResult): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
   await appendFile(path, `${JSON.stringify(episode)}\n`, { mode: 0o600 });
@@ -61,7 +89,7 @@ export async function appendEpisode(path: string, episode: EpisodeResult): Promi
 
 export async function writeReport(path: string, report: AppWorldReport): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
-  const temporary = `${path}.${process.pid}.tmp`;
+  const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   await writeFile(temporary, `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600 });
   await rename(temporary, path);
 }
@@ -72,19 +100,21 @@ export function armReport(
   baseline: readonly EpisodeResult[] | null,
   incomplete: boolean,
 ): ArmReport {
-  const finished = episodes.filter((episode) => episode.split === "held-out");
-  const successes = finished.filter((episode) => episode.success).length;
-  const scenarios = scenarioGoal(finished);
+  const heldOut = episodes.filter((episode) => episode.split === "held-out");
+  const scored = heldOut.filter((episode) => !episode.incomplete);
+  const successes = scored.filter((episode) => episode.success).length;
+  const scenarios = scenarioGoal(scored);
   return {
     arm,
-    tasks: finished.length,
+    tasks: scored.length,
     successes,
-    rate: finished.length === 0 ? 0 : successes / finished.length,
+    rate: scored.length === 0 ? 0 : successes / scored.length,
+    infraErrors: heldOut.filter((episode) => episode.stopReason === "error").length,
     incomplete,
     scenarioGoalCompletion: scenarios.scenarios === 0 ? null : scenarios.rate,
     scenarios: scenarios.scenarios,
     pairedVsBaseline:
-      arm === "baseline" || !baseline ? null : pairAgainst(baseline, finished),
+      arm === "baseline" || !baseline ? null : pairAgainst(baseline, scored),
   };
 }
 

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import type { Readable } from "node:stream";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -18,25 +19,35 @@ import {
   assertAllowedSplit,
   type AllowedSplit,
 } from "./constants.js";
-import { FakeEnv } from "./env.js";
+import { bridgeChildEnv, FakeEnv, PythonEnv } from "./env.js";
 import { estimatePlan, renderEstimate } from "./estimate.js";
 import { extractPython } from "./messages.js";
 import type { ChatMessage } from "./messages.js";
 import {
   AzureChatModel,
   BudgetedModel,
+  CapStop,
   FakeChatModel,
   azureResponsesUrl,
   pricesFromEnv,
   secretValues,
   usdToMicro,
+  worstCaseUse,
+  type ChatModel,
 } from "./model.js";
 import { decodeBullets, encodeBullets, playbookPolicy } from "./playbook.js";
 import { runEpisode } from "./react.js";
+import { readEpisodes } from "./report.js";
 import { parseArms, runArms } from "./run.js";
 import { ensureHeldOutLock, heldOutLock, planSplits, splitDev } from "./splits.js";
 
 const KEY = "super-secret-key-value";
+const PRICE_ENV = {
+  LOOPITER_BENCH_PRICE_INPUT_PER_1M: "1",
+  LOOPITER_BENCH_PRICE_CACHED_INPUT_PER_1M: "0",
+  LOOPITER_BENCH_PRICE_OUTPUT_PER_1M: "2",
+};
+const TEST_PRICES = pricesFromEnv(PRICE_ENV);
 
 function ids(prefix: string, count: number): string[] {
   return Array.from({ length: count }, (_, index) => `${prefix}_${String(index).padStart(3, "0")}`);
@@ -108,9 +119,9 @@ test("hard cap stops the run and writes a partial report", async () => {
   const directory = await mkdtemp(join(tmpdir(), "appworld-cap-"));
   const ledger = await LiveLedger.open(join(directory, "ledger.json"), {
     totalMicroUsd: 1,
-    invocationMicroUsd: 1,
+    invocationMicroUsd: usdToMicro(1),
     warnMicroUsd: 1,
-  }, pricesFromEnv({}, false));
+  }, TEST_PRICES);
   const inner = new FakeChatModel(() => "```python\nprint(1)\n```");
   const model = new BudgetedModel(inner, ledger, {
     maxOutputTokens: 64,
@@ -129,6 +140,7 @@ test("hard cap stops the run and writes a partial report", async () => {
     demoTokenBudget: 100,
     reportDir: directory,
     reactPromptText: "baseline instructions",
+    prices: TEST_PRICES,
   });
   assert.equal(result.stopped, true);
   assert.equal(result.report.complete, false);
@@ -190,6 +202,7 @@ test("playbook candidate is proposed, gated, and scored only when it is not the 
     reportDir: directory,
     reactPromptText: "baseline instructions",
     perCallTokens: 8_000,
+    prices: TEST_PRICES,
   });
   assert.equal(accepted.report.complete, true);
   assert.equal(accepted.report.playbook?.servedBaseline, false);
@@ -215,6 +228,7 @@ test("playbook candidate is proposed, gated, and scored only when it is not the 
     reportDir: rejectedDir,
     reactPromptText: "baseline instructions",
     perCallTokens: 8_000,
+    prices: TEST_PRICES,
   });
   assert.equal(rejected.report.playbook?.servedBaseline, true);
   const lines = (await readFile(join(rejectedDir, "episodes.jsonl"), "utf8"))
@@ -244,23 +258,20 @@ test("the challenge split and the gepa arm are refused", () => {
   assert.deepEqual(parseArms("playbook,baseline,strong"), ["baseline", "strong", "playbook"]);
 });
 
-test("the bridge refuses the challenge split without importing AppWorld", () => {
+test("the bridge refuses the challenge split without importing AppWorld", async () => {
   const bridge = join(repoRoot(import.meta.url), "benchmarks/appworld/bridge.py");
   const compiled = spawnSync("python3", ["-m", "py_compile", bridge], {
     encoding: "utf8",
     env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
   });
   assert.equal(compiled.status, 0, compiled.stderr);
-  const input = `${JSON.stringify({ id: 1, op: "ping" })}\n${JSON.stringify({ id: 2, op: "split", name: FORBIDDEN_SPLIT })}\n`;
-  const child = spawnSync("python3", [bridge], {
-    input,
-    encoding: "utf8",
-    env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
-  });
-  assert.equal(child.status, 0, child.stderr);
-  assert.match(child.stdout, /"pong": true/);
-  assert.match(child.stdout, /challenge split/);
-  assert.equal(child.stdout.includes("appworld"), false);
+  const spoken = await speak(bridge, [
+    { id: 1, op: "ping" },
+    { id: 2, op: "split", name: FORBIDDEN_SPLIT },
+  ]);
+  assert.match(spoken.proto, /"pong": true/);
+  assert.match(spoken.proto, /challenge split/);
+  assert.equal(spoken.proto.includes("appworld"), false);
 });
 
 test("the api key is not present in model errors or the estimate", async () => {
@@ -284,7 +295,7 @@ test("the api key is not present in model errors or the estimate", async () => {
     totalMicroUsd: usdToMicro(10),
     invocationMicroUsd: usdToMicro(10),
     warnMicroUsd: usdToMicro(1),
-  }, pricesFromEnv({}, false));
+  }, TEST_PRICES);
   const budgeted = new BudgetedModel(model, ledger, {
     maxOutputTokens: 32,
     maxTokensPerMinute: 0,
@@ -307,7 +318,7 @@ test("the api key is not present in model errors or the estimate", async () => {
     {
       cwd: root,
       encoding: "utf8",
-      env: { ...process.env, AZURE_OPENAI_API_KEY: KEY },
+      env: { ...process.env, ...PRICE_ENV, AZURE_OPENAI_API_KEY: KEY },
     },
   );
   assert.equal(estimate.status, 0, estimate.stderr);
@@ -321,7 +332,7 @@ test("the api key is not present in model errors or the estimate", async () => {
   assert.equal(plan.episodes.auditBaseline + plan.episodes.auditPlaybook, 58);
   const text = renderEstimate({
     plan,
-    prices: pricesFromEnv({}, false),
+    prices: TEST_PRICES,
     maxSteps: 50,
     deployment: "deployment-under-test",
   });
@@ -329,3 +340,312 @@ test("the api key is not present in model errors or the estimate", async () => {
   assert.match(text, /likely:/);
   assert.match(text, /high:/);
 });
+
+test("missing prices are refused for a live run and for an estimate", () => {
+  assert.throws(() => pricesFromEnv({}), /LOOPITER_BENCH_PRICE_INPUT_PER_1M/);
+  assert.throws(
+    () =>
+      pricesFromEnv({
+        LOOPITER_BENCH_PRICE_INPUT_PER_1M: "1",
+        LOOPITER_BENCH_PRICE_OUTPUT_PER_1M: "2",
+      }),
+    /LOOPITER_BENCH_PRICE_CACHED_INPUT_PER_1M/,
+  );
+  const root = repoRoot(import.meta.url);
+  const live = spawnSync(
+    process.execPath,
+    ["dist/benchmarks/appworld/run.js", "--seeds", "1", "--report-dir", "reports/unused", "--hard-cap-usd", "1", "--warn-usd", "1"],
+    { cwd: root, encoding: "utf8", env: { ...process.env, AZURE_OPENAI_API_KEY: KEY } },
+  );
+  assert.notEqual(live.status, 0);
+  assert.match(`${live.stdout}${live.stderr}`, /LOOPITER_BENCH_PRICE_INPUT_PER_1M/);
+  assert.equal(`${live.stdout}${live.stderr}`.includes(KEY), false);
+});
+
+test("a provider failure is an incomplete infra error and is left out of the success rate", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-infra-"));
+  const model = new FakeChatModel((messages) => {
+    if (messages.some((message) => message.role === "assistant")) throw new Error("provider down");
+    return "```python\nprint(1)\n```";
+  });
+  const result = await runArms({
+    env: new FakeEnv(catalog()),
+    model,
+    seed: 1,
+    arms: ["baseline"],
+    maxSteps: 2,
+    concurrency: 1,
+    demoTokenBudget: 100,
+    reportDir: directory,
+    reactPromptText: "baseline instructions",
+    prices: TEST_PRICES,
+  });
+  const arm = result.report.arms[0];
+  assert.ok(arm);
+  assert.equal(arm.infraErrors, 40);
+  assert.equal(arm.tasks, 0);
+  assert.equal(arm.successes, 0);
+  assert.equal(result.report.complete, true);
+  assert.ok(result.report.spend.totalMicroUsd > 0);
+  const rows = await readEpisodes(join(directory, "episodes.jsonl"));
+  assert.ok(rows.every((row) => row.incomplete && row.stopReason === "error" && row.inputTokens > 0));
+  assert.ok(rows.every((row) => row.runId === result.report.runId));
+});
+
+test("an errored baseline is retried once and does not accept the playbook", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-baseline-"));
+  const env = new FakeEnv(catalog());
+  const inner = bulletModel(true);
+  const model: ChatModel = {
+    async complete(messages, context) {
+      const blob = messages.map((message) => message.content).join("\n");
+      if (blob.includes("You are the curator")) env.failAllCloses = true;
+      return inner.complete(messages);
+    },
+  };
+  const result = await runArms({
+    env,
+    model,
+    seed: 1,
+    arms: ["baseline", "playbook"],
+    maxSteps: 1,
+    concurrency: 1,
+    demoTokenBudget: 100,
+    reportDir: directory,
+    reactPromptText: "baseline instructions",
+    perCallTokens: 8_000,
+    prices: TEST_PRICES,
+  });
+  assert.notEqual(result.report.playbook?.state, "completed");
+  assert.equal(result.report.playbook?.servedBaseline, true);
+  const devCloses = env.closeAttempts.filter((id) => id.startsWith("dev_"));
+  assert.equal(devCloses.length, 2);
+  assert.equal(devCloses[0], devCloses[1]);
+});
+
+test("retries record every attempt and stop when the next attempt would exceed the cap", async () => {
+  const messages = [{ role: "user" as const, content: "hello" }];
+  const prices = { inputUsdPerMillion: 1_000_000, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 1_000_000 };
+  const worst = worstCaseUse(messages, 8);
+  const ledgerFor = async (cap: number) =>
+    LiveLedger.open(join(await mkdtemp(join(tmpdir(), "appworld-retry-")), "ledger.json"), {
+      totalMicroUsd: cap,
+      invocationMicroUsd: cap,
+      warnMicroUsd: cap,
+    }, prices);
+  const okBody = {
+    status: "completed",
+    output: [{ type: "message", content: [{ type: "output_text", text: "```python\nprint(1)\n```" }] }],
+    usage: { input_tokens: 2, output_tokens: 1, input_tokens_details: { cached_tokens: 0 } },
+  };
+  let timeoutCalls = 0;
+  const timeoutLedger = await ledgerFor(usdToMicro(10_000_000));
+  const timeoutModel = new AzureChatModel({
+    endpoint: "https://example.openai.azure.com/",
+    apiKey: KEY,
+    deployment: "deployment-under-test",
+    apiVersion: "v1",
+    maxOutputTokens: 8,
+    timeoutMs: 1_000,
+    fetch: async () => {
+      timeoutCalls += 1;
+      if (timeoutCalls === 1) throw Object.assign(new Error("timed out"), { name: "TimeoutError" });
+      return new Response(JSON.stringify(okBody), { status: 200 });
+    },
+  });
+  const timeoutBudget = new BudgetedModel(timeoutModel, timeoutLedger, {
+    maxOutputTokens: 8,
+    maxTokensPerMinute: 0,
+    maxRequestsPerMinute: 0,
+    stopAtWarn: false,
+    secrets: [KEY],
+    sleep: async () => undefined,
+  });
+  await timeoutBudget.complete(messages);
+  assert.equal(timeoutCalls, 2);
+  assert.equal(timeoutLedger.attempts, 2);
+  assert.equal(timeoutLedger.calls, 1);
+  assert.ok(timeoutLedger.totalMicroUsd >= timeoutLedger.worstMicro(worst));
+
+  let serverCalls = 0;
+  const serverLedger = await ledgerFor(usdToMicro(10_000_000));
+  const serverModel = new AzureChatModel({
+    endpoint: "https://example.openai.azure.com/",
+    apiKey: KEY,
+    deployment: "deployment-under-test",
+    apiVersion: "v1",
+    maxOutputTokens: 8,
+    timeoutMs: 1_000,
+    fetch: async () => {
+      serverCalls += 1;
+      if (serverCalls === 1) return new Response("unavailable", { status: 500 });
+      return new Response(JSON.stringify(okBody), { status: 200 });
+    },
+  });
+  const serverBudget = new BudgetedModel(serverModel, serverLedger, {
+    maxOutputTokens: 8,
+    maxTokensPerMinute: 0,
+    maxRequestsPerMinute: 0,
+    stopAtWarn: false,
+    secrets: [KEY],
+    sleep: async () => undefined,
+  });
+  await serverBudget.complete(messages);
+  assert.equal(serverCalls, 2);
+  assert.equal(serverLedger.attempts, 2);
+  assert.ok(serverLedger.totalMicroUsd >= serverLedger.worstMicro(worst));
+
+  let cappedCalls = 0;
+  const cap = (await LiveLedger.open(join(await mkdtemp(join(tmpdir(), "appworld-cap2-")), "ledger.json"), {
+    totalMicroUsd: 1,
+    invocationMicroUsd: 1,
+    warnMicroUsd: 1,
+  }, prices)).worstMicro(worst);
+  const cappedLedger = await LiveLedger.open(join(await mkdtemp(join(tmpdir(), "appworld-cap3-")), "ledger.json"), {
+    totalMicroUsd: cap,
+    invocationMicroUsd: cap,
+    warnMicroUsd: cap,
+  }, prices);
+  const cappedModel = new AzureChatModel({
+    endpoint: "https://example.openai.azure.com/",
+    apiKey: KEY,
+    deployment: "deployment-under-test",
+    apiVersion: "v1",
+    maxOutputTokens: 8,
+    timeoutMs: 1_000,
+    fetch: async () => {
+      cappedCalls += 1;
+      return new Response("unavailable", { status: 502 });
+    },
+  });
+  const cappedBudget = new BudgetedModel(cappedModel, cappedLedger, {
+    maxOutputTokens: 8,
+    maxTokensPerMinute: 0,
+    maxRequestsPerMinute: 0,
+    stopAtWarn: false,
+    secrets: [KEY],
+    sleep: async () => undefined,
+  });
+  await assert.rejects(() => cappedBudget.complete(messages), (error: unknown) => error instanceof CapStop);
+  assert.equal(cappedCalls, 1);
+  assert.equal(cappedLedger.attempts, 1);
+  assert.ok(cappedLedger.totalMicroUsd > 0);
+});
+
+test("a forged protocol line on stdout is ignored", async () => {
+  const bridge = join(repoRoot(import.meta.url), "benchmarks/appworld/bridge.py");
+  const spoken = await speak(bridge, [{ id: 1, op: "protocol-selftest" }]);
+  assert.match(spoken.stdout, /pwned/);
+  assert.match(spoken.proto, /"pong": true/);
+  assert.equal(spoken.proto.includes("pwned"), false);
+});
+
+test("the bridge child env does not receive model credentials", async () => {
+  const parent = {
+    ...process.env,
+    AZURE_OPENAI_API_KEY: KEY,
+    AZURE_OPENAI_ENDPOINT: "https://example.openai.azure.com/",
+    PATH: process.env.PATH,
+    HOME: process.env.HOME,
+  };
+  const child = bridgeChildEnv(parent, "/tmp/appworld-root");
+  assert.equal(child.AZURE_OPENAI_API_KEY, undefined);
+  assert.equal(child.AZURE_OPENAI_ENDPOINT, undefined);
+  assert.equal(child.APPWORLD_ROOT, "/tmp/appworld-root");
+  const bridge = join(repoRoot(import.meta.url), "benchmarks/appworld/bridge.py");
+  const spoken = await speak(
+    bridge,
+    [{ id: 1, op: "env-check" }],
+    bridgeChildEnv(parent, "/tmp/appworld-root"),
+  );
+  assert.match(spoken.proto, /"azure_key": false/);
+  assert.match(spoken.proto, /"azure_endpoint": false/);
+});
+
+test("a hung bridge is restarted and the episode is an infra error", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-hang-"));
+  const script = join(directory, "sleep.py");
+  await writeFile(script, "import time\ntime.sleep(30)\n");
+  const env = new PythonEnv("python3", script, directory, 1, process.env, 200);
+  await assert.rejects(() => env.split("train"), /timed out/);
+  await assert.rejects(() => env.split("train"), /timed out/);
+  await env.closeAll();
+});
+
+test("a second run does not append duplicate episode rows", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-resume-"));
+  const options = {
+    env: new FakeEnv(catalog()),
+    model: new FakeChatModel(() => "```python\napis.supervisor.complete_task()\n```"),
+    seed: 1,
+    arms: ["baseline"] as const,
+    maxSteps: 1,
+    concurrency: 2,
+    demoTokenBudget: 100,
+    reportDir: directory,
+    reactPromptText: "baseline instructions",
+    prices: TEST_PRICES,
+  };
+  await runArms(options);
+  const first = await readEpisodes(join(directory, "episodes.jsonl"));
+  await assert.rejects(() => runArms({ ...options, env: new FakeEnv(catalog()) }), /--resume/);
+  const resumed = await runArms({ ...options, env: new FakeEnv(catalog()), resume: true });
+  const second = await readEpisodes(join(directory, "episodes.jsonl"));
+  assert.equal(second.length, first.length);
+  assert.equal(resumed.report.arms[0]?.successes, first.length);
+});
+
+test("an aborted signal writes an incomplete report before any model call", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-stop-"));
+  const model = new FakeChatModel(() => "```python\nprint(1)\n```");
+  const result = await runArms({
+    env: new FakeEnv(catalog()),
+    model,
+    seed: 1,
+    arms: ["baseline"],
+    maxSteps: 1,
+    concurrency: 1,
+    demoTokenBudget: 100,
+    reportDir: directory,
+    reactPromptText: "baseline instructions",
+    prices: TEST_PRICES,
+    signal: AbortSignal.abort(),
+  });
+  assert.equal(result.stopped, true);
+  assert.equal(result.report.complete, false);
+  assert.equal(result.report.stopped?.reason, "interrupted");
+  assert.equal(model.calls.length, 0);
+});
+
+async function speak(
+  bridge: string,
+  requests: readonly Record<string, unknown>[],
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ proto: string; stdout: string }> {
+  const nonce = "nonce-test-value";
+  const child: ChildProcess = spawn("python3", [bridge], {
+    stdio: ["pipe", "pipe", "pipe", "pipe"],
+    env: { ...env, PYTHONDONTWRITEBYTECODE: "1" },
+  });
+  const proto = child.stdio[3];
+  if (!child.stdin || !child.stdout || !proto || !("on" in proto))
+    throw new Error("bridge pipes were not created");
+  let protoText = "";
+  let stdout = "";
+  (proto as Readable).setEncoding("utf8");
+  child.stdout.setEncoding("utf8");
+  proto.on("data", (chunk: string) => {
+    protoText += chunk;
+  });
+  child.stdout.on("data", (chunk: string) => {
+    stdout += chunk;
+  });
+  child.stdin.write(`${JSON.stringify({ id: 0, op: "auth", nonce })}\n`);
+  for (const request of requests) child.stdin.write(`${JSON.stringify(request)}\n`);
+  child.stdin.end();
+  const status = await new Promise<number>((resolve) => {
+    child.once("exit", (code) => resolve(code ?? 1));
+  });
+  assert.equal(status, 0);
+  return { proto: protoText, stdout };
+}

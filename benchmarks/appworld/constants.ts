@@ -24,11 +24,7 @@ export const MAX_OUTPUT_TOKENS = 16_384;
 export const PLAYBOOK_BULLETS_MAX = 64_000;
 
 export const DEFAULT_DEPLOYMENT = "loopiter-gpt-5-6";
-export const DEFAULT_PRICES = {
-  inputUsdPerMillion: 4,
-  cachedInputUsdPerMillion: 0.4,
-  outputUsdPerMillion: 20,
-} as const;
+export const DEFAULT_BRIDGE_TIMEOUT_MS = 120_000;
 
 export const ARMS = ["baseline", "strong", "icl", "playbook"] as const;
 export type ArmName = (typeof ARMS)[number];
