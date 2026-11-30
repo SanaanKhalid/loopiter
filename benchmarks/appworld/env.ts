@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
-import { DEFAULT_BRIDGE_TIMEOUT_MS, assertAllowedSplit, type AllowedSplit } from "./constants.js";
+import { DEFAULT_BRIDGE_TIMEOUT_MS, assertAllowedSplit, type AllowedSplit, type TaskSource } from "./constants.js";
 import type { ChatMessage, DemoExample, TaskView } from "./messages.js";
 
 export interface ExecResult {
@@ -20,7 +20,7 @@ export interface TaskScore {
 }
 
 export interface EnvClient {
-  split(name: AllowedSplit): Promise<string[]>;
+  split(name: string): Promise<string[]>;
   open(taskId: string, experimentName?: string): Promise<TaskView & { sessionId: string }>;
   exec(sessionId: string, code: string): Promise<ExecResult>;
   close(sessionId: string): Promise<TaskScore>;
@@ -214,12 +214,16 @@ export class PythonEnv implements EnvClient {
     private readonly parentEnv: NodeJS.ProcessEnv,
     private readonly timeoutMs = DEFAULT_BRIDGE_TIMEOUT_MS,
     private readonly sandbox?: { execPath: string; profilePath: string },
+    private readonly source: TaskSource = "official",
   ) {}
 
-  async split(name: AllowedSplit): Promise<string[]> {
-    assertAllowedSplit(name);
+  async split(name: string): Promise<string[]> {
+    assertAllowedSplit(name, this.source);
     return this.withProcess(async (process) => {
-      const result = asRecord(await process.request({ op: "split", name }), "split");
+      const result = asRecord(
+        await process.request({ op: "split", name, source: this.source }),
+        "split",
+      );
       const ids = result.ids;
       if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string"))
         throw new Error("Split response did not contain task ids.");
@@ -449,7 +453,7 @@ export class FakeEnv implements EnvClient {
   private nextSession = 1;
 
   constructor(
-    private readonly splits: Record<AllowedSplit, readonly string[]>,
+    private readonly splits: Record<"train" | "dev" | "test_normal", readonly string[]>,
     private readonly tasks: (taskId: string) => FakeTask = () => ({
       instruction: "Complete the task.",
       successOnComplete: true,
@@ -459,12 +463,16 @@ export class FakeEnv implements EnvClient {
       instruction: `Solve ${taskId}`,
       code: "apis.supervisor.complete_task()",
     }),
+    private readonly mode: TaskSource = "official",
+    private readonly challengeIds: readonly string[] = [],
   ) {}
 
-  async split(name: AllowedSplit): Promise<string[]> {
-    assertAllowedSplit(name);
+  async split(name: string): Promise<string[]> {
+    assertAllowedSplit(name, this.mode);
     this.splitCalls.push(name);
-    return [...this.splits[name]];
+    if (name === "test_challenge") return [...this.challengeIds];
+    const split = name as AllowedSplit;
+    return [...this.splits[split]];
   }
 
   async open(taskId: string, _experimentName = "loopiter"): Promise<TaskView & { sessionId: string }> {

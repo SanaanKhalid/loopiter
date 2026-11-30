@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { LivePrices } from "../kb-qa/live.js";
+import type { TaskSource } from "./constants.js";
 import type { PlaybookGate } from "./playbook.js";
 
 export interface RunFingerprint {
@@ -18,6 +19,7 @@ export interface RunFingerprint {
   reasoning: string;
   promptSha256: string;
   sandbox: boolean;
+  source: TaskSource;
 }
 
 export interface SavedGate {
@@ -51,6 +53,7 @@ export function fingerprintOf(input: RunFingerprint): string {
       reasoning: input.reasoning,
       promptSha256: input.promptSha256,
       sandbox: input.sandbox,
+      ...(input.source === "test_challenge" ? { source: input.source } : {}),
     }),
   );
 }

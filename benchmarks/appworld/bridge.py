@@ -21,6 +21,15 @@ FORBIDDEN_SPLIT = "test_challenge"
 EXPERIMENT_NAME = "loopiter"
 
 
+def split_allowed(name: object, source: object = "official") -> bool:
+    if not isinstance(name, str):
+        return False
+    mode = source if isinstance(source, str) else "official"
+    if name == FORBIDDEN_SPLIT:
+        return mode == "test_challenge"
+    return name in ALLOWED_SPLITS
+
+
 def sanitize_experiment_name(raw: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", raw or "")
     cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-")
@@ -270,11 +279,15 @@ def render_session(session: str, path: str) -> dict:
     return worker.call({"op": "render", "prompt_path": path})
 
 
+def require_official_train(task_id: str, official_train_ids: set[str]) -> None:
+    if task_id not in official_train_ids:
+        raise RuntimeError("Solutions are available for train tasks only.")
+
+
 def solution_for(task_id: str) -> dict:
     _, load_task_ids, Task, _ = appworld_modules()
     train_ids = set(load_task_ids("train"))
-    if task_id not in train_ids:
-        raise RuntimeError("Solutions are available for train tasks only.")
+    require_official_train(task_id, train_ids)
     task = Task.load(task_id, load_ground_truth=True, ground_truth_mode="full")
     try:
         ground_truth = task.ground_truth
@@ -315,9 +328,10 @@ def handle(request: dict) -> None:
         return
     if op == "split":
         name = request.get("name")
-        if name == FORBIDDEN_SPLIT:
-            raise RuntimeError("The challenge split is not available to this harness.")
-        if name not in ALLOWED_SPLITS:
+        source = request.get("source", "official")
+        if not split_allowed(name, source):
+            if name == FORBIDDEN_SPLIT:
+                raise RuntimeError("The challenge split is not available to this harness.")
             raise RuntimeError("Unknown split.")
         _, load_task_ids, _, _ = appworld_modules()
         emit({"id": request_id, "ok": True, "result": {"ids": list(load_task_ids(name))}})

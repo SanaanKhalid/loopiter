@@ -1,6 +1,6 @@
 /**
  * Fixed AppWorld pilot sizes. Held-out is a seeded sample of test_normal.
- * The challenge split is never read.
+ * The challenge list is read only when the source is test_challenge.
  */
 
 export const TRAIN_COUNT = 90;
@@ -35,6 +35,15 @@ export const GEPA_ARM = "gepa" as const;
 export const ALLOWED_SPLITS = ["train", "dev", "test_normal"] as const;
 export type AllowedSplit = (typeof ALLOWED_SPLITS)[number];
 export const FORBIDDEN_SPLIT = "test_challenge";
+export const TASK_SOURCES = ["official", "test_challenge"] as const;
+export type TaskSource = (typeof TASK_SOURCES)[number];
+export const CHALLENGE_TASKS_PER_SCENARIO = 3;
+export const DEFAULT_CHALLENGE_SCENARIOS = {
+  train: 30,
+  validation: 20,
+  audit: 20,
+  heldOut: 20,
+} as const;
 
 export const TRUSTED_SOURCE = "verified-export";
 export const EXPERIMENT_NAME = "loopiter";
@@ -69,11 +78,19 @@ export function assertExperimentNamesStable(runId: string, arms: readonly string
   }
 }
 
-export function assertAllowedSplit(name: string): asserts name is AllowedSplit {
-  if (name === FORBIDDEN_SPLIT)
+export function assertAllowedSplit(name: string, source: TaskSource = "official"): void {
+  if (name === FORBIDDEN_SPLIT) {
+    if (source === "test_challenge") return;
     throw new Error("The challenge split is not available to this harness.");
+  }
   if (!ALLOWED_SPLITS.includes(name as AllowedSplit))
     throw new Error(`Unknown split ${name}.`);
+}
+
+export function parseTaskSource(raw: string | undefined): TaskSource {
+  const value = raw?.trim() || "official";
+  if (value === "official" || value === "test_challenge") return value;
+  throw new Error("--source must be official or test_challenge.");
 }
 
 export function isArmName(value: string): value is ArmName {

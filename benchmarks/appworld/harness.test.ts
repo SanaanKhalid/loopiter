@@ -11,10 +11,14 @@ import { PROMPT_CAP } from "../public/constants.js";
 import { repoRoot } from "../public/paths.js";
 import {
   AUDIT_COUNT,
+  CHALLENGE_TASKS_PER_SCENARIO,
+  DEFAULT_CHALLENGE_SCENARIOS,
   FORBIDDEN_SPLIT,
   HELD_OUT_COUNT,
   OPTIMIZATION_COUNT,
   PLAYBOOK_BULLETS_MAX,
+  TEST_NORMAL_COUNT,
+  TRAIN_COUNT,
   VALIDATION_COUNT,
   assertAllowedSplit,
   experimentName,
@@ -41,10 +45,19 @@ import { decodeBullets, encodeBullets, playbookPolicy } from "./playbook.js";
 import { runEpisode } from "./react.js";
 import { readEpisodes } from "./report.js";
 import { armReport } from "./report.js";
-import { fingerprintOf } from "./resume.js";
-import { parseArms, runArms } from "./run.js";
+import { fingerprintOf, sha256Text } from "./resume.js";
+import { iclTrainIds, loadDemos, parseArms, runArms } from "./run.js";
 import { resolveSandbox, sandboxProfile, sbplRegex, sbplString } from "./sandbox.js";
-import { ensureHeldOutLock, heldOutLock, planSplits, splitDev } from "./splits.js";
+import {
+  ensureHeldOutLock,
+  heldOutLock,
+  locksMatch,
+  assertOfficialDemoScenarios,
+  planChallengeSplits,
+  planSplits,
+  scenarioId,
+  splitDev,
+} from "./splits.js";
 
 const KEY = "super-secret-key-value";
 const PRICE_ENV = {
@@ -191,6 +204,9 @@ test("dev split is the first 28 ids and the remaining 29", () => {
   assert.equal(plan.lock.count, HELD_OUT_COUNT);
   assert.equal(plan.validation[0], "dev_000");
   assert.equal(plan.audit.at(-1), "dev_056");
+  assert.equal(plan.validation.length, VALIDATION_COUNT);
+  assert.equal(plan.audit.length, AUDIT_COUNT);
+  assert.equal(plan.lock.split, "test_normal");
 });
 
 test("playbook candidate is proposed, gated, and scored only when it is not the baseline", async () => {
@@ -323,11 +339,217 @@ test("a playbook bullet is not bound by the prompt cap", () => {
   validateChange(change, policy.changeSchema);
   assert.equal(policy.objective.minimumImprovement, 0.05);
   assert.equal(policy.objective.acceptance, "confidence");
+  const sized = playbookPolicy({ perCallTokens: 8_000, maxSteps: 1, optimization: 9, validation: 6, audit: 6 });
+  assert.equal(policy.minimumValidationUnits, VALIDATION_COUNT);
+  assert.equal(policy.minimumAuditUnits, AUDIT_COUNT);
+  assert.equal(sized.minimumValidationUnits, 6);
+  assert.equal(sized.minimumAuditUnits, 6);
+  assert.equal(sized.objective.minimumValidationDecisive, policy.objective.minimumValidationDecisive);
+  assert.equal(sized.objective.confidence, policy.objective.confidence);
+  assert.equal(sized.objective.minimumImprovement, policy.objective.minimumImprovement);
   assert.deepEqual(decodeBullets(change), [bullet]);
+});
+
+test("challenge scenarios stay inside one split", () => {
+  const scenarios = 90;
+  const ids: string[] = [];
+  for (let scenario = 0; scenario < scenarios; scenario += 1) {
+    const name = `sc${String(scenario).padStart(3, "0")}`;
+    ids.push(`${name}_3`, `${name}_1`, `${name}_2`);
+  }
+  const sizes = { ...DEFAULT_CHALLENGE_SCENARIOS };
+  const first = planChallengeSplits(ids, 1, sizes);
+  const again = planChallengeSplits([...ids].reverse(), 1, sizes);
+  assert.deepEqual(again, first);
+  assert.notDeepEqual(planChallengeSplits(ids, 2, sizes).optimization, first.optimization);
+  const parts = [first.optimization, first.validation, first.audit, first.heldOut];
+  const seen = new Set<string>();
+  const scenariosSeen = new Map<string, number>();
+  for (const [index, part] of parts.entries()) {
+    for (const id of part) {
+      assert.equal(seen.has(id), false);
+      seen.add(id);
+      const scenario = scenarioId(id);
+      const prior = scenariosSeen.get(scenario);
+      assert.ok(prior === undefined || prior === index);
+      scenariosSeen.set(scenario, index);
+    }
+  }
+  assert.equal(first.optimization.length, sizes.train * CHALLENGE_TASKS_PER_SCENARIO);
+  assert.equal(first.validation.length, sizes.validation * CHALLENGE_TASKS_PER_SCENARIO);
+  assert.equal(first.audit.length, sizes.audit * CHALLENGE_TASKS_PER_SCENARIO);
+  assert.equal(first.heldOut.length, sizes.heldOut * CHALLENGE_TASKS_PER_SCENARIO);
+  assert.equal(first.lock.split, "test_challenge");
+  const uneven = planChallengeSplits(["odd_2", "odd_1", "a_1", "b_1", "c_1"], 7, {
+    train: 1,
+    validation: 1,
+    audit: 1,
+    heldOut: 1,
+  });
+  const oddParts = [uneven.optimization, uneven.validation, uneven.audit, uneven.heldOut].filter((part) =>
+    part.some((id) => id.startsWith("odd_")),
+  );
+  assert.equal(oddParts.length, 1);
+  assert.deepEqual(
+    oddParts[0]?.filter((id) => id.startsWith("odd_")).sort(),
+    ["odd_1", "odd_2"],
+  );
+  assert.throws(
+    () => planChallengeSplits(ids, 1, { train: 80, validation: 20, audit: 20, heldOut: 20 }),
+    /scenarios/,
+  );
+  const official = planSplits(catalog(), 1);
+  assert.equal(official.lock.split, "test_normal");
+  assert.equal(locksMatch(official.lock, { ...official.lock, split: "test_challenge" }), false);
+  const officialTrain = official.optimization.concat(["train_extra"]);
+  assert.equal(iclTrainIds(officialTrain).includes("train_extra"), true);
+  const challengeDemos = iclTrainIds(officialTrain);
+  assert.deepEqual(challengeDemos, officialTrain);
+  for (const id of [...first.optimization, ...first.validation, ...first.audit, ...first.heldOut]) {
+    assert.equal(challengeDemos.includes(id), false);
+  }
+});
+
+test("official train scenarios must stay out of every challenge split", async () => {
+  const disjointTrain = ["train_000", "train_001"];
+  const challenge = ["ch0_1", "ch1_1", "ch2_1", "ch3_1"];
+  const disjoint = planChallengeSplits(challenge, 1, { train: 1, validation: 1, audit: 1, heldOut: 1 });
+  assert.doesNotThrow(() => assertOfficialDemoScenarios(disjointTrain, disjoint));
+  const overlap = planChallengeSplits(["shared_1", "ch1_1", "ch2_1", "ch3_1"], 1, {
+    train: 1,
+    validation: 1,
+    audit: 1,
+    heldOut: 1,
+  });
+  assert.throws(() => assertOfficialDemoScenarios(["shared_9", "train_000"], overlap), /overlap a challenge split/);
+  const model = new FakeChatModel(() => "```python\nprint(1)\n```");
+  const env = new FakeEnv(
+    {
+      train: ["shared_1", "shared_2", ...ids("train", TRAIN_COUNT - 2)],
+      dev: ids("dev", 57),
+      test_normal: ["shared_3", ...ids("normal", TEST_NORMAL_COUNT - 1)],
+    },
+    undefined,
+    undefined,
+    "official",
+  );
+  let opened = false;
+  env.open = async () => {
+    opened = true;
+    throw new Error("arm started");
+  };
+  const officialDir = await mkdtemp(join(tmpdir(), "appworld-official-overlap-"));
+  await assert.rejects(
+    () =>
+      runArms({
+        env,
+        model,
+        seed: 1,
+        arms: ["baseline"],
+        maxSteps: 1,
+        concurrency: 1,
+        demoTokenBudget: 100,
+        reportDir: officialDir,
+        reactPromptText: "baseline instructions",
+        prices: TEST_PRICES,
+        source: "official",
+        runId: "official-ok",
+      }),
+    /arm started/,
+  );
+  assert.equal(opened, true);
+  assert.equal(model.calls.length, 0);
+  const blocked = new FakeEnv(
+    { train: ["shared_1", "train_000"], dev: ["dev_000"], test_normal: ["normal_000"] },
+    undefined,
+    undefined,
+    "test_challenge",
+    ["shared_2", "ch1_1", "ch2_1", "ch3_1"],
+  );
+  let blockedOpen = false;
+  blocked.open = async () => {
+    blockedOpen = true;
+    throw new Error("arm started");
+  };
+  const challengeDir = await mkdtemp(join(tmpdir(), "appworld-challenge-overlap-"));
+  await assert.rejects(
+    () =>
+      runArms({
+        env: blocked,
+        model,
+        seed: 1,
+        arms: ["baseline"],
+        maxSteps: 1,
+        concurrency: 1,
+        demoTokenBudget: 100,
+        reportDir: challengeDir,
+        reactPromptText: "baseline instructions",
+        prices: TEST_PRICES,
+        source: "test_challenge",
+        challengeSizes: { train: 1, validation: 1, audit: 1, heldOut: 1 },
+        runId: "challenge-overlap",
+      }),
+    /overlap a challenge split/,
+  );
+  assert.equal(blockedOpen, false);
+  assert.equal(model.calls.length, 0);
+});
+
+test("challenge-mode demos use the official train split before any arm runs", async () => {
+  const officialTrain = ["train_000", "train_001", "train_002"];
+  const challengeIds = ["ch0_1", "ch0_2", "ch0_3", "ch1_1", "ch1_2", "ch1_3", "ch2_1", "ch2_2", "ch2_3", "ch3_1", "ch3_2", "ch3_3"];
+  const env = new FakeEnv(
+    { train: officialTrain, dev: ["dev_000"], test_normal: ["normal_000"] },
+    undefined,
+    undefined,
+    "test_challenge",
+    challengeIds,
+  );
+  const events: string[] = [];
+  const readSolution = env.solution.bind(env);
+  env.solution = async (taskId: string) => {
+    events.push(`solution:${taskId}`);
+    return readSolution(taskId);
+  };
+  env.open = async () => {
+    events.push("open");
+    throw new Error("arm started");
+  };
+  await assert.rejects(
+    () => env.solution("ch0_1"),
+    /train tasks only/,
+  );
+  events.length = 0;
+  const reportDir = await mkdtemp(join(tmpdir(), "appworld-icl-"));
+  await assert.rejects(
+    () =>
+      runArms({
+        env,
+        model: new FakeChatModel(() => "```python\nprint(1)\n```"),
+        seed: 1,
+        arms: ["baseline", "strong", "icl"],
+        maxSteps: 1,
+        concurrency: 1,
+        demoTokenBudget: 4_000,
+        reportDir,
+        reactPromptText: "baseline instructions",
+        prices: TEST_PRICES,
+        source: "test_challenge",
+        challengeSizes: { train: 1, validation: 1, audit: 1, heldOut: 1 },
+        runId: "icl-order",
+      }),
+    /arm started/,
+  );
+  const solutions = events.filter((event) => event.startsWith("solution:")).map((event) => event.slice("solution:".length));
+  assert.ok(solutions.length > 0);
+  assert.ok(solutions.every((id) => officialTrain.includes(id)));
+  assert.equal(events.indexOf("open") > solutions.length - 1, true);
+  assert.equal(events[0]?.startsWith("solution:"), true);
 });
 
 test("the challenge split and the gepa arm are refused", () => {
   assert.throws(() => assertAllowedSplit(FORBIDDEN_SPLIT), /challenge/);
+  assert.doesNotThrow(() => assertAllowedSplit(FORBIDDEN_SPLIT, "test_challenge"));
   assert.throws(() => parseArms("baseline,gepa"), /extension point/);
   assert.deepEqual(parseArms("playbook,baseline,strong"), ["baseline", "strong", "playbook"]);
 });
@@ -346,6 +568,35 @@ test("the bridge refuses the challenge split without importing AppWorld", async 
   assert.match(spoken.proto, /"pong": true/);
   assert.match(spoken.proto, /challenge split/);
   assert.equal(spoken.proto.includes("appworld"), false);
+  const allowed = spawnSync(
+    "python3",
+    [
+      "-c",
+      "import importlib.util,sys; spec=importlib.util.spec_from_file_location('bridge', sys.argv[1]); mod=importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); print(mod.split_allowed('test_challenge','official'), mod.split_allowed('test_challenge','test_challenge'), mod.split_allowed('train','official'))",
+      bridge,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(allowed.status, 0, allowed.stderr);
+  assert.equal(allowed.stdout.trim(), "False True True");
+  const solutions = spawnSync(
+    "python3",
+    [
+      "-c",
+      "import importlib.util,sys; spec=importlib.util.spec_from_file_location('bridge', sys.argv[1]); mod=importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); official={'train_000'};\n"
+      + "mod.require_official_train('train_000', official)\n"
+      + "raised=False\n"
+      + "try:\n"
+      + "    mod.require_official_train('ch0_1', official)\n"
+      + "except RuntimeError:\n"
+      + "    raised=True\n"
+      + "print('refused' if raised else 'allowed')",
+      bridge,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(solutions.status, 0, solutions.stderr);
+  assert.equal(solutions.stdout.trim(), "refused");
 });
 
 test("the api key is not present in model errors or the estimate", async () => {
@@ -413,6 +664,28 @@ test("the api key is not present in model errors or the estimate", async () => {
   assert.match(text, /low:/);
   assert.match(text, /likely:/);
   assert.match(text, /high:/);
+  const challenge = spawnSync(
+    process.execPath,
+    [
+      "dist/benchmarks/appworld/run.js",
+      "--estimate",
+      "--source",
+      "test_challenge",
+      "--seeds",
+      "1",
+      "--arms",
+      "baseline,strong,icl,playbook",
+    ],
+    {
+      cwd: root,
+      encoding: "utf8",
+      env: { ...process.env, ...PRICE_ENV, AZURE_OPENAI_API_KEY: KEY },
+    },
+  );
+  assert.equal(challenge.status, 0, challenge.stderr);
+  assert.match(challenge.stdout, /Source: test_challenge/);
+  assert.match(challenge.stdout, /No provider calls were made/);
+  assert.equal(challenge.stdout.includes(KEY), false);
 });
 
 test("missing prices are refused for a live run and for an estimate", () => {
@@ -1111,8 +1384,27 @@ test("the resume fingerprint changes when the invocation changes", () => {
     reasoning: "low",
     promptSha256: "prompt",
     sandbox: true,
+    source: "official" as const,
   };
+  const legacy = sha256Text(
+    JSON.stringify({
+      arms: [...base.arms],
+      seed: base.seed,
+      lockSha256: base.lockSha256,
+      maxSteps: base.maxSteps,
+      demoTokenBudget: base.demoTokenBudget,
+      deployment: base.deployment,
+      prices: base.prices,
+      hardCapUsd: base.hardCapUsd,
+      warnUsd: base.warnUsd,
+      maxOutputTokens: base.maxOutputTokens,
+      reasoning: base.reasoning,
+      promptSha256: base.promptSha256,
+      sandbox: base.sandbox,
+    }),
+  );
   const first = fingerprintOf(base);
+  assert.equal(first, legacy);
   for (const patch of [
     { deployment: "deployment-b" },
     { hardCapUsd: "4" },
@@ -1120,6 +1412,7 @@ test("the resume fingerprint changes when the invocation changes", () => {
     { maxOutputTokens: 256 },
     { reasoning: "high" },
     { sandbox: false },
+    { source: "test_challenge" as const },
   ]) {
     assert.notEqual(fingerprintOf({ ...base, ...patch }), first);
   }

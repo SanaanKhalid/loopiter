@@ -4,18 +4,30 @@ import { dirname } from "node:path";
 import { mulberry32, shuffle } from "../kb-qa/stats.js";
 import {
   AUDIT_COUNT,
+  DEFAULT_CHALLENGE_SCENARIOS,
   DEV_COUNT,
   HELD_OUT_COUNT,
   OPTIMIZATION_COUNT,
+  TEST_CHALLENGE_COUNT,
   TEST_NORMAL_COUNT,
   TRAIN_COUNT,
   VALIDATION_COUNT,
+  CHALLENGE_TASKS_PER_SCENARIO,
   type AllowedSplit,
 } from "./constants.js";
 
+export type LockSplit = "test_normal" | "test_challenge";
+
+export interface ChallengeScenarioSizes {
+  train: number;
+  validation: number;
+  audit: number;
+  heldOut: number;
+}
+
 export interface HeldOutLock {
   schemaVersion: 1;
-  split: "test_normal";
+  split: LockSplit;
   seed: number;
   count: number;
   ids: string[];
@@ -37,6 +49,27 @@ export function scenarioId(taskId: string): string {
   return taskId.slice(0, index);
 }
 
+/** Official-train demo scenarios must not appear in a challenge split. */
+export function assertOfficialDemoScenarios(
+  officialTrain: readonly string[],
+  plan: Pick<PilotSplits, "optimization" | "validation" | "audit" | "heldOut">,
+): void {
+  const challengeScenarios = new Set<string>();
+  for (const id of [...plan.optimization, ...plan.validation, ...plan.audit, ...plan.heldOut]) {
+    challengeScenarios.add(scenarioId(id));
+  }
+  const overlap = new Set<string>();
+  for (const id of officialTrain) {
+    const scenario = scenarioId(id);
+    if (challengeScenarios.has(scenario)) overlap.add(scenario);
+  }
+  if (overlap.size > 0) {
+    throw new Error(
+      `Official train scenarios overlap a challenge split: ${[...overlap].sort().join(", ")}. Refusing to start.`,
+    );
+  }
+}
+
 export function seededSample(ids: readonly string[], count: number, seed: number): string[] {
   if (!Number.isInteger(count) || count < 1) throw new Error("Sample count must be a positive integer.");
   if (!Number.isInteger(seed)) throw new Error("Sample seed must be an integer.");
@@ -56,19 +89,116 @@ export function splitDev(ids: readonly string[]): { validation: string[]; audit:
   };
 }
 
-export function heldOutLock(ids: readonly string[], seed: number): HeldOutLock {
-  if (ids.length !== HELD_OUT_COUNT)
+export function heldOutLock(
+  ids: readonly string[],
+  seed: number,
+  split: LockSplit = "test_normal",
+): HeldOutLock {
+  if (ids.length < 1) throw new Error("Held-out must contain at least one id.");
+  if (split === "test_normal" && ids.length !== HELD_OUT_COUNT)
     throw new Error(`Held-out must contain ${HELD_OUT_COUNT} ids.`);
   const ordered = [...ids];
   const sha256 = createHash("sha256").update(JSON.stringify(ordered)).digest("hex");
   return {
     schemaVersion: 1,
-    split: "test_normal",
+    split,
     seed,
     count: ordered.length,
     ids: ordered,
     sha256,
   };
+}
+
+export function challengeScenarioSizes(
+  raw: {
+    train?: string | undefined;
+    validation?: string | undefined;
+    audit?: string | undefined;
+    heldOut?: string | undefined;
+  },
+  availableScenarios?: number,
+): ChallengeScenarioSizes {
+  const sizes: ChallengeScenarioSizes = {
+    train: scenarioCount(raw.train, DEFAULT_CHALLENGE_SCENARIOS.train, "--train-scenarios"),
+    validation: scenarioCount(raw.validation, DEFAULT_CHALLENGE_SCENARIOS.validation, "--validation-scenarios"),
+    audit: scenarioCount(raw.audit, DEFAULT_CHALLENGE_SCENARIOS.audit, "--audit-scenarios"),
+    heldOut: scenarioCount(raw.heldOut, DEFAULT_CHALLENGE_SCENARIOS.heldOut, "--held-out-scenarios"),
+  };
+  const needed = sizes.train + sizes.validation + sizes.audit + sizes.heldOut;
+  const available = availableScenarios ?? Math.floor(TEST_CHALLENGE_COUNT / CHALLENGE_TASKS_PER_SCENARIO);
+  if (needed > available)
+    throw new Error(`Challenge sizes need ${needed} scenarios and ${available} are available.`);
+  return sizes;
+}
+
+function scenarioCount(value: string | undefined, fallback: number, name: string): number {
+  if (value === undefined) return fallback;
+  if (!/^[1-9]\d*$/.test(value.trim())) throw new Error(`${name} must be a positive integer.`);
+  return Number(value.trim());
+}
+
+/** Whole scenarios from the challenge list. Cuts never share a scenario. */
+export function planChallengeSplits(
+  ids: readonly string[],
+  seed: number,
+  sizes: ChallengeScenarioSizes,
+): PilotSplits {
+  if (!Number.isInteger(seed)) throw new Error("Sample seed must be an integer.");
+  for (const [name, count] of Object.entries(sizes)) {
+    if (!Number.isInteger(count) || count < 1)
+      throw new Error(`Challenge ${name} size must be a positive integer.`);
+  }
+  const groups = new Map<string, string[]>();
+  for (const id of ids) {
+    const scenario = scenarioId(id);
+    const list = groups.get(scenario);
+    if (list) list.push(id);
+    else groups.set(scenario, [id]);
+  }
+  for (const list of groups.values()) list.sort();
+  const scenarios = shuffle([...groups.keys()].sort(), mulberry32(seed));
+  const needed = sizes.train + sizes.validation + sizes.audit + sizes.heldOut;
+  if (scenarios.length < needed)
+    throw new Error(`Challenge sizes need ${needed} scenarios and ${scenarios.length} are available.`);
+  let cursor = 0;
+  const take = (count: number) => {
+    const chosen = scenarios.slice(cursor, cursor + count);
+    cursor += count;
+    return chosen.flatMap((scenario) => groups.get(scenario) ?? []);
+  };
+  const optimization = take(sizes.train);
+  const validation = take(sizes.validation);
+  const audit = take(sizes.audit);
+  const heldOut = take(sizes.heldOut);
+  const parts = [
+    { name: "optimization", ids: optimization },
+    { name: "validation", ids: validation },
+    { name: "audit", ids: audit },
+    { name: "held-out", ids: heldOut },
+  ];
+  assertDisjoint(parts);
+  assertScenariosDisjoint(parts);
+  return {
+    seed,
+    optimization,
+    validation,
+    audit,
+    heldOut,
+    lock: heldOutLock(heldOut, seed, "test_challenge"),
+  };
+}
+
+function assertScenariosDisjoint(parts: readonly { name: string; ids: readonly string[] }[]): void {
+  const seen = new Map<string, string>();
+  for (const part of parts) {
+    for (const id of part.ids) {
+      const scenario = scenarioId(id);
+      const prior = seen.get(scenario);
+      if (prior && prior !== part.name)
+        throw new Error(`Scenario ${scenario} is in both ${prior} and ${part.name}.`);
+      seen.set(scenario, part.name);
+    }
+  }
 }
 
 export function assertSplitCounts(splits: Record<AllowedSplit, readonly string[]>): void {
@@ -145,7 +275,7 @@ export async function ensureHeldOutLock(path: string, lock: HeldOutLock): Promis
       throw new Error("Held-out lock is unreadable. Refusing to start.");
     }
     if (!locksMatch(parsed, lock))
-      throw new Error("Held-out lock does not match this seed and id list. Refusing to start.");
+      throw new Error("Held-out lock does not match this seed, source, and id list. Refusing to start.");
     return;
   }
   await mkdir(dirname(path), { recursive: true });
