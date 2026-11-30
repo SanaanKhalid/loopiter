@@ -16,6 +16,8 @@ test(
     const root = await mkdtemp(join(tmpdir(), "appworld-sandbox-"));
     const home = join(root, "home");
     const appworld = join(root, "appworld");
+    const scratch = join(root, "scratch");
+    await mkdir(scratch, { recursive: true });
     await mkdir(join(home, ".azure"), { recursive: true });
     await mkdir(join(home, ".config", "gh"), { recursive: true });
     await mkdir(join(home, ".ssh"), { recursive: true });
@@ -44,21 +46,44 @@ test(
       pythonRoots,
       bridgePath: bridge,
       home,
-      tempDir: tmpdir(),
+      tempDir: scratch,
       writableRoots: [outputDir],
     });
     const profilePath = join(root, "profile.sb");
     await writeFile(profilePath, profile);
+    const echo = spawn("/usr/bin/sandbox-exec", ["-f", profilePath, "--", "/bin/echo", "sandbox-ok"], {
+      stdio: ["ignore", "pipe", "pipe"],
+      cwd: scratch,
+    });
+    let echoOut = "";
+    let echoErr = "";
+    echo.stdout?.setEncoding("utf8");
+    echo.stderr?.setEncoding("utf8");
+    echo.stdout?.on("data", (chunk: string) => {
+      echoOut += chunk;
+    });
+    echo.stderr?.on("data", (chunk: string) => {
+      echoErr += chunk;
+    });
+    const echoStatus = await new Promise<{ code: number; signal: NodeJS.Signals | null }>((resolve) => {
+      echo.once("exit", (code, signal) => resolve({ code: code ?? 1, signal }));
+    });
+    assert.equal(
+      echoStatus.code,
+      0,
+      `echo signal=${echoStatus.signal ?? ""}\n${echoOut}\n${echoErr}`,
+    );
     const child = spawn(
       "/usr/bin/sandbox-exec",
       ["-f", profilePath, "--", binary, bridge, "--worker"],
       {
         stdio: ["pipe", "pipe", "pipe"],
+        cwd: scratch,
         env: {
           PATH: process.env.PATH,
           HOME: home,
           APPWORLD_ROOT: appworld,
-          TMPDIR: tmpdir(),
+          TMPDIR: scratch,
           LANG: process.env.LANG,
           PYTHONUNBUFFERED: "1",
           PYTHONDONTWRITEBYTECODE: "1",

@@ -928,14 +928,26 @@ test("sandbox profile denies the home directory and escapes paths", () => {
     bridgePath: `/tmp/bridge "quote".py`,
     home,
     tempDir: "/private/var/folders/xx",
+    writableRoots: [`${home}/appworld/experiments/outputs/loopiter-run-baseline`],
   });
-  assert.match(profile, /\(deny file-read\*/);
-  assert.match(profile, /\(deny file-write\*/);
-  assert.match(profile, /require-not/);
-  assert.match(profile, /deny file-read\* file-write\* \(subpath "\/Users\/person"\)/);
+  assert.match(profile, /\(deny file-read\* \(subpath "\/"\)\)/);
+  assert.match(profile, /\(deny file-write\* \(subpath "\/"\)\)/);
+  assert.match(profile, /\(allow file-read\* file-map-executable \(literal "\/"\)\)/);
+  assert.match(profile, /deny file-read\* file-write\* file-map-executable \(subpath "\/Users\/person"\)/);
   assert.match(profile, /subpath "\/Users\/person\/\.ssh"/);
   assert.match(profile, /allow file-read\* file-map-executable \(subpath "\/Users\/person\/appworld"\)/);
   assert.match(profile, /allow file-read\* file-map-executable \(subpath "\/opt\/homebrew\/Cellar\/python@3\.12\/3\.12\.1"\)/);
+  assert.match(profile, /deny file-write\* \(subpath "\/opt\/homebrew\/Cellar\/python@3\.12\/3\.12\.1"\)/);
+  assert.match(profile, /deny file-write\* \(subpath "\/Users\/person\/appworld"\)/);
+  const appworldWriteDeny = profile.lastIndexOf('(deny file-write* (subpath "/Users/person/appworld"))');
+  const outputAllow = profile.lastIndexOf(
+    '(allow file-read* file-write* (subpath "/Users/person/appworld/experiments/outputs/loopiter-run-baseline"))',
+  );
+  assert.ok(appworldWriteDeny >= 0 && outputAllow > appworldWriteDeny);
+  const pythonAllow = profile
+    .split("\n")
+    .find((line) => line.includes("Cellar/python") && line.includes("(allow"));
+  assert.ok(pythonAllow && !pythonAllow.includes("file-write"));
   assert.match(profile, /bridge \\"quote\\"\.py/);
   const sysctlAllow = profile.indexOf("(allow sysctl-read)");
   const procargsDeny = profile.lastIndexOf("kern.procargs2");

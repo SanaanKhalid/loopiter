@@ -31,9 +31,11 @@ function canonicalPath(path: string): string {
  * Seatbelt profile for the bridge process and the workers it spawns.
  * Non-file operations stay available so the interpreter can start.
  * File reads and writes are denied, then opened only for the interpreter,
- * the bridge script, AppWorld data, system libraries, a temporary directory,
- * and the per-run output directories. Python prefixes are read-only.
- * A later rule wins.
+ * the bridge script, AppWorld data, and the system paths needed to start.
+ * The root directory itself is one of those paths. Python prefixes are
+ * read-only. Writes are the per-run output directories and a temporary
+ * directory. A later rule wins, so the home directory is closed after the
+ * temporary directory is opened, and the output directories are opened last.
  */
 export function sandboxProfile(roots: SandboxRoots): string {
   const pythonRoots = [
@@ -46,55 +48,53 @@ export function sandboxProfile(roots: SandboxRoots): string {
   const writableRoots = [
     ...new Set((roots.writableRoots ?? []).filter((root) => root.length > 0).map(canonicalPath)),
   ];
-  const readFilters = [
+  const lines = [
+    "(version 1)",
+    "(allow default)",
+    '(deny file-read* (subpath "/"))',
+    '(deny file-write* (subpath "/"))',
+    '(allow file-read* file-map-executable (literal "/"))',
+  ];
+  const read = (path: string, literal = false) => {
+    const filter = literal ? "literal" : "subpath";
+    lines.push(`(allow file-read* file-map-executable (${filter} ${sbplString(path)}))`);
+  };
+  for (const path of [
     "/usr",
     "/bin",
     "/sbin",
     "/System",
     "/Library",
     "/private",
+    "/etc",
     "/opt",
     "/usr/local",
     "/dev",
     "/Applications",
-    ...pythonRoots,
-    appworldRoot,
-    tempDir,
-    ...writableRoots,
-  ]
-    .filter((path) => path.length > 0)
-    .map((path) => `(subpath ${sbplString(path)})`);
-  if (bridgePath) readFilters.push(`(literal ${sbplString(bridgePath)})`);
-  readFilters.push("(vnode-type SOCKET)", "(vnode-type TTY)");
-  const writeFilters = [tempDir, ...writableRoots, "/dev/null"]
-    .filter((path) => path.length > 0)
-    .map((path) => (path === "/dev/null" ? `(literal ${sbplString(path)})` : `(subpath ${sbplString(path)})`));
-  writeFilters.push("(vnode-type SOCKET)", "(vnode-type TTY)");
-  const lines = [
-    "(version 1)",
-    "(allow default)",
-    "(deny file-read*",
-    "    (require-not",
-    "        (require-any",
-    ...readFilters.map((filter) => `            ${filter}`),
-    "        )))",
-    "(deny file-write*",
-    "    (require-not",
-    "        (require-any",
-    ...writeFilters.map((filter) => `            ${filter}`),
-    "        )))",
-  ];
-  for (const path of [home, `${home}/.azure`, `${home}/.config`, `${home}/.ssh`, `${home}/.aws`, `${home}/.docker`]) {
-    lines.push(`(deny file-read* file-write* (subpath ${sbplString(path)}))`);
+  ]) {
+    read(path);
   }
-  if (appworldRoot) {
-    lines.push(`(allow file-read* file-map-executable (subpath ${sbplString(appworldRoot)}))`);
+  lines.push(
+    '(allow file-ioctl (literal "/dev/null"))',
+    '(allow file-ioctl (literal "/dev/dtracehelper"))',
+    '(allow file-write-data (literal "/dev/null") (literal "/dev/dtracehelper"))',
+    '(allow file-test-existence (literal "/AppleInternal/XBS/.isChrooted"))',
+  );
+  if (tempDir) lines.push(`(allow file-read* file-write* (subpath ${sbplString(tempDir)}))`);
+  for (const path of [home, `${home}/.azure`, `${home}/.config`, `${home}/.ssh`, `${home}/.aws`, `${home}/.docker`]) {
+    lines.push(`(deny file-read* file-write* file-map-executable (subpath ${sbplString(path)}))`);
   }
   for (const root of pythonRoots) {
-    lines.push(`(allow file-read* file-map-executable (subpath ${sbplString(root)}))`);
+    read(root);
+    lines.push(`(deny file-write* (subpath ${sbplString(root)}))`);
   }
   if (bridgePath) {
-    lines.push(`(allow file-read* file-map-executable (literal ${sbplString(bridgePath)}))`);
+    read(bridgePath, true);
+    lines.push(`(deny file-write* (literal ${sbplString(bridgePath)}))`);
+  }
+  if (appworldRoot) {
+    read(appworldRoot);
+    lines.push(`(deny file-write* (subpath ${sbplString(appworldRoot)}))`);
   }
   for (const root of writableRoots) {
     lines.push(`(allow file-read* file-write* (subpath ${sbplString(root)}))`);
