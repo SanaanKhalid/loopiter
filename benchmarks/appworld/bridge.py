@@ -22,6 +22,7 @@ EXPERIMENT_NAME = "loopiter"
 SESSIONS: dict[str, object] = {}
 ALLOWED_IDS: set[str] | None = None
 NEXT_SESSION = 0
+SESSION_PREFIX = os.urandom(8).hex()
 NONCE: str | None = None
 IS_PARENT = False
 PROTO = None
@@ -225,7 +226,7 @@ def open_world(task_id: str) -> dict:
         worker.close()
         raise
     NEXT_SESSION += 1
-    session = f"s{NEXT_SESSION}"
+    session = f"{SESSION_PREFIX}-{NEXT_SESSION}"
     SESSIONS[session] = worker
     return {"session": session, **result}
 

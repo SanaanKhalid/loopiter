@@ -104,7 +104,7 @@ export async function runEpisode(input: {
     const score = await input.env.close(opened.sessionId);
     return {
       ...blank(),
-      scenarioId: score.scenarioId || opened.scenarioId,
+      scenarioId: opened.scenarioId,
       success: score.success,
       incomplete: false,
       stopReason: completed ? "completed" : "step_cap",

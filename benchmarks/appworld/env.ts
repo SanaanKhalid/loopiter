@@ -89,6 +89,7 @@ export class BridgeProcess {
   private stderr = "";
   closed = false;
   readonly prefix: string;
+  readonly localId = randomBytes(8).toString("hex");
 
   constructor(
     private readonly child: ChildProcess,
@@ -198,8 +199,10 @@ export class PythonEnv implements EnvClient {
   private readonly all: BridgeProcess[] = [];
   private readonly idle: BridgeProcess[] = [];
   private readonly waiters: ((process: BridgeProcess) => void)[] = [];
-  private readonly bound = new Map<string, BridgeProcess>();
-  private readonly scenarios = new Map<string, string>();
+  private readonly sessions = new Map<
+    string,
+    { process: BridgeProcess; bridgeSession: string; scenarioId: string }
+  >();
 
   readonly nonce = randomBytes(16).toString("hex");
 
@@ -228,10 +231,11 @@ export class PythonEnv implements EnvClient {
     const process = await this.acquire();
     try {
       const result = asRecord(await process.request({ op: "open", task_id: taskId }), "open");
-      const sessionId = asString(result.session, "session");
+      const bridgeSession = asString(result.session, "session");
       const scenarioId = asString(result.scenario_id, "scenario");
-      this.bound.set(sessionId, process);
-      this.scenarios.set(sessionId, scenarioId);
+      const sessionId = `${process.localId}:${bridgeSession}`;
+      if (this.sessions.has(sessionId)) throw new Error("Environment session id collided.");
+      this.sessions.set(sessionId, { process, bridgeSession, scenarioId });
       return {
         sessionId,
         taskId: asString(result.task_id, "task"),
@@ -247,9 +251,9 @@ export class PythonEnv implements EnvClient {
   }
 
   async exec(sessionId: string, code: string): Promise<ExecResult> {
-    const process = this.processFor(sessionId);
+    const session = this.sessionFor(sessionId);
     const result = asRecord(
-      await process.request({ op: "exec", session: sessionId, code }),
+      await session.process.request({ op: "exec", session: session.bridgeSession, code }),
       "exec",
     );
     return {
@@ -259,23 +263,24 @@ export class PythonEnv implements EnvClient {
   }
 
   async close(sessionId: string): Promise<TaskScore> {
-    const process = this.bound.get(sessionId);
-    if (!process) throw new Error("Unknown environment session.");
-    const scenarioId = this.scenarios.get(sessionId) ?? "";
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new Error("Unknown environment session.");
     try {
-      const result = asRecord(await process.request({ op: "close", session: sessionId }), "close");
+      const result = asRecord(
+        await session.process.request({ op: "close", session: session.bridgeSession }),
+        "close",
+      );
       return {
         success: result.success === true,
         passCount: numberField(result.pass_count),
         failCount: numberField(result.fail_count),
         numTests: numberField(result.num_tests),
         difficulty: typeof result.difficulty === "number" ? result.difficulty : null,
-        scenarioId,
+        scenarioId: session.scenarioId,
       };
     } finally {
-      this.bound.delete(sessionId);
-      this.scenarios.delete(sessionId);
-      this.release(process);
+      this.sessions.delete(sessionId);
+      this.release(session.process);
     }
   }
 
@@ -291,9 +296,13 @@ export class PythonEnv implements EnvClient {
   }
 
   async render(sessionId: string, promptPath: string): Promise<ChatMessage[]> {
-    const process = this.processFor(sessionId);
+    const session = this.sessionFor(sessionId);
     const result = asRecord(
-      await process.request({ op: "render", session: sessionId, prompt_path: promptPath }),
+      await session.process.request({
+        op: "render",
+        session: session.bridgeSession,
+        prompt_path: promptPath,
+      }),
       "render",
     );
     return messagesOf(result.messages);
@@ -303,13 +312,17 @@ export class PythonEnv implements EnvClient {
     const processes = this.all.splice(0);
     this.idle.splice(0);
     await Promise.all(processes.map((process) => process.stop()));
-    this.bound.clear();
+    this.sessions.clear();
   }
 
-  private processFor(sessionId: string): BridgeProcess {
-    const process = this.bound.get(sessionId);
-    if (!process) throw new Error("Unknown environment session.");
-    return process;
+  private sessionFor(sessionId: string): {
+    process: BridgeProcess;
+    bridgeSession: string;
+    scenarioId: string;
+  } {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new Error("Unknown environment session.");
+    return session;
   }
 
   private async withProcess<T>(fn: (process: BridgeProcess) => Promise<T>): Promise<T> {

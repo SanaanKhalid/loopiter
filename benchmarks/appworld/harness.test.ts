@@ -703,6 +703,103 @@ test("resume refuses a different configuration and keeps a finished gate", async
   assert.ok(rerun.report.spend.totalMicroUsd > 0);
 });
 
+test("concurrent bridge processes keep their own sessions and scenarios", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-sessions-"));
+  const script = join(directory, "bridge.py");
+  await writeFile(
+    script,
+    [
+      "import json, os, sys",
+      "nonce = None",
+      "next_session = 0",
+      "sessions = {}",
+      "proto = os.fdopen(3, 'w', buffering=1)",
+      "def emit(payload):",
+      "    proto.write('LOOPITER ' + nonce + ' ' + json.dumps(payload) + '\\n')",
+      "    proto.flush()",
+      "def scenario(task_id):",
+      "    index = task_id.rfind('_')",
+      "    return task_id[:index] if index > 0 else task_id",
+      "for line in sys.stdin:",
+      "    request = json.loads(line)",
+      "    op = request.get('op')",
+      "    rid = request.get('id')",
+      "    try:",
+      "        if op == 'auth':",
+      "            nonce = request['nonce']",
+      "            emit({'id': rid, 'ok': True, 'result': {'authenticated': True}})",
+      "            continue",
+      "        if op == 'open':",
+      "            next_session += 1",
+      "            session = 's%d' % next_session",
+      "            task_id = str(request.get('task_id', ''))",
+      "            sessions[session] = task_id",
+      "            emit({'id': rid, 'ok': True, 'result': {",
+      "                'session': session,",
+      "                'task_id': task_id,",
+      "                'instruction': task_id,",
+      "                'supervisor': {'first_name': 'Ada', 'last_name': 'Lovelace', 'email': 'ada@example.com', 'phone_number': '555-0100'},",
+      "                'app_descriptions': {'supervisor': 'task'},",
+      "                'scenario_id': scenario(task_id),",
+      "            }})",
+      "            continue",
+      "        if op == 'exec':",
+      "            session = str(request.get('session', ''))",
+      "            if session not in sessions:",
+      "                raise RuntimeError('Unknown environment session.')",
+      "            done = 'complete_task' in str(request.get('code', ''))",
+      "            emit({'id': rid, 'ok': True, 'result': {'output': 'ok', 'completed': done}})",
+      "            continue",
+      "        if op == 'close':",
+      "            session = str(request.get('session', ''))",
+      "            if sessions.pop(session, None) is None:",
+      "                raise RuntimeError('Unknown environment session.')",
+      "            emit({'id': rid, 'ok': True, 'result': {'success': True, 'pass_count': 1, 'fail_count': 0, 'num_tests': 1, 'difficulty': 1}})",
+      "            continue",
+      "        raise RuntimeError('Unknown bridge operation.')",
+      "    except Exception as error:",
+      "        if nonce:",
+      "            emit({'id': rid, 'ok': False, 'error': str(error)})",
+      "",
+    ].join("\n"),
+  );
+  const env = new PythonEnv("python3", script, directory, 2, process.env, 5_000);
+  try {
+    const opened = await Promise.all([env.open("alpha_010"), env.open("beta_010")]);
+    assert.equal(opened[0].scenarioId, "alpha");
+    assert.equal(opened[1].scenarioId, "beta");
+    assert.notEqual(opened[0].sessionId, opened[1].sessionId);
+    await Promise.all(
+      opened.map((task) => env.exec(task.sessionId, "apis.supervisor.complete_task()")),
+    );
+    const closed = await Promise.all(opened.map((task) => env.close(task.sessionId)));
+    assert.deepEqual(
+      closed.map((score) => score.scenarioId),
+      ["alpha", "beta"],
+    );
+    const taskIds = ["alpha_011", "beta_011", "gamma_002", "alpha_012"];
+    const episodes = await Promise.all(
+      taskIds.map((taskId) =>
+        runEpisode({
+          env,
+          model: new FakeChatModel(() => "```python\napis.supervisor.complete_task()\n```"),
+          taskId,
+          arm: "baseline",
+          split: "held-out",
+          maxSteps: 2,
+          messagesFor: async () => [{ role: "user", content: "go" }],
+        }),
+      ),
+    );
+    assert.deepEqual(
+      episodes.map((episode) => [episode.taskId, episode.scenarioId, episode.incomplete, episode.error]),
+      taskIds.map((taskId) => [taskId, taskId.slice(0, taskId.lastIndexOf("_")), false, null]),
+    );
+  } finally {
+    await env.closeAll();
+  }
+});
+
 test("sandbox profile denies the home directory and escapes paths", () => {
   const home = "/Users/person";
   const profile = sandboxProfile({
