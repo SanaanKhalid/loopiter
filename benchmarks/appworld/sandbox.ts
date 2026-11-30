@@ -46,21 +46,7 @@ export function sandboxProfile(roots: SandboxRoots): string {
   const writableRoots = [
     ...new Set((roots.writableRoots ?? []).filter((root) => root.length > 0).map(canonicalPath)),
   ];
-  const lines = [
-    "(version 1)",
-    "(allow default)",
-    "(deny file-read* (subpath \"/\"))",
-    "(deny file-write* (subpath \"/\"))",
-    "(allow file-map-executable (subpath \"/\"))",
-  ];
-  const read = (path: string, literal = false) => {
-    const filter = literal ? "literal" : "subpath";
-    lines.push(`(allow file-read* file-map-executable (${filter} ${sbplString(path)}))`);
-  };
-  const write = (path: string) => {
-    lines.push(`(allow file-read* file-write* (subpath ${sbplString(path)}))`);
-  };
-  for (const path of [
+  const readFilters = [
     "/usr",
     "/bin",
     "/sbin",
@@ -71,24 +57,48 @@ export function sandboxProfile(roots: SandboxRoots): string {
     "/usr/local",
     "/dev",
     "/Applications",
-  ]) {
-    read(path);
-  }
-  lines.push(
-    '(allow file-ioctl (literal "/dev/null"))',
-    '(allow file-ioctl (literal "/dev/dtracehelper"))',
-    '(allow file-write* (literal "/dev/null"))',
-    "(allow file-read* file-write* (vnode-type SOCKET))",
-    "(allow file-read* file-write* (vnode-type TTY))",
-  );
-  for (const root of pythonRoots) read(root);
-  if (bridgePath) read(bridgePath, true);
-  if (appworldRoot) read(appworldRoot);
-  if (tempDir) write(tempDir);
+    ...pythonRoots,
+    appworldRoot,
+    tempDir,
+    ...writableRoots,
+  ]
+    .filter((path) => path.length > 0)
+    .map((path) => `(subpath ${sbplString(path)})`);
+  if (bridgePath) readFilters.push(`(literal ${sbplString(bridgePath)})`);
+  readFilters.push("(vnode-type SOCKET)", "(vnode-type TTY)");
+  const writeFilters = [tempDir, ...writableRoots, "/dev/null"]
+    .filter((path) => path.length > 0)
+    .map((path) => (path === "/dev/null" ? `(literal ${sbplString(path)})` : `(subpath ${sbplString(path)})`));
+  writeFilters.push("(vnode-type SOCKET)", "(vnode-type TTY)");
+  const lines = [
+    "(version 1)",
+    "(allow default)",
+    "(deny file-read*",
+    "    (require-not",
+    "        (require-any",
+    ...readFilters.map((filter) => `            ${filter}`),
+    "        )))",
+    "(deny file-write*",
+    "    (require-not",
+    "        (require-any",
+    ...writeFilters.map((filter) => `            ${filter}`),
+    "        )))",
+  ];
   for (const path of [home, `${home}/.azure`, `${home}/.config`, `${home}/.ssh`, `${home}/.aws`, `${home}/.docker`]) {
     lines.push(`(deny file-read* file-write* (subpath ${sbplString(path)}))`);
   }
-  for (const root of writableRoots) write(root);
+  if (appworldRoot) {
+    lines.push(`(allow file-read* file-map-executable (subpath ${sbplString(appworldRoot)}))`);
+  }
+  for (const root of pythonRoots) {
+    lines.push(`(allow file-read* file-map-executable (subpath ${sbplString(root)}))`);
+  }
+  if (bridgePath) {
+    lines.push(`(allow file-read* file-map-executable (literal ${sbplString(bridgePath)}))`);
+  }
+  for (const root of writableRoots) {
+    lines.push(`(allow file-read* file-write* (subpath ${sbplString(root)}))`);
+  }
   lines.push(
     "(deny process-info*)",
     "(allow process-info* (target self))",
