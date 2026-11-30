@@ -100,6 +100,7 @@
     "benchmark:live": "npm run build && node dist/benchmarks/kb-qa/run.js --live",
     "benchmark:ifbench": "npm run build && node dist/benchmarks/ifbench/run.js --fixtures --seeds 1",
     "benchmark:hotpotqa": "npm run build && node dist/benchmarks/hotpotqa/run.js --fixtures --seeds 1",
+    "benchmark:appworld": "npm run build && node dist/benchmarks/appworld/run.js --estimate --seeds 1 --arms baseline,strong,icl,playbook",
     "benchmark:public:estimate": "npm run build && node dist/benchmarks/public/estimate-main.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "typecheck:dts": "tsc -p tsconfig.dts.json --pretty false",

@@ -1,0 +1,504 @@
+import { minimumDecisiveFloor } from "../../src/acceptance-gate.js";
+import type {
+  AutonomyPolicy,
+  CallbackContext,
+  Comparison,
+  DatasetRow,
+  DatasetSnapshot,
+  DeploymentReceipt,
+  DeploymentRequest,
+  ImprovementWorkflow,
+  JsonValue,
+  Observation,
+} from "../../src/index.js";
+import {
+  FeedbackLoop,
+  ImprovementController,
+  InMemoryStore,
+} from "../../src/index.js";
+import { hash } from "../../src/utils.js";
+import {
+  AUDIT_COUNT,
+  OPTIMIZATION_COUNT,
+  PLAYBOOK_BULLETS_MAX,
+  TRUSTED_SOURCE,
+  VALIDATION_COUNT,
+  type ArmName,
+} from "./constants.js";
+import type { EnvClient } from "./env.js";
+import { appendSystem, playbookBlock, type ChatMessage, type TaskView } from "./messages.js";
+import { CapStop, type ChatModel, type ModelCallContext } from "./model.js";
+import { runEpisode, type EpisodeResult, type EpisodeSplit } from "./react.js";
+
+const TERMINAL = new Set([
+  "completed",
+  "no_improvement",
+  "failed",
+  "paused",
+  "waiting_for_evidence",
+  "rolled_back",
+  "reconciliation_required",
+]);
+
+export interface PlaybookBullets {
+  bullets: string[];
+}
+
+export interface PlaybookGate {
+  state: string;
+  reason: string;
+  bullets: string[];
+  servedBaseline: boolean;
+  episodes: EpisodeResult[];
+  stopped: boolean;
+}
+
+export function parseBullets(text: string): string[] {
+  const start = text.indexOf("[");
+  const end = text.lastIndexOf("]");
+  if (start < 0 || end <= start) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text.slice(start, end + 1));
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  const bullets: string[] = [];
+  for (const item of parsed) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (trimmed) bullets.push(trimmed);
+  }
+  return bullets;
+}
+
+export function encodeBullets(bullets: readonly string[]): { bullets: string } {
+  let chosen = [...bullets];
+  let encoded = JSON.stringify(chosen);
+  while ([...encoded].length > PLAYBOOK_BULLETS_MAX && chosen.length > 0) {
+    chosen = chosen.slice(0, -1);
+    encoded = JSON.stringify(chosen);
+  }
+  if ([...encoded].length > PLAYBOOK_BULLETS_MAX) encoded = "[]";
+  return { bullets: encoded };
+}
+
+export function decodeBullets(change: JsonValue): string[] {
+  if (!change || typeof change !== "object" || Array.isArray(change)) return [];
+  const raw = change.bullets;
+  if (typeof raw !== "string") return [];
+  return parseBullets(raw);
+}
+
+export function servedIsBaseline(bullets: readonly string[]): boolean {
+  return bullets.length === 0;
+}
+
+export function playbookPolicy(input: {
+  perCallTokens: number;
+  maxSteps: number;
+}): AutonomyPolicy {
+  const confidence = 0.9;
+  const decisive = minimumDecisiveFloor(confidence);
+  const proposeCalls = OPTIMIZATION_COUNT * input.maxSteps + 2;
+  const evaluateCalls = 2 * input.maxSteps;
+  const reservationCalls = Math.max(proposeCalls, evaluateCalls);
+  return {
+    version: "appworld-playbook-v1",
+    target: { kind: "prompt", key: "appworld-playbook" },
+    changeSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["bullets"],
+      properties: {
+        bullets: { type: "string", maxLength: PLAYBOOK_BULLETS_MAX },
+      },
+    },
+    objective: {
+      metric: "accuracy",
+      direction: "maximize",
+      minimumImprovement: 0.05,
+      range: [0, 1],
+      alpha: 0.05,
+      acceptance: "confidence",
+      minimumEffect: 0,
+      confidence,
+      bootstrapSamples: 2_000,
+      bootstrapSeed: 17,
+      minimumItems: 0,
+      minimumValidationDecisive: decisive,
+      minimumAuditDecisive: decisive,
+    },
+    guardrails: [
+      { metric: "accuracy", comparator: "gte", value: 0 },
+      { metric: "latencyMs", comparator: "lte", value: 3_600_000 },
+    ],
+    trustedSources: [TRUSTED_SOURCE],
+    minimumNewUnits: OPTIMIZATION_COUNT,
+    minimumValidationUnits: VALIDATION_COUNT,
+    minimumAuditUnits: AUDIT_COUNT,
+    outcomeMaturityMs: 0,
+    maximumRows: OPTIMIZATION_COUNT,
+    daily: {
+      modelRequests: 50_000,
+      tokens: input.perCallTokens * 20_000,
+      deployments: 2,
+    },
+    callbackReservation: {
+      modelRequests: reservationCalls + 8,
+      tokens: input.perCallTokens * reservationCalls,
+    },
+    cooldownMs: 0,
+    rollout: { mode: "immediate" },
+    observation: {
+      minimumDurationMs: 0,
+      timeoutMs: 1_000,
+      minimumUnits: 1,
+      guardrails: [{ metric: "errors", comparator: "lte", value: 1 }],
+      onTimeout: "rollback",
+      onFailure: "rollback",
+    },
+    onInsufficientEvidence: "wait",
+    onUncertainDeployment: "reconcile",
+    maximumCandidates: 1,
+    maximumProposalCalls: 1,
+    maximumConsecutiveFailures: 3,
+  };
+}
+
+function row(taskId: string, occurredAt: string): DatasetRow {
+  return {
+    id: taskId,
+    episodeId: taskId,
+    entityId: taskId,
+    occurredAt,
+    observedAt: occurredAt,
+    source: TRUSTED_SOURCE,
+    input: { taskId },
+    label: { taskId },
+  };
+}
+
+function snapshot(ids: { optimization: string[]; validation: string[]; audit: string[] }): DatasetSnapshot {
+  return {
+    version: "appworld-pilot-v1",
+    optimization: ids.optimization.map((id) => row(id, "2026-01-01T00:00:00.000Z")),
+    validation: ids.validation.map((id) => row(id, "2026-02-01T00:00:00.000Z")),
+    audit: ids.audit.map((id) => row(id, "2026-03-01T00:00:00.000Z")),
+  };
+}
+
+class PlaybookRegistry {
+  version: string;
+  private artifacts = new Map<string, JsonValue>();
+  private receipts = new Map<string, DeploymentReceipt | null>();
+  fingerprint: (artifact: JsonValue) => string = hash;
+
+  constructor() {
+    const initial = { bullets: "[]" };
+    this.version = hash(initial);
+    this.artifacts.set(this.version, initial);
+  }
+
+  async current() {
+    return { version: this.version, artifact: await this.get(this.version) };
+  }
+
+  async get(version: string | null) {
+    if (!version || !this.artifacts.has(version)) throw new Error("Unknown artifact version.");
+    return structuredClone(this.artifacts.get(version)!);
+  }
+
+  async apply(request: DeploymentRequest) {
+    return this.change(request, hash(request.candidate.proposedChange), request.candidate.proposedChange);
+  }
+
+  async rollback(request: DeploymentRequest) {
+    const version = request.attempt.restoreArtifactVersion ?? this.version;
+    return this.change(request, version, await this.get(version));
+  }
+
+  async change(request: DeploymentRequest, version: string, artifact: JsonValue) {
+    if (this.receipts.has(request.attempt.id)) {
+      const prior = this.receipts.get(request.attempt.id);
+      if (!prior) throw new Error("Fenced");
+      return prior;
+    }
+    if (this.version !== request.attempt.expectedArtifactVersion) throw new Error("Version conflict");
+    const receipt: DeploymentReceipt = {
+      attemptId: request.attempt.id,
+      artifactVersion: version,
+      previousArtifactVersion: this.version,
+    };
+    this.artifacts.set(version, structuredClone(artifact));
+    this.version = version;
+    this.receipts.set(request.attempt.id, receipt);
+    return receipt;
+  }
+
+  async inspect(request: DeploymentRequest) {
+    const receipt = this.receipts.get(request.attempt.id);
+    if (receipt) return { status: "applied" as const, receipt };
+    this.receipts.set(request.attempt.id, null);
+    return { status: "not_applied" as const };
+  }
+}
+
+export async function runPlaybookGate(input: {
+  env: EnvClient;
+  model: ChatModel;
+  ids: { optimization: string[]; validation: string[]; audit: string[] };
+  maxSteps: number;
+  concurrency: number;
+  baselineMessages: (task: TaskView & { sessionId: string }) => ChatMessage[] | Promise<ChatMessage[]>;
+  perCallTokens: number;
+  stepTimeoutMs?: number;
+  clock?: () => Date;
+}): Promise<PlaybookGate> {
+  const episodes: EpisodeResult[] = [];
+  const halted = { cap: false };
+  const baselineScore = new Map<string, number>();
+  const registry = new PlaybookRegistry();
+  const policy = playbookPolicy({
+    perCallTokens: input.perCallTokens,
+    maxSteps: input.maxSteps,
+  });
+  const configuration = { task: "appworld", candidate: "playbook" };
+  const workflow: ImprovementWorkflow = {
+    id: "appworld-playbook",
+    version: "1",
+    optimizerVersion: "appworld-ace-v1",
+    evaluatorVersion: "appworld-success-v1",
+    policy,
+    deployment: registry,
+    dataset: async () => snapshot(input.ids),
+    artifact: async () => ({
+      artifactVersion: (await registry.current()).version,
+      configurationHash: hash(configuration),
+    }),
+    observe: async (): Promise<Observation> => {
+      throw new Error("Playbook experiment mode does not observe a production split.");
+    },
+    propose: async (_proposal, context) => {
+      const summaries: string[] = [];
+      await mapPool(input.ids.optimization, input.concurrency, async (taskId) => {
+        const episode = await scoreTask(
+          {
+            env: input.env,
+            model: input.model,
+            taskId,
+            arm: "playbook",
+            split: "train",
+            maxSteps: input.maxSteps,
+            messagesFor: input.baselineMessages,
+            context: callContext(context),
+          },
+          episodes,
+          halted,
+        );
+        summaries.push(
+          `${episode.taskId} success=${episode.success ? 1 : 0} steps=${episode.steps}`,
+        );
+      });
+      const lessons = await input.model.complete(
+        [
+          {
+            role: "system",
+            content:
+              "You are the reflector. Read the task outcomes and write short lessons about failures and successes. Plain text only.",
+          },
+          { role: "user", content: summaries.join("\n") },
+        ],
+        callContext(context),
+      );
+      const curated = await input.model.complete(
+        [
+          {
+            role: "system",
+            content:
+              "You are the curator. Turn the lessons into a JSON array of short imperative strings. Return only the JSON array.",
+          },
+          { role: "user", content: lessons.text },
+        ],
+        callContext(context),
+      );
+      return [encodeBullets(parseBullets(curated.text))];
+    },
+    evaluationBatchSize: 1,
+    evaluateBatch: async (batch, context) => {
+      const bullets = decodeBullets(batch.change);
+      const extra = playbookBlock(bullets);
+      const cases = [];
+      for (const example of batch.examples) {
+        const taskId = taskIdOf(example);
+        const candidate = await scoreTask(
+          {
+            env: input.env,
+            model: input.model,
+            taskId,
+            arm: "playbook",
+            split: batch.partition,
+            maxSteps: input.maxSteps,
+            messagesFor: async (task) => appendSystem(await input.baselineMessages(task), extra),
+            context: callContext(context),
+          },
+          episodes,
+          halted,
+        );
+        let baseline = baselineScore.get(taskId);
+        if (baseline === undefined) {
+          const episode = await scoreTask(
+            {
+              env: input.env,
+              model: input.model,
+              taskId,
+              arm: "baseline",
+              split: batch.partition,
+              maxSteps: input.maxSteps,
+              messagesFor: input.baselineMessages,
+              context: callContext(context),
+            },
+            episodes,
+            halted,
+          );
+          baseline = episode.success ? 1 : 0;
+          baselineScore.set(taskId, baseline);
+        }
+        cases.push({
+          id: example.id,
+          baseline,
+          candidate: candidate.success ? 1 : 0,
+          latencyMs: 1,
+        });
+      }
+      return cases as unknown as JsonValue;
+    },
+    evaluate: async (evaluation): Promise<Comparison> => {
+      const cases = flatten(evaluation.batchResults);
+      if (cases.length !== evaluation.examples.length)
+        throw new Error("Evaluation batches did not cover every task.");
+      const accuracy =
+        cases.length === 0
+          ? 0
+          : cases.reduce((sum, item) => sum + item.candidate, 0) / cases.length;
+      return {
+        cases: cases.map((item) => ({
+          id: item.id,
+          baseline: item.baseline,
+          candidate: item.candidate,
+        })),
+        metrics: { accuracy, errors: cases.length === 0 ? 1 : 1 - accuracy, latencyMs: 1, cost: 0 },
+        estimatedServingCost: 0,
+      };
+    },
+  };
+  registry.fingerprint = () => hash(configuration);
+  const loop = new FeedbackLoop({
+    store: new InMemoryStore(),
+    namespace: "appworld-playbook",
+    clock: input.clock ?? (() => new Date("2026-04-15T12:00:00.000Z")),
+  });
+  const stepTimeoutMs = input.stepTimeoutMs ?? 120_000;
+  const controller = new ImprovementController(loop, {
+    mode: "experiment",
+    selfImproving: true,
+    workflows: [workflow],
+    stepTimeoutMs,
+    tickTimeoutMs: Math.min(7_260_000, stepTimeoutMs + 60_000),
+  });
+  let result = await controller.tick(workflow.id);
+  let guard = 0;
+  while (!TERMINAL.has(result.state)) {
+    result = await controller.tick(workflow.id);
+    guard += 1;
+    if (guard > 500) throw new Error("Playbook controller did not finish.");
+  }
+  const accepted = !halted.cap && result.state === "completed";
+  let bullets: string[] = [];
+  if (accepted && result.candidateIds[0]) {
+    const candidate = await loop.getCandidate(result.candidateIds[0]);
+    bullets = candidate ? decodeBullets(candidate.proposedChange) : [];
+  }
+  const servedBaseline = halted.cap || !accepted || servedIsBaseline(bullets);
+  return {
+    state: halted.cap ? "failed" : result.state,
+    reason: halted.cap ? "total_cap" : result.reason,
+    bullets: servedBaseline ? [] : bullets,
+    servedBaseline,
+    episodes,
+    stopped: halted.cap,
+  };
+}
+
+async function scoreTask(
+  input: {
+    env: EnvClient;
+    model: ChatModel;
+    taskId: string;
+    arm: ArmName;
+    split: EpisodeSplit;
+    maxSteps: number;
+    messagesFor: (task: TaskView & { sessionId: string }) => ChatMessage[] | Promise<ChatMessage[]>;
+    context?: ModelCallContext;
+  },
+  episodes: EpisodeResult[],
+  halted: { cap: boolean },
+): Promise<EpisodeResult> {
+  const episode = await runEpisode(input);
+  episodes.push(episode);
+  if (episode.stopReason === "cap") {
+    halted.cap = true;
+    throw new CapStop("total_cap");
+  }
+  return episode;
+}
+
+function callContext(context: CallbackContext): ModelCallContext {
+  return { meter: context.meter.bind(context), signal: context.signal };
+}
+
+function taskIdOf(row: DatasetRow): string {
+  const input = row.input;
+  if (!input || typeof input !== "object" || Array.isArray(input))
+    throw new Error("Dataset row is missing a task id.");
+  const taskId = input.taskId;
+  if (typeof taskId !== "string" || !taskId) throw new Error("Dataset row is missing a task id.");
+  return taskId;
+}
+
+function flatten(value: JsonValue[] | undefined): { id: string; baseline: number; candidate: number }[] {
+  const cases: { id: string; baseline: number; candidate: number }[] = [];
+  for (const batch of value ?? []) {
+    if (!Array.isArray(batch)) throw new Error("Evaluation batch was not a list.");
+    for (const item of batch) {
+      if (!item || typeof item !== "object" || Array.isArray(item))
+        throw new Error("Evaluation case was not an object.");
+      const id = item.id;
+      const baseline = item.baseline;
+      const candidate = item.candidate;
+      if (typeof id !== "string" || typeof baseline !== "number" || typeof candidate !== "number")
+        throw new Error("Evaluation case is missing scores.");
+      cases.push({ id, baseline, candidate });
+    }
+  }
+  return cases;
+}
+
+async function mapPool<T>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<void>,
+): Promise<void> {
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      const index = next++;
+      if (index >= items.length) return;
+      const item = items[index];
+      if (item === undefined) return;
+      await fn(item);
+    }
+  });
+  await Promise.all(workers);
+}

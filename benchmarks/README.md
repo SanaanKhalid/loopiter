@@ -1,9 +1,10 @@
 # Benchmarks
 
 `kb-qa/` is the synthetic offline and live harness. `ifbench/` and `hotpotqa/`
-are public-dataset siblings. They reuse the kb-qa live-safety helpers and do
-not change that harness. Their READMEs describe the pins and the arms. Results
-are internal.
+are public-dataset siblings. `appworld/` drives the AppWorld code-agent
+benchmark through a local Python bridge and adds a playbook candidate. They
+reuse the kb-qa live-safety helpers and do not change that harness. Their
+READMEs describe the pins and the arms. Results are internal.
 
 ## Public acceptance gate
 
