@@ -18,6 +18,7 @@ import {
   VALIDATION_COUNT,
   assertAllowedSplit,
   experimentName,
+  sanitizeExperimentName,
   type AllowedSplit,
 } from "./constants.js";
 import { bridgeChildEnv, FakeEnv, PythonEnv } from "./env.js";
@@ -1044,6 +1045,8 @@ test("experiment names stay unchanged by the output-path sanitizer", () => {
     ["", "icl"],
   ];
   const names = cases.map(([runId, arm]) => experimentName(runId, arm));
+  const unstable = `${"a".repeat(110)}!${"b".repeat(10)}`;
+  const extra = ["a b", "---", experimentName(unstable, "baseline"), experimentName(unstable, "playbook")];
   const script = [
     "import importlib.util, json, sys",
     "spec = importlib.util.spec_from_file_location('bridge', sys.argv[1])",
@@ -1051,11 +1054,46 @@ test("experiment names stay unchanged by the output-path sanitizer", () => {
     "spec.loader.exec_module(mod)",
     "print(json.dumps([mod.sanitize_experiment_name(name) for name in json.loads(sys.argv[2])]))",
   ].join("\n");
-  const ran = spawnSync("python3", ["-c", script, bridge, JSON.stringify(names)], {
+  const ran = spawnSync("python3", ["-c", script, bridge, JSON.stringify([...names, ...extra])], {
     encoding: "utf8",
   });
   assert.equal(ran.status, 0, ran.stderr);
-  assert.deepEqual(JSON.parse(ran.stdout), names);
+  const sanitized = JSON.parse(ran.stdout) as string[];
+  assert.deepEqual(sanitized.slice(0, names.length), names);
+  assert.deepEqual(
+    sanitized.slice(names.length),
+    extra.map((name) => sanitizeExperimentName(name)),
+  );
+  assert.notEqual(sanitizeExperimentName(experimentName(unstable, "baseline")), experimentName(unstable, "baseline"));
+});
+
+test("an unstable run id is rejected before the environment starts", async () => {
+  const runId = `${"a".repeat(110)}!${"b".repeat(10)}`;
+  const env = new FakeEnv(catalog());
+  const reportDir = await mkdtemp(join(tmpdir(), "appworld-unstable-"));
+  let started = false;
+  env.split = async () => {
+    started = true;
+    throw new Error("environment was started");
+  };
+  await assert.rejects(
+    () =>
+      runArms({
+        env,
+        model: new FakeChatModel(() => "unused"),
+        seed: 1,
+        arms: ["baseline"],
+        maxSteps: 1,
+        concurrency: 1,
+        demoTokenBudget: 100,
+        reportDir,
+        reactPromptText: "baseline instructions",
+        prices: TEST_PRICES,
+        runId,
+      }),
+    /stable output directory/,
+  );
+  assert.equal(started, false);
 });
 
 test("the resume fingerprint changes when the invocation changes", () => {

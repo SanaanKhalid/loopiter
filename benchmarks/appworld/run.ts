@@ -15,6 +15,7 @@ import {
   DEFAULT_DEPLOYMENT,
   DEFAULT_MAX_STEPS,
   DEFAULT_SEED,
+  assertExperimentNamesStable,
   experimentName,
   assertImplementedArm,
   type AllowedSplit,
@@ -108,6 +109,8 @@ export interface RunResult {
 export async function runArms(options: RunOptions): Promise<RunResult> {
   if (!options.arms.includes("baseline"))
     throw new Error("The baseline arm is required.");
+  const runId = options.runId ?? randomBytes(8).toString("hex");
+  assertExperimentNamesStable(runId, options.arms);
   const splits = {
     train: await options.env.split("train"),
     dev: await options.env.split("dev"),
@@ -150,7 +153,6 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
     if (row.arm === "playbook" && !savedGate?.complete) continue;
     done.set(episodeKey(row), row);
   }
-  const runId = options.runId ?? randomBytes(8).toString("hex");
   const heldOut = new Map<ArmName, EpisodeResult[]>();
   const finishedArms = new Set<ArmName>();
   let playbook: PlaybookGate | null = null;
@@ -605,6 +607,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
     if (sandbox.warning) console.error(sandbox.warning);
     const runId = randomBytes(8).toString("hex");
     const outputArms = [...new Set<ArmName>([...arms, "baseline"])];
+    assertExperimentNamesStable(runId, outputArms);
     const writableRoots = outputArms.map((arm) =>
       join(root, "experiments", "outputs", experimentName(runId, arm)),
     );
