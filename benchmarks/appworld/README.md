@@ -16,7 +16,7 @@ appworld install
 appworld download data
 ```
 
-Task files live at `$APPWORLD_ROOT/data`. The bridge reads the train, dev, and normal test splits and refuses the challenge split.
+Task files live at `$APPWORLD_ROOT/data`. The bridge reads the train, dev, and normal test splits. It opens a challenge task only when the run source is `test_challenge`.
 
 The baseline arm loads AppWorld's ReAct instructions at runtime from the install, or from `--react-prompt` when you pass a path. The text stays outside this repository.
 

@@ -235,7 +235,12 @@ export class PythonEnv implements EnvClient {
     const process = await this.acquire();
     try {
       const result = asRecord(
-        await process.request({ op: "open", task_id: taskId, experiment_name: experimentName }),
+        await process.request({
+          op: "open",
+          task_id: taskId,
+          experiment_name: experimentName,
+          source: this.source,
+        }),
         "open",
       );
       const bridgeSession = asString(result.session, "session");
