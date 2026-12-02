@@ -1,6 +1,7 @@
 node_modules/
 dist/
 .feedback-loop/
+.state/
 coverage/
 .DS_Store
 *.log
@@ -20,3 +21,8 @@ __pycache__/
 .dev.vars*
 playwright-report/
 test-results/
+reports/kb-qa-live/
+reports/ifbench-live/
+reports/hotpotqa-live/
+reports/appworld-live/
+benchmarks/.cache/

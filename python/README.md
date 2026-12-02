@@ -4,8 +4,14 @@
 > `ImprovementController` with durable budgets, independent audits and observation/rollback.
 > Start with the [autonomous workflow guide](https://github.com/SanaanKhalid/loopiter/blob/main/fern/pages/autonomous.mdx)
 > and [explicit migration guide](https://github.com/SanaanKhalid/loopiter/blob/main/docs/autonomy-migration.md).
-> Autonomy is disabled by default. Upgrading requires explicit storage migration;
-> enabling it requires `self_improving=True`, autonomous mode and a complete policy.
+> The published controller stays on recommend unless mode and `self_improving` are set.
+> A fresh self-hosted init in this repository records autonomous mode and self-improving on.
+> The published worker still requires `--enable` before spending. On main, unreleased,
+> constructing the controller without a mode is autonomous with self-improving on,
+> and the worker runs unless `--disable` or `LOOPITER_DISABLE=1` is set.
+> `--disable` only pauses and stores no proposal. Mode `recommend` stores proposals
+> without applying them. Mode `observe` inspects evidence without proposing. Storage upgrades stay
+> an explicit migration, and schemaVersion 1 plans are not rewritten.
 
 Native, async Python SDK for **reviewed, evidence-driven AI improvements**.
 No Node.js subprocess, hosted service, model dependency, telemetry, or core runtime
@@ -40,16 +46,43 @@ activation, recovery and handoff. No platform account or Loopiter project key is
 needed. You pay the providers and infrastructure you select directly.
 
 `verify` uses isolated, simulated fixtures with zero provider calls. Initialization
-does not connect the real app or enable automatic releases; `doctor` initially lists
-the missing integration decisions. Once the application-owned module is implemented
-and verified, run it with `python -m loopiter worker --module loopiter/application.py
---enable --mode recommend --once`. Omit `--once` for a supervised foreground worker.
-Automatic releases require deliberate autonomous mode and all policy/evidence gates.
+does not connect the real app or start a worker; `doctor` initially lists the
+missing integration decisions. A fresh plan is schemaVersion 2
+(`autonomous-default`): mode autonomous and self-improving on. Once the
+application-owned module is implemented and doctor and verify pass, run
+`python -m loopiter worker --module loopiter/application.py --once`.
+On main, unreleased, and not in `loopiter==0.3.0a1`, the worker runs without `--enable`.
+Pass `--disable` or set `LOOPITER_DISABLE=1` only to pause the worker. That pause
+stops with `self_improvement_disabled` and stores no proposal. It is not mode
+recommend. The pause does not bypass audit, budgets, or rollback.
+Omit `--once` for a supervised foreground worker. `--mode recommend` stores
+proposals and does not apply. Omitting `--mode` uses `plan.mode`; the flag
+overrides the plan. Constructing `ImprovementController` without a mode is
+autonomous with self-improving on. `--enable`, `--confirm-activation`, and
+`--yes` are ignored and log a deprecation warning.
 
 Read the installed guide with `python -m loopiter guide`, and reference code with
 `python -m loopiter reference`. The optional examples also ship under
 `loopiter.starters`; importing the core never imports providers or starts work.
 These commands require the onboarding build, not the previously published alpha.
+
+## Served answers and feedback
+
+`served_answer_id` hashes `namespace`, `answer`, and the optional `episodeId` and `artifactVersion` with the eval-set lock's canonical JSON. Object keys are ordered by UTF-8 bytes, and non-ASCII text is not escaped. Those key names match the Node helper, so the same inputs produce the same `ans_` id. `record_feedback` stores a rating and/or a corrected edit for that id and target, plus an optional note. A numeric rating is from 0 to 1. A thumbs rating is `up` or `down`. Unknown fields, over-long text, and control characters are rejected. Length is counted in Unicode code points. A string of only blank characters, including U+0085, is empty. Repeating the same input returns the existing record. Feedback belongs to one target, so two workflows in one namespace do not share it.
+
+The feedback cursor for that target advances, when a candidate is promoted, only to the feedback the run had seen when it started. Each feedback row gets the next per-target sequence, allocated with the head row's conditional write, and the snapshot and the cursor compare that sequence only. A later write with the same timestamp or an earlier clock stays after the cursor. Rollback of that promotion restores the previous position in the same store transaction. A malformed cursor is left untouched, so the rollback receipt is still recorded, and the next promotion fails closed on that row. Optional policy `caps` with `monthly_budget`, `call_cost`, and `runs_per_day` are checked before a model call and are counted per target. A tick that does not call a model does not count as a run. The month and the day are UTC. A reached cap returns `budget_cap` or `daily_run_cap` and does not spend. A corrupt counter stops the model call. A revision conflict on a counter pauses the run as `cap_conflict` and does not spend. One `call_cost` charge is one model operation: each propose, and each validation or audit evaluation, including each batch. It is not one charge per run, and it is not one charge per provider request inside a callback. Observation is not charged. A charge is not refunded after it is admitted.
+
+## Eval lock and leakage
+
+`lock_eval_set` checksums an eval set: items sorted by UTF-8 id, stable object-key order, SHA-256 over each id, input, and expected output, plus the item count and scheme version. `verify_eval_lock` refuses an added, removed, or edited item and reports those counts without the item contents. `check_eval_leakage` reports exact id overlap and content-hash overlap after Unicode NFC and whitespace collapsing. Leading and trailing characters are removed only when they belong to that same whitespace set. It lists up to 20 overlapping ids and the full count. The default fields are `input` and `expected`. Pass `require_eval_lock={"lock": lock}` to check the loaded validation and audit rows against that lock after the dataset is read and before a model or evaluator call. Leave it unset and the controller does not perform that check.
+
+```sh
+python -m loopiter eval lock suite.json --out suite.lock.json
+python -m loopiter eval verify suite.json --lock suite.lock.json
+python -m loopiter eval leakage --train train.json --eval suite.json --json
+```
+
+Verify exits nonzero on drift. Leakage exits nonzero on any overlap. Text escapes every character outside printable ASCII, and `--json` is ASCII-only. The Node CLI uses the same commands and the same output.
 
 ## Run the offline example from source
 
@@ -210,9 +243,13 @@ Candidate IDs are insert-idempotency keys, not automatic semantic deduplication.
 proposal deduplication choose a stable ID derived with `fingerprint({...})` from the
 target, proposed change, evidence fingerprint, evaluator version and dataset hash.
 Changed evidence/evaluator versions should produce a new ID. No callback runs
-automatically after feedback capture. In the 0.3 alpha, the native
-`ImprovementController` adds scheduled-by-your-application, opt-in autonomous cycles;
-reviewed calls above remain supported without enabling autonomy.
+automatically after feedback capture. In the published 0.3.0a1 alpha, the native
+`ImprovementController` adds scheduled-by-your-application autonomous cycles.
+Omitting `mode` and `self_improving` still recommends and does not apply, and the
+worker spends only with `--enable`. On main, unreleased, omitting them is
+autonomous and can apply a passing candidate. `--mode recommend` stores proposals
+and does not apply. `--disable` and `LOOPITER_DISABLE=1` only pause and store no proposal.
+Reviewed calls above remain supported.
 
 ## Deployment and recovery contract
 

@@ -86,16 +86,24 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "prepack": "npm run build",
+    "generate:failure-detail-rules": "node scripts/generate-failure-detail-rules.mjs",
+    "prepack": "node scripts/clean-dist.mjs && npm run build",
     "starter": "npm run build && node dist/examples/prompt-improvement/cli.js",
     "test:postgres": "npm run build && node --test dist/test/postgres.test.js",
     "test:mock-support": "npm run build && node scripts/mock-support.mjs",
     "test:package": "node scripts/package-smoke.mjs",
     "test:integrations": "node scripts/integration-compat.mjs",
-    "test:docs": "node scripts/check-docs.mjs",
+    "test:docs": "node --test scripts/check-docs-patterns.test.mjs && node scripts/check-docs.mjs",
     "test:fern": "node scripts/check-fern.mjs",
     "benchmark": "npm run build && node dist/examples/benchmark.js",
+    "benchmark:offline": "npm run build && node dist/benchmarks/kb-qa/run.js --seeds 5",
+    "benchmark:live": "npm run build && node dist/benchmarks/kb-qa/run.js --live",
+    "benchmark:ifbench": "npm run build && node dist/benchmarks/ifbench/run.js --fixtures --seeds 1",
+    "benchmark:hotpotqa": "npm run build && node dist/benchmarks/hotpotqa/run.js --fixtures --seeds 1",
+    "benchmark:appworld": "npm run build && node dist/benchmarks/appworld/run.js --estimate --seeds 1 --arms baseline,strong,icl,playbook",
+    "benchmark:public:estimate": "npm run build && node dist/benchmarks/public/estimate-main.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck:dts": "tsc -p tsconfig.dts.json --pretty false",
     "test": "npm run build && node --test dist/test/*.test.js",
     "example:capture": "npm run build && node dist/examples/feedback-capture.js",
     "example:self-improving": "npm run build && node dist/examples/self-improving-agent.js"
@@ -117,6 +125,7 @@
     "ai": "^7.0.145",
     "openai": "^7.39.0",
     "pg": "^8.16.0",
+    "esbuild": "^0.28.2",
     "typescript": "^5.9.0"
   }
 }

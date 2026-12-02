@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, readFile, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -18,11 +18,18 @@ function run(command, args, cwd) {
 }
 try {
   // pack invokes prepack: a clean checkout must not rely on stale dist output.
+  await mkdir(join(root, "dist/src"), { recursive: true });
+  await writeFile(join(root, "dist/src/failure-detail-rules.json"), "{\"stale\":true}\n");
   run("npm", ["pack", "--pack-destination", temporary], root);
   const tarballs = (await readdir(temporary)).filter((name) =>
     name.endsWith(".tgz"),
   );
   assert.equal(tarballs.length, 1);
+  const packed = spawnSync("tar", ["-tzf", join(temporary, tarballs[0])], {
+    encoding: "utf8",
+  });
+  if (packed.status !== 0) throw new Error(packed.stderr);
+  assert.doesNotMatch(packed.stdout, /failure-detail-rules\.json/);
   await writeFile(
     join(temporary, "package.json"),
     JSON.stringify({
@@ -140,9 +147,9 @@ const workflow: ImprovementWorkflow = {
   observe: async input => ({ artifactVersion: version, configurationHash: 'fixed', startedAt: input.deployedAt,
     endedAt: now.toISOString(), complete: true, unitIds: Array.from({ length: 10 }, (_, i) => 'production-' + i), metrics: { errors: 0 } }),
 };
-const disabled = new ImprovementController(loop, { workflows: [workflow], mode: 'autonomous' });
-if ((await disabled.tick(workflow.id)).reason !== 'self_improvement_disabled') throw Error('Unsafe default');
-const controller = new ImprovementController(loop, { workflows: [workflow], mode: 'autonomous', selfImproving: true });
+const disabled = new ImprovementController(loop, { workflows: [workflow], mode: 'autonomous', selfImproving: false });
+if ((await disabled.tick(workflow.id)).reason !== 'self_improvement_disabled') throw Error('Opt-out failed');
+const controller = new ImprovementController(loop, { workflows: [workflow] });
 let state = '';
 for (let i = 0; i < 6; i++) {
   const result = await controller.tick(workflow.id);
@@ -221,7 +228,6 @@ export async function createIntegration() {
       "worker",
       "--module",
       "worker.mjs",
-      "--enable",
       "--once",
     ],
     { cwd: temporary, encoding: "utf8" },

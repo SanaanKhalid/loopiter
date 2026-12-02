@@ -2,8 +2,8 @@
 
 Pull requests and pushes to `main` run gitleaks. A weekly schedule and
 `workflow_dispatch` also scan the full git history. `deploy.sh build` scans the
-archived platform tree with the same gitleaks version. Findings are printed
-with `--redact`.
+archived platform tree with gitleaks 8.30.1. A binary of another version is
+not used. Findings are printed with `--redact`.
 
 `LOOPITER_SKIP_SECRET_SCAN=1` is the only way to skip the deploy-time scan. It
 prints a warning. A dry-run skips that scan.

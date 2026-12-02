@@ -24,9 +24,24 @@ exit 1
 EOF
 cat > "$work/gitleaksbin/gitleaks" <<'EOF'
 #!/bin/sh
+if [ "$1" = "version" ]; then
+  printf '%s\n' "8.30.1"
+  exit 0
+fi
 printf '%s\n' "$*" > "${GITLEAKS_ARGS_FILE:?}"
 exit 1
 EOF
+mkdir -p "$work/oldbin"
+cat > "$work/oldbin/gitleaks" <<'EOF'
+#!/bin/sh
+if [ "$1" = "version" ]; then
+  printf '%s\n' "8.0.0"
+  exit 0
+fi
+printf '%s\n' "old-scanner" > "${GITLEAKS_ARGS_FILE:?}"
+exit 0
+EOF
+chmod 755 "$work/oldbin/gitleaks"
 cat > "$work/sumbin/sha256sum" <<'EOF'
 #!/bin/sh
 exit 1
@@ -54,6 +69,37 @@ if ! grep -q 'Failed to download gitleaks' "$miss_err"; then
   exit 1
 fi
 rm -f "$miss_err"
+
+old_args=$work/old-args
+old_err=$(mktemp)
+old_code=0
+old_out=$(GITLEAKS_ARGS_FILE=$old_args PATH="$work/oldbin:$work/curlbin:$base_path" \
+  LOOPITER_PLATFORM_DIR="$platform" \
+  "$ROOT/deploy.sh" dev "$IMAGE" build 2>"$old_err") || old_code=$?
+if [[ "$old_code" -eq 0 || "$old_out" == *"acr build"* || -f "$old_args" ]]; then
+  echo "a different gitleaks version must not scan the archive" >&2
+  printf '%s\n' "$old_out" >&2
+  cat "$old_err" >&2
+  exit 1
+fi
+rm -f "$old_err"
+
+bad_cache="$work/xdg/loopiter/gitleaks-8.30.1"
+mkdir -p "$bad_cache"
+printf '%s\n' '#!/bin/sh' 'echo trusted-side-file' 'exit 0' > "$bad_cache/gitleaks"
+chmod 755 "$bad_cache/gitleaks"
+printf '%s\n' "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb" > "$bad_cache/SHA256"
+cache_err=$(mktemp)
+cache_code=0
+cache_out=$(XDG_CACHE_HOME="$work/xdg" PATH="$work/curlbin:$base_path" LOOPITER_PLATFORM_DIR="$platform" \
+  "$ROOT/deploy.sh" dev "$IMAGE" build 2>"$cache_err") || cache_code=$?
+if [[ "$cache_code" -eq 0 || "$cache_out" == *"acr build"* || "$cache_out" == *"trusted-side-file"* ]]; then
+  echo "a cached binary must be re-hashed before it is trusted" >&2
+  printf '%s\n' "$cache_out" >&2
+  cat "$cache_err" >&2
+  exit 1
+fi
+rm -f "$cache_err"
 
 skip_err=$(mktemp)
 skip_out=$(PATH="$base_path" LOOPITER_DEPLOY_DRY_RUN=1 LOOPITER_SKIP_SECRET_SCAN=1 \
@@ -143,4 +189,21 @@ if grep -q 'k7F3mQ9xL2pR8vN4wY6tB1cH5sD0jUza' "$find_err"; then
   exit 1
 fi
 rm -f "$find_err"
+
+repo=$(cd "$ROOT/../.." && pwd)
+sample=$work/allowlist
+mkdir -p "$sample"
+decision=$(printf '0123456789abcdef%.0s' 1 2 3 4)
+printf '  "decisionKey": "%s",\n' "$decision" > "$sample/report.json"
+if ! "$gitleaks_bin" dir "$sample" --config "$repo/.gitleaks.toml" --no-banner --redact --exit-code 1 >/dev/null; then
+  echo "a pretty-printed decisionKey line must stay allowlisted" >&2
+  exit 1
+fi
+printf '  "decisionKey": "%s", api_key = "k7F3mQ9xL2pR8vN4wY6tB1cH5sD0jUza"\n' "$decision" > "$sample/wide.json"
+wide_code=0
+"$gitleaks_bin" dir "$sample" --config "$repo/.gitleaks.toml" --no-banner --redact --exit-code 1 >/dev/null 2>&1 || wide_code=$?
+if [[ "$wide_code" -eq 0 ]]; then
+  echo "a secret on a decisionKey line must still be reported" >&2
+  exit 1
+fi
 echo "archive scan ok"

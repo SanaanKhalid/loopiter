@@ -37,8 +37,8 @@ jobs:
           cache: pip
           cache-dependency-path: python/pyproject.toml
       - run: python -m pip install './python[dev,postgres]'
-      - run: ruff check python scripts/python-package-smoke.py scripts/autonomy-report.py
-      - run: ruff format --check python scripts/python-package-smoke.py scripts/autonomy-report.py
+      - run: ruff check python scripts/python-package-smoke.py scripts/autonomy-report.py scripts/packed-onboarding-check.py
+      - run: ruff format --check python scripts/python-package-smoke.py scripts/autonomy-report.py scripts/packed-onboarding-check.py
       - run: python -m unittest discover -s python/tests -v
       - run: python scripts/python-package-smoke.py
   optional-ml:
@@ -84,6 +84,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - run: npm run typecheck:dts
       - run: npm run test:mock-support
       - run: npm run test:package
       - run: npm run test:docs
@@ -93,6 +94,24 @@ jobs:
       - run: npm run benchmark
       - run: node scripts/autonomy-report.mjs reports/autonomy-offline-ci.json
       - run: npm audit --audit-level=high
+  packed-onboarding:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: npm ci
+      - run: python -m pip install 'build>=1.2,<2' 'hatchling>=1.27,<2'
+      - run: node --test scripts/packed-surface.test.mjs
+      - run: node scripts/packed-onboarding-check.mjs
   integrations:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -121,6 +140,9 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          # Sitemap and article dates come from git log. A depth-1 checkout
+          # omits history for files the tip commit did not touch.
+          fetch-depth: 0
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
@@ -143,3 +165,42 @@ jobs:
           node-version: "22"
           package-manager-cache: false
       - run: npm run test:fern
+  offline-benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r benchmarks/ifbench/requirements.txt
+      - run: python -c "import ifbench; from ifbench import instructions_registry; print(len(instructions_registry.INSTRUCTION_DICT))"
+      - run: npm ci
+      - run: npm run build
+      - run: node --test dist/test/offline-benchmark.test.js
+      - run: node dist/benchmarks/kb-qa/run.js --seeds 5 --out reports/offline-kb-qa-ci.json
+      - run: node --test dist/benchmarks/public/offline.test.js dist/benchmarks/public/review.test.js dist/benchmarks/public/item-failures.test.js dist/benchmarks/public/rate-limit.test.js dist/benchmarks/public/analysis.test.js dist/benchmarks/public/live-report.test.js
+      - run: node --test dist/benchmarks/appworld/harness.test.js dist/benchmarks/appworld/sandbox.test.js
+      - run: node dist/benchmarks/appworld/run.js --estimate --seeds 1 --arms baseline,strong,icl,playbook
+        env:
+          LOOPITER_BENCH_PRICE_INPUT_PER_1M: "1"
+          LOOPITER_BENCH_PRICE_CACHED_INPUT_PER_1M: "0"
+          LOOPITER_BENCH_PRICE_OUTPUT_PER_1M: "2"
+      - run: node dist/benchmarks/public/estimate-main.js
+        env:
+          LOOPITER_BENCH_PRICE_INPUT_PER_1M: "1"
+          LOOPITER_BENCH_PRICE_OUTPUT_PER_1M: "2"
+      - run: node dist/src/cli.js eval verify benchmarks/hotpotqa/fixtures.eval.json --lock benchmarks/hotpotqa/fixtures.eval.lock.json
+      - run: node dist/src/cli.js eval verify benchmarks/ifbench/fixtures.eval.json --lock benchmarks/ifbench/fixtures.eval.lock.json
+      - run: node dist/src/cli.js eval leakage --train benchmarks/hotpotqa/fixtures.train.json --eval benchmarks/hotpotqa/fixtures.eval.json
+      - run: node dist/src/cli.js eval leakage --train benchmarks/ifbench/fixtures.train.json --eval benchmarks/ifbench/fixtures.eval.json
+      - run: PYTHONPATH=python/src python -m loopiter eval verify benchmarks/hotpotqa/fixtures.eval.json --lock benchmarks/hotpotqa/fixtures.eval.lock.json
+      - run: PYTHONPATH=python/src python -m loopiter eval verify benchmarks/ifbench/fixtures.eval.json --lock benchmarks/ifbench/fixtures.eval.lock.json
+      - run: PYTHONPATH=python/src python -m loopiter eval leakage --train benchmarks/hotpotqa/fixtures.train.json --eval benchmarks/hotpotqa/fixtures.eval.json
+      - run: PYTHONPATH=python/src python -m loopiter eval leakage --train benchmarks/ifbench/fixtures.train.json --eval benchmarks/ifbench/fixtures.eval.json

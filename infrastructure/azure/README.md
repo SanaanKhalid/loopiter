@@ -24,6 +24,11 @@ Each app uses managed identity for blobs, queues, search and Key Vault. PostgreS
 uses a restricted application role; only the one-off migration job gets the admin
 credential. Database endpoints have no public access. Production cloud environments,
 including dev, never enable the unauthenticated localhost bypass.
+`DEPLOYMENT_ENV` is `development` on the dev web and worker containers and
+`production` on prod. The migration job does not set it. Merging this change
+does not roll the running apps. An operator must run
+`deploy.sh dev <current-image> apply` with the image those apps already serve,
+not a new build, before dev picks up `DEPLOYMENT_ENV`. Prod stays `production`.
 
 Managed KBs use Azure AI Search document extraction and version-filtered retrieval,
 backed by private Azure blobs. Learned guidance and release pointers remain versioned.
@@ -44,12 +49,12 @@ also refuses a tag that already exists. Do not reuse a tag for different code.
 ```sh
 # Build once from the sibling loopiter-platform checkout (or set
 # LOOPITER_PLATFORM_DIR). The checkout must be clean. deploy.sh reads that
-# checkout's `git rev-parse HEAD` and `date -u +%Y-%m-%dT%H:%M:%SZ`, archives
+# checkout's `git rev-parse HEAD` and a UTC timestamp from Python, archives
 # HEAD, and refuses an existing tag. Before the build, the archive is scanned
-# with gitleaks 8.30.1 (`--redact`). If that binary is missing, deploy.sh
-# downloads it, checks its SHA-256, and stops if the download or checksum
-# fails. `LOOPITER_SKIP_SECRET_SCAN=1` is the only bypass and prints a warning.
-# A dry-run skips the scan. The commit must match ^[0-9a-f]{40}$ and
+# with gitleaks 8.30.1 (`--redact`). If that binary is missing or is a different
+# version, deploy.sh downloads 8.30.1, checks its SHA-256, and stops if the
+# download or checksum fails. `LOOPITER_SKIP_SECRET_SCAN=1` is the only bypass
+# and prints a warning. A dry-run skips the scan. The commit must match ^[0-9a-f]{40}$ and
 # the timestamp must be YYYY-MM-DDTHH:MM:SSZ. The environment must be dev, prod,
 # development, or production. Anything else aborts before `az acr build`.
 # Only LOOPITER_COMMIT and LOOPITER_BUILT_AT are passed as build args.

@@ -8,8 +8,7 @@ useDefault = true
 description = "narrow allowlist for known non-secret identifiers"
 regexTarget = "line"
 regexes = [
-  '''"decisionKey":\s*"[0-9a-f]{64}"''',
-  '''prefix [A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+ suffix AKIAFAKE''',
+  '''^\s*"decisionKey":\s*"[0-9a-f]{64}",?\s*$''',
 ]
 
 [[allowlists]]

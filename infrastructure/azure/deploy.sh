@@ -478,13 +478,22 @@ apply_migration_then_rollout() {
   note "both revisions serve ${IMAGE}"
 }
 
-# Same release CI installs. The checksum is the linux x86_64 archive.
+# Same release CI installs. The archive checksum is the linux x86_64 tarball.
+# The binary checksum is the extracted gitleaks file from that tarball.
 GITLEAKS_VERSION=8.30.1
 GITLEAKS_SHA256=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+GITLEAKS_BIN_SHA256=88f91962aa2f93ac6ab281d553b9e125f5197bbbce38f9f2437f7299c32e5509
+
+gitleaks_version_matches() {
+  local reported
+  reported=$("$1" version 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)
+  [[ "$reported" == "$GITLEAKS_VERSION" || "$reported" == "v${GITLEAKS_VERSION}" ]]
+}
 
 ensure_gitleaks() {
-  if command -v gitleaks >/dev/null 2>&1; then
-    command -v gitleaks
+  local found
+  if found=$(command -v gitleaks 2>/dev/null) && gitleaks_version_matches "$found"; then
+    printf '%s\n' "$found"
     return 0
   fi
   local arch
@@ -498,10 +507,14 @@ ensure_gitleaks() {
     return 1
   fi
   local cache="${XDG_CACHE_HOME:-$HOME/.cache}/loopiter/gitleaks-${GITLEAKS_VERSION}"
-  local bin="$cache/gitleaks"
-  if [[ -x "$bin" && -f "$cache/SHA256" && "$(cat "$cache/SHA256")" == "$GITLEAKS_SHA256" ]]; then
-    printf '%s\n' "$bin"
-    return 0
+  local bin="$cache/gitleaks" sum
+  if [[ -x "$bin" ]]; then
+    sum=$(sha256sum "$bin" | awk '{print $1}')
+    if [[ "$sum" == "$GITLEAKS_BIN_SHA256" ]]; then
+      printf '%s\n' "$GITLEAKS_BIN_SHA256" > "$cache/SHA256"
+      printf '%s\n' "$bin"
+      return 0
+    fi
   fi
   local tmp archive url
   tmp=$(mktemp -d)
@@ -525,7 +538,13 @@ ensure_gitleaks() {
   fi
   rm -rf "$tmp"
   chmod 755 "$bin"
-  printf '%s\n' "$GITLEAKS_SHA256" > "$cache/SHA256"
+  sum=$(sha256sum "$bin" | awk '{print $1}')
+  if [[ "$sum" != "$GITLEAKS_BIN_SHA256" ]]; then
+    echo "Checksum mismatch for the extracted gitleaks ${GITLEAKS_VERSION} binary. Refusing to install it. Image was not built." >&2
+    rm -f "$bin"
+    return 1
+  fi
+  printf '%s\n' "$sum" > "$cache/SHA256"
   printf '%s\n' "$bin"
 }
 
@@ -644,7 +663,9 @@ build_platform_image() {
     echo "LOOPITER_COMMIT must match ^[0-9a-f]{40}\$ from git rev-parse HEAD in the loopiter-platform checkout. Image was not built." >&2
     exit 1
   fi
-  if ! built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ); then
+  if [[ "$DRY" == "1" && -n "${LOOPITER_BUILT_AT_STUB:-}" ]]; then
+    built_at=$LOOPITER_BUILT_AT_STUB
+  elif ! built_at=$(python3 -c 'from datetime import datetime, timezone; print(datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))'); then
     echo "Could not format a UTC timestamp. Image was not built." >&2
     exit 1
   fi

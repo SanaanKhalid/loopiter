@@ -57,13 +57,14 @@ export interface RecordBase {
   createdAt: string;
   updatedAt: string;
 }
-export interface ArtifactVersions extends JsonObject {
+/** Intersection, not an interface: optional fields stay valid under skipLibCheck=false without exactOptionalPropertyTypes. */
+export type ArtifactVersions = JsonObject & {
   model?: string;
   prompt?: string;
   dataset?: string;
   router?: string;
   policy?: string;
-}
+};
 export interface RecordExecutionInput {
   id?: string;
   kind: ExecutionKind;
@@ -180,6 +181,10 @@ export interface EvaluationResult {
   passed: boolean;
   metrics?: Record<string, number>;
   notes?: string;
+  /** Set when a confidence audit waited for more decisive items. */
+  outcome?: "insufficient";
+  /** Gate reason stored with `outcome`. */
+  reason?: string;
 }
 export interface EvaluationContext {
   evaluator: string;

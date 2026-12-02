@@ -1,10 +1,32 @@
-"""Loopiter Python: dependency-free, no telemetry, reviewed by default; autonomy is opt-in."""
+"""Loopiter Python: dependency-free, no telemetry. The controller defaults to autonomous with self-improving on. The worker runs unless --disable or LOOPITER_DISABLE=1 is set."""
 
 from ._validation import LoopiterError, fingerprint
+from .acceptance_gate import (
+    decide_retention,
+    empty_retention_ledger,
+    load_retention_ledger,
+    next_best_ever,
+    not_measured_retention,
+    remember_retention_decision,
+)
 from .client import DeploymentAdapter, FeedbackLoop
 from .cohorts import assign_cohort
-from .improvement import CallbackContext, ImprovementController, ImprovementWorkflow
-from .improvement_evidence import compare, prepare_dataset, validate_change, validate_policy
+from .eval_lock import check_eval_leakage, lock_eval_set, verify_eval_lock
+from .feedback import served_answer_id
+from .improvement import (
+    CallbackContext,
+    ImprovementController,
+    ImprovementWorkflow,
+    warn_ambiguous_improvement_disable,
+)
+from .improvement_evidence import (
+    compare,
+    minimum_certifiable_audit_units,
+    prepare_dataset,
+    promotion_retention,
+    validate_change,
+    validate_policy,
+)
 from .store import FeedbackStore, InMemoryStore, StoreTransaction
 
 __version__ = "0.3.0a1"
@@ -16,12 +38,25 @@ __all__ = [
     "LoopiterError",
     "StoreTransaction",
     "fingerprint",
+    "served_answer_id",
     "assign_cohort",
     "CallbackContext",
     "ImprovementController",
     "ImprovementWorkflow",
+    "check_eval_leakage",
     "compare",
+    "decide_retention",
+    "empty_retention_ledger",
+    "load_retention_ledger",
+    "lock_eval_set",
+    "minimum_certifiable_audit_units",
+    "next_best_ever",
+    "not_measured_retention",
+    "verify_eval_lock",
     "prepare_dataset",
+    "promotion_retention",
+    "remember_retention_decision",
     "validate_change",
     "validate_policy",
+    "warn_ambiguous_improvement_disable",
 ]

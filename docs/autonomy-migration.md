@@ -22,9 +22,20 @@ and do not automatically enable autonomy while upgrading storage or code.
 6. Remove `apply` / `experimentalAutoApply`. Create fresh workflows with versioned policy,
    schemas, dataset eligibility, budgets and adapters. Old proposals/evaluations/approvals
    cannot authorize new autonomous work: controller candidates are fresh and baseline-bound.
-7. Start in recommend, then experiment, then an explicitly isolated autonomous environment.
-   Exercise failed monitoring, lost receipts, cancellation and rollback before any production
-   enablement. Use one authoritative configuration and one SDK language per external target.
+7. For an existing installation, start in recommend, then experiment, then an explicitly
+   isolated autonomous environment. Exercise failed monitoring, lost receipts, cancellation
+   and rollback before any production enablement. Use one authoritative configuration and
+   one SDK language per external target. Do not rewrite an existing schemaVersion 1
+   onboarding plan. Fresh `init` plans (schemaVersion 2, preset `autonomous-default`)
+   record autonomous mode separately. Constructing `ImprovementController` without a
+   mode is now autonomous with self-improving on. That default is unreleased, on
+   main, and is not in the published 0.3.0 alphas. Pass mode `recommend` to
+   store proposals without applying them. Pass mode `observe` to inspect
+   evidence without proposing. `--disable` and `LOOPITER_DISABLE=1`
+   only pause the worker: the tick stops with `self_improvement_disabled` and
+   stores no proposal. They are not mode recommend. `--enable`,
+   `--confirm-activation`, and `--yes` are ignored and log a deprecation warning.
+   Audit, budgets, and rollback still apply.
 
 ## JSON development stores
 
