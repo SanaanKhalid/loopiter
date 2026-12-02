@@ -184,7 +184,8 @@ if ! grep -q 'Archive scan failed' "$find_err"; then
   cat "$find_err" >&2
   exit 1
 fi
-if grep -q 'k7F3mQ9xL2pR8vN4wY6tB1cH5sD0jUza' "$find_err"; then
+planted=$(sed -n 's/.*"\([^"]*\)".*/\1/p' "$FIXTURE")
+if grep -q "$planted" "$find_err"; then
   echo "findings must be redacted" >&2
   exit 1
 fi
@@ -199,7 +200,7 @@ if ! "$gitleaks_bin" dir "$sample" --config "$repo/.gitleaks.toml" --no-banner -
   echo "a pretty-printed decisionKey line must stay allowlisted" >&2
   exit 1
 fi
-printf '  "decisionKey": "%s", api_key = "k7F3mQ9xL2pR8vN4wY6tB1cH5sD0jUza"\n' "$decision" > "$sample/wide.json"
+printf '  "decisionKey": "%s", api_key = "%s"\n' "$decision" "$planted" > "$sample/wide.json"
 wide_code=0
 "$gitleaks_bin" dir "$sample" --config "$repo/.gitleaks.toml" --no-banner --redact --exit-code 1 >/dev/null 2>&1 || wide_code=$?
 if [[ "$wide_code" -eq 0 ]]; then

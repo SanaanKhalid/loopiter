@@ -1,7 +1,9 @@
 # Secret scanning
 
-Pull requests and pushes to `main` run gitleaks. A weekly schedule and
-`workflow_dispatch` also scan the full git history. `deploy.sh build` scans the
+Pull requests and pushes to `main` run gitleaks on the checked-out branch's
+history. A weekly schedule and `workflow_dispatch` scan that same history.
+`.gitleaksignore` lists findings already present in test fixtures. A new
+finding still fails the scan. `deploy.sh build` scans the
 archived platform tree with gitleaks 8.30.1. A binary of another version is
 not used. Findings are printed with `--redact`.
 
