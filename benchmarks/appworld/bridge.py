@@ -76,9 +76,7 @@ def allowed_ids(source: object = "official") -> set[str]:
     cached = ALLOWED_IDS.get(mode)
     if cached is None:
         _, load_task_ids, _, _ = appworld_modules()
-        names = list(ALLOWED_SPLITS)
-        if mode == "test_challenge":
-            names.append(FORBIDDEN_SPLIT)
+        names = [FORBIDDEN_SPLIT] if mode == "test_challenge" else list(ALLOWED_SPLITS)
         found: set[str] = set()
         for name in names:
             found.update(load_task_ids(name))
@@ -92,7 +90,7 @@ def require_task(task_id: str, source: object = "official") -> None:
         raise RuntimeError("Missing task id.")
     if task_id not in allowed_ids(source):
         if task_source(source) == "test_challenge":
-            raise RuntimeError("Task is not in train, dev, test_normal, or test_challenge.")
+            raise RuntimeError("Task is not in test_challenge.")
         raise RuntimeError("Task is not in train, dev, or test_normal.")
 
 

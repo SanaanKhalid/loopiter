@@ -91,6 +91,16 @@ function bulletModel(accept: boolean): FakeChatModel {
   });
 }
 
+test("fake environment admits the same ids as the bridge", async () => {
+  const official = new FakeEnv(catalog());
+  await official.open("train_000");
+  await assert.rejects(() => official.open("ch0_1"), /train, dev, or test_normal/);
+  const challenge = new FakeEnv(catalog(), undefined, undefined, "test_challenge", ["ch0_1"]);
+  await challenge.open("ch0_1");
+  await assert.rejects(() => challenge.open("train_000"), /test_challenge/);
+  await assert.rejects(() => challenge.solution("ch0_1"), /train tasks only/);
+});
+
 test("react loop stops when the task is completed", async () => {
   const env = new FakeEnv(catalog());
   const model = new FakeChatModel((messages) => {

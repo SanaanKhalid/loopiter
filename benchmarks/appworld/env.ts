@@ -481,6 +481,17 @@ export class FakeEnv implements EnvClient {
   }
 
   async open(taskId: string, _experimentName = "loopiter"): Promise<TaskView & { sessionId: string }> {
+    const admitted =
+      this.mode === "test_challenge"
+        ? this.challengeIds
+        : [...this.splits.train, ...this.splits.dev, ...this.splits.test_normal];
+    if (!admitted.includes(taskId)) {
+      throw new Error(
+        this.mode === "test_challenge"
+          ? "Task is not in test_challenge."
+          : "Task is not in train, dev, or test_normal.",
+      );
+    }
     const sessionId = `fake-${this.nextSession++}`;
     this.sessions.set(sessionId, { taskId, completed: false, next: 0 });
     const task = this.tasks(taskId);

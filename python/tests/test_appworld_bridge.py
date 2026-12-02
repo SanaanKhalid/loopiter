@@ -84,10 +84,17 @@ class BridgeTaskAdmissionTest(unittest.TestCase):
     def test_official_ids_stay_available(self):
         for task_id in ("train_000", "dev_000", "normal_000"):
             self.bridge.require_task(task_id)
-            self.bridge.require_task(task_id, "test_challenge")
             opened = self.bridge.open_world(task_id, "loopiter")
             self.assertEqual(opened["task_id"], task_id)
         self.assertEqual(len(self.workers), 3)
+
+    def test_challenge_source_refuses_official_ids(self):
+        for task_id in ("train_000", "dev_000", "normal_000"):
+            with self.assertRaisesRegex(RuntimeError, "test_challenge"):
+                self.bridge.require_task(task_id, "test_challenge")
+            with self.assertRaisesRegex(RuntimeError, "test_challenge"):
+                self.bridge.open_world(task_id, "loopiter", "test_challenge")
+        self.assertEqual(self.workers, [])
 
     def test_official_cache_does_not_hide_challenge_ids(self):
         self.bridge.require_task("train_000")
