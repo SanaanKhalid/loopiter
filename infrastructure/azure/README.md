@@ -51,10 +51,11 @@ also refuses a tag that already exists. Do not reuse a tag for different code.
 # LOOPITER_PLATFORM_DIR). The checkout must be clean. deploy.sh reads that
 # checkout's `git rev-parse HEAD` and a UTC timestamp from Python, archives
 # HEAD, and refuses an existing tag. Before the build, the archive is scanned
-# with gitleaks 8.30.1 (`--redact`). If that binary is missing or is a different
-# version, deploy.sh downloads 8.30.1, checks its SHA-256, and stops if the
-# download or checksum fails. `LOOPITER_SKIP_SECRET_SCAN=1` is the only bypass
-# and prints a warning. A dry-run skips the scan. The commit must match ^[0-9a-f]{40}$ and
+# with the pinned gitleaks 8.30.1 binary (`--redact`). deploy.sh downloads that
+# release, checks the archive and the extracted binary, and does not use a
+# gitleaks binary from PATH. A failed download or checksum stops the build.
+# `LOOPITER_SKIP_SECRET_SCAN=1` is the only bypass and prints a warning.
+# A dry-run skips the scan. The commit must match ^[0-9a-f]{40}$ and
 # the timestamp must be YYYY-MM-DDTHH:MM:SSZ. The environment must be dev, prod,
 # development, or production. Anything else aborts before `az acr build`.
 # Only LOOPITER_COMMIT and LOOPITER_BUILT_AT are passed as build args.

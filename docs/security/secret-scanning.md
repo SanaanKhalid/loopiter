@@ -3,9 +3,14 @@
 Pull requests and pushes to `main` run gitleaks on the checked-out branch's
 history. A weekly schedule and `workflow_dispatch` scan every ref. `.gitleaksignore`
 lists findings already present in test fixtures, by fingerprint. A new finding
-still fails the scan. `deploy.sh build` scans the
-archived platform tree with gitleaks 8.30.1. A binary of another version is
-not used. Findings are printed with `--redact`.
+still fails the scan. The pull-request action does not upload a report
+artifact and does not write a job summary. The command-line scans do not
+upload a report either. `deploy.sh build` scans the
+archived platform tree with the pinned gitleaks 8.30.1 download. A binary on
+`PATH` is not used. Findings are printed with `--redact`.
+
+The planted fixture path is matched only as
+`infrastructure/azure/testdata/planted-key.txt`.
 
 `LOOPITER_SKIP_SECRET_SCAN=1` is the only way to skip the deploy-time scan. It
 prints a warning. A dry-run skips that scan.

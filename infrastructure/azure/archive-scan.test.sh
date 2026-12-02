@@ -7,6 +7,7 @@ FIXTURE=$ROOT/testdata/planted-key.txt
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+export XDG_CACHE_HOME=$work/xdg
 platform=$work/platform
 mkdir -p "$platform" "$work/bin"
 git -C "$platform" init -q
@@ -141,22 +142,19 @@ if ! grep -q 'Checksum mismatch' "$sum_err"; then
 fi
 rm -f "$sum_err"
 
-args=$work/gitleaks-args
-redact_err=$(mktemp)
-redact_code=0
-GITLEAKS_ARGS_FILE=$args PATH="$work/gitleaksbin:$base_path" LOOPITER_PLATFORM_DIR="$platform" \
-  "$ROOT/deploy.sh" dev "$IMAGE" build >"$work/redact.out" 2>"$redact_err" || redact_code=$?
-if [[ "$redact_code" -eq 0 || "$(cat "$work/redact.out")" == *"acr build"* ]]; then
-  echo "a gitleaks failure must stop the build" >&2
-  cat "$redact_err" >&2
+path_args=$work/path-args
+path_err=$(mktemp)
+path_code=0
+path_out=$(GITLEAKS_ARGS_FILE=$path_args PATH="$work/gitleaksbin:$work/curlbin:$base_path" \
+  LOOPITER_PLATFORM_DIR="$platform" \
+  "$ROOT/deploy.sh" dev "$IMAGE" build 2>"$path_err") || path_code=$?
+if [[ "$path_code" -eq 0 || "$path_out" == *"acr build"* || -f "$path_args" ]]; then
+  echo "a gitleaks binary on PATH must not be used" >&2
+  printf '%s\n' "$path_out" >&2
+  cat "$path_err" >&2
   exit 1
 fi
-if ! grep -q -- '--redact' "$args"; then
-  echo "gitleaks must be called with --redact" >&2
-  cat "$args" >&2
-  exit 1
-fi
-rm -f "$redact_err"
+rm -f "$path_err"
 
 if [[ ! -x /tmp/gitleaks && ! -x "$(command -v gitleaks || true)" ]]; then
   echo "archive scan ok"
@@ -171,7 +169,7 @@ git -C "$platform" add leak.txt
 git -C "$platform" commit -q -m leak
 find_err=$(mktemp)
 find_code=0
-find_out=$(PATH="$(dirname "$gitleaks_bin"):$base_path" LOOPITER_PLATFORM_DIR="$platform" \
+find_out=$(PATH="$base_path" LOOPITER_PLATFORM_DIR="$platform" \
   "$ROOT/deploy.sh" dev "$IMAGE" build 2>"$find_err") || find_code=$?
 if [[ "$find_code" -eq 0 || "$find_out" == *"acr build"* ]]; then
   echo "a planted key must stop the build" >&2
@@ -205,6 +203,27 @@ wide_code=0
 "$gitleaks_bin" dir "$sample" --config "$repo/.gitleaks.toml" --no-banner --redact --exit-code 1 >/dev/null 2>&1 || wide_code=$?
 if [[ "$wide_code" -eq 0 ]]; then
   echo "a secret on a decisionKey line must still be reported" >&2
+  exit 1
+fi
+decoy=$work/decoy
+mkdir -p "$decoy/prefix/infrastructure/azure/testdata"
+cp "$FIXTURE" "$decoy/prefix/infrastructure/azure/testdata/planted-key.txt"
+decoy_code=0
+"$gitleaks_bin" dir "$decoy" --config "$repo/.gitleaks.toml" --no-banner --redact --exit-code 1 >/dev/null 2>&1 || decoy_code=$?
+if [[ "$decoy_code" -eq 0 ]]; then
+  echo "the planted-key path must match only that exact file" >&2
+  exit 1
+fi
+exact=$work/exact
+mkdir -p "$exact/infrastructure/azure/testdata"
+cp "$FIXTURE" "$exact/infrastructure/azure/testdata/planted-key.txt"
+exact_code=0
+(
+  cd "$exact"
+  "$gitleaks_bin" dir infrastructure/azure/testdata --config "$repo/.gitleaks.toml" --no-banner --redact --exit-code 1 >/dev/null 2>&1
+) || exact_code=$?
+if [[ "$exact_code" -ne 0 ]]; then
+  echo "the planted fixture path must stay allowlisted" >&2
   exit 1
 fi
 echo "archive scan ok"

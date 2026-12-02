@@ -491,27 +491,23 @@ gitleaks_version_matches() {
 }
 
 ensure_gitleaks() {
-  local found
-  if found=$(command -v gitleaks 2>/dev/null) && gitleaks_version_matches "$found"; then
-    printf '%s\n' "$found"
-    return 0
-  fi
+  # Never use a gitleaks binary from PATH. Only the pinned download is trusted.
   local arch
   arch=$(uname -m)
   if [[ "$arch" != "x86_64" ]]; then
-    echo "gitleaks ${GITLEAKS_VERSION} is not installed. Automatic install supports linux x86_64 only (this machine is ${arch}). Install gitleaks ${GITLEAKS_VERSION} and retry, or set LOOPITER_SKIP_SECRET_SCAN=1 to bypass the scan." >&2
+    echo "gitleaks ${GITLEAKS_VERSION} can be downloaded for linux x86_64 only (this machine is ${arch}). A gitleaks binary on PATH is not used. Set LOOPITER_SKIP_SECRET_SCAN=1 to bypass the scan." >&2
     return 1
   fi
   if ! command -v curl >/dev/null 2>&1 || ! command -v sha256sum >/dev/null 2>&1; then
-    echo "gitleaks ${GITLEAKS_VERSION} is not installed, and curl or sha256sum is missing so it cannot be downloaded. Install gitleaks ${GITLEAKS_VERSION} and retry, or set LOOPITER_SKIP_SECRET_SCAN=1 to bypass the scan." >&2
+    echo "curl or sha256sum is missing, so gitleaks ${GITLEAKS_VERSION} cannot be downloaded. A gitleaks binary on PATH is not used. Set LOOPITER_SKIP_SECRET_SCAN=1 to bypass the scan." >&2
     return 1
   fi
   local cache="${XDG_CACHE_HOME:-$HOME/.cache}/loopiter/gitleaks-${GITLEAKS_VERSION}"
   local bin="$cache/gitleaks" sum
   if [[ -x "$bin" ]]; then
     sum=$(sha256sum "$bin" | awk '{print $1}')
-    if [[ "$sum" == "$GITLEAKS_BIN_SHA256" ]]; then
-      printf '%s\n' "$GITLEAKS_BIN_SHA256" > "$cache/SHA256"
+    if [[ "$sum" == "$GITLEAKS_BIN_SHA256" ]] && gitleaks_version_matches "$bin"; then
+      printf '%s\n' "$sum" > "$cache/SHA256"
       printf '%s\n' "$bin"
       return 0
     fi
@@ -541,6 +537,11 @@ ensure_gitleaks() {
   sum=$(sha256sum "$bin" | awk '{print $1}')
   if [[ "$sum" != "$GITLEAKS_BIN_SHA256" ]]; then
     echo "Checksum mismatch for the extracted gitleaks ${GITLEAKS_VERSION} binary. Refusing to install it. Image was not built." >&2
+    rm -f "$bin"
+    return 1
+  fi
+  if ! gitleaks_version_matches "$bin"; then
+    echo "The extracted gitleaks binary does not report version ${GITLEAKS_VERSION}. Refusing to use it. Image was not built." >&2
     rm -f "$bin"
     return 1
   fi

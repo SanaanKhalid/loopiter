@@ -14,5 +14,5 @@ regexes = [
 [[allowlists]]
 description = "planted archive-scan fixture"
 paths = [
-  '''infrastructure/azure/testdata/planted-key\.txt''',
+  '''^infrastructure/azure/testdata/planted-key\.txt$''',
 ]
