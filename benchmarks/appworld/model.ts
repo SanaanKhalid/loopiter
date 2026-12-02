@@ -1,0 +1,416 @@
+import {
+  LIVE_ENV,
+  LiveGateError,
+  LiveLedger,
+  OMIT_REASONING,
+  REASONING_EFFORTS,
+  RequestMinuteWindow,
+  TokenMinuteWindow,
+  inputTokenCeiling,
+  liveCostMicroUsd,
+  pacedTokenLimit,
+  readMaxRpm,
+  readMaxTpm,
+  redactSecrets,
+  type LivePrices,
+  type TokenUse,
+} from "../kb-qa/live.js";
+import { rateLimitDelayMs, readUsage } from "../../examples/prompt-improvement/provider.js";
+import { DEFAULT_MAX_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS } from "./constants.js";
+import type { ChatMessage } from "./messages.js";
+
+export type { ChatMessage } from "./messages.js";
+
+export interface ChatResult {
+  text: string;
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  reasoningTokens: number;
+}
+
+export interface ModelCallContext {
+  meter?: <T>(
+    maximumTokens: number,
+    call: () => Promise<{ value: T; tokens: number | null }>,
+  ) => Promise<T>;
+  signal?: AbortSignal;
+}
+
+export interface ChatModel {
+  complete(messages: readonly ChatMessage[], context?: ModelCallContext): Promise<ChatResult>;
+}
+
+export class CapStop extends Error {
+  constructor(readonly reason: "total_cap" | "invocation_cap" | "warn") {
+    super(`Spend cap reached (${reason}).`);
+    this.name = "CapStop";
+  }
+}
+
+export class AuthStop extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AuthStop";
+  }
+}
+
+/** Live and estimate runs both require the three price variables. There is no built-in price table. */
+export function pricesFromEnv(env: NodeJS.ProcessEnv): LivePrices {
+  return {
+    inputUsdPerMillion: priceOf(env, LIVE_ENV.priceInput, false),
+    cachedInputUsdPerMillion: priceOf(env, LIVE_ENV.priceCached, true),
+    outputUsdPerMillion: priceOf(env, LIVE_ENV.priceOutput, false),
+  };
+}
+
+function priceOf(env: NodeJS.ProcessEnv, name: string, allowZero: boolean): number {
+  const raw = env[name];
+  if (raw === undefined || raw.trim() === "")
+    throw new LiveGateError(`Missing ${name}. Refusing to start.`);
+  if (!/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(raw.trim()))
+    throw new LiveGateError(
+      allowZero
+        ? `${name} must be a finite number greater than or equal to zero.`
+        : `${name} must be a finite number greater than zero.`,
+    );
+  const value = Number(raw.trim());
+  if (!Number.isFinite(value) || value < 0 || (!allowZero && !(value > 0)))
+    throw new LiveGateError(
+      allowZero
+        ? `${name} must be a finite number greater than or equal to zero.`
+        : `${name} must be a finite number greater than zero.`,
+    );
+  return value;
+}
+
+export function usdToMicro(usd: number): number {
+  if (!Number.isFinite(usd) || usd <= 0) throw new LiveGateError("Spend cap must be greater than zero.");
+  const micro = Math.round(usd * 1_000_000);
+  if (!Number.isSafeInteger(micro) || micro <= 0) throw new LiveGateError("Spend cap is out of range.");
+  return micro;
+}
+
+export function reasoningEffortOf(env: NodeJS.ProcessEnv): string | undefined {
+  const raw = env[LIVE_ENV.reasoning]?.trim() || "low";
+  if (raw === OMIT_REASONING || raw === "none") return undefined;
+  if (!(REASONING_EFFORTS as readonly string[]).includes(raw))
+    throw new LiveGateError(`Invalid ${LIVE_ENV.reasoning}.`);
+  return raw;
+}
+
+export function outputTokenCap(raw: string | undefined): number {
+  if (raw === undefined) return DEFAULT_MAX_OUTPUT_TOKENS;
+  if (!/^[1-9]\d*$/.test(raw.trim()))
+    throw new LiveGateError("--max-output-tokens must be a positive integer.");
+  const value = Number(raw.trim());
+  if (value > MAX_OUTPUT_TOKENS)
+    throw new LiveGateError(`--max-output-tokens must be at most ${MAX_OUTPUT_TOKENS}.`);
+  return value;
+}
+
+export function worstCaseUse(messages: readonly ChatMessage[], maxOutputTokens: number): TokenUse {
+  const body = JSON.stringify(messages);
+  return { input: inputTokenCeiling(body), output: maxOutputTokens, cached: 0 };
+}
+
+function mutex() {
+  let chain: Promise<unknown> = Promise.resolve();
+  return function lock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = chain.then(fn, fn);
+    chain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
+}
+
+export class BudgetedModel implements ChatModel {
+  private readonly lock = mutex();
+  private readonly tokens: TokenMinuteWindow;
+  private readonly requests: RequestMinuteWindow;
+  readonly secrets: readonly string[];
+  private readonly sleeper: (ms: number) => Promise<void>;
+
+  constructor(
+    private readonly inner: ChatModel,
+    readonly ledger: LiveLedger,
+    options: {
+      maxOutputTokens: number;
+      maxTokensPerMinute: number;
+      maxRequestsPerMinute: number;
+      stopAtWarn: boolean;
+      secrets: readonly string[];
+      now?: () => number;
+      sleep?: (ms: number) => Promise<void>;
+    },
+  ) {
+    this.maxOutputTokens = options.maxOutputTokens;
+    this.stopAtWarn = options.stopAtWarn;
+    this.secrets = options.secrets;
+    const now = options.now ?? Date.now;
+    const sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.sleeper = sleep;
+    this.tokens = new TokenMinuteWindow(pacedTokenLimit(options.maxTokensPerMinute), now, sleep);
+    this.requests = new RequestMinuteWindow(
+      pacedTokenLimit(options.maxRequestsPerMinute),
+      now,
+      sleep,
+    );
+  }
+
+  readonly maxOutputTokens: number;
+  readonly stopAtWarn: boolean;
+
+  async complete(messages: readonly ChatMessage[], context?: ModelCallContext): Promise<ChatResult> {
+    const maxAttempts = 4;
+    let last: Error | null = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      context?.signal?.throwIfAborted();
+      const worst = worstCaseUse(messages, this.maxOutputTokens);
+      const held = await this.lock(async () => {
+        if (!this.ledger.allow(worst, this.stopAtWarn))
+          throw new CapStop(this.ledger.stopReason ?? "total_cap");
+        return this.ledger.beginAttempt(worst, context?.signal);
+      });
+      let sent = false;
+      let settled = false;
+      try {
+        await this.requests.acquire(undefined, context?.signal);
+        await this.tokens.acquire(worst.input + worst.output, undefined, context?.signal);
+        const run = async () => {
+          sent = true;
+          return this.inner.complete(messages, context);
+        };
+        const result = context?.meter
+          ? await context.meter(worst.input + worst.output, async () => {
+              const value = await run();
+              const tokens = value.inputTokens + value.outputTokens;
+              return { value, tokens };
+            })
+          : await run();
+        const actual: TokenUse = {
+          input: result.inputTokens,
+          output: result.outputTokens,
+          cached: Math.min(result.cachedInputTokens, result.inputTokens),
+        };
+        await this.lock(() => this.ledger.finishAttempt(held, actual, true, context?.signal));
+        settled = true;
+        return result;
+      } catch (error) {
+        if (!settled) {
+          if (sent)
+            await this.lock(() => this.ledger.finishAttempt(held, worst, false, context?.signal));
+          else await this.lock(() => this.ledger.releaseAttempt(held, context?.signal));
+        }
+        if (error instanceof CapStop || error instanceof AuthStop) throw error;
+        const redacted = new Error(redactSecrets(errorText(error), this.secrets));
+        if (error instanceof RetryableStatus && attempt < maxAttempts) {
+          last = redacted;
+          const wait = rateLimitDelayMs({
+            headers: error.headers,
+            retryIndex: attempt,
+            maxWaitMs: 60_000,
+            random: Math.random,
+          });
+          await this.sleep(wait);
+          continue;
+        }
+        throw redacted;
+      }
+    }
+    throw last ?? new Error("Model request failed.");
+  }
+
+  private sleep(ms: number): Promise<void> {
+    return this.sleeper(ms);
+  }
+}
+
+export class FakeChatModel implements ChatModel {
+  readonly calls: ChatMessage[][] = [];
+  constructor(
+    private readonly reply: (messages: readonly ChatMessage[]) => string,
+    private readonly usage: Omit<ChatResult, "text"> = {
+      inputTokens: 20,
+      outputTokens: 10,
+      cachedInputTokens: 4,
+      reasoningTokens: 3,
+    },
+  ) {}
+
+  async complete(messages: readonly ChatMessage[]): Promise<ChatResult> {
+    this.calls.push(messages.map((message) => ({ ...message })));
+    return { text: this.reply(messages), ...this.usage };
+  }
+}
+
+export interface AzureChatOptions {
+  endpoint: string;
+  apiKey: string;
+  deployment: string;
+  apiVersion: string;
+  maxOutputTokens: number;
+  reasoningEffort?: string;
+  timeoutMs: number;
+  fetch?: typeof fetch;
+}
+
+export class AzureChatModel implements ChatModel {
+  constructor(private readonly options: AzureChatOptions) {}
+
+  async complete(messages: readonly ChatMessage[], context?: ModelCallContext): Promise<ChatResult> {
+    return this.once(messages, context);
+  }
+
+  private async once(messages: readonly ChatMessage[], context?: ModelCallContext): Promise<ChatResult> {
+    const signal = AbortSignal.any([
+      ...(context?.signal ? [context.signal] : []),
+      AbortSignal.timeout(this.options.timeoutMs),
+    ]);
+    const url = azureResponsesUrl(this.options.endpoint, this.options.apiVersion);
+    let response: Response;
+    try {
+      response = await (this.options.fetch ?? fetch)(url, {
+        method: "POST",
+        headers: {
+          "api-key": this.options.apiKey,
+          "Content-Type": "application/json",
+        },
+        redirect: "error",
+        signal,
+        body: JSON.stringify(requestBody(messages, this.options)),
+      });
+    } catch (error) {
+      if (context?.signal?.aborted) throw error;
+      const name = error && typeof error === "object" ? (error as { name?: string }).name : "";
+      if (name === "TimeoutError" || name === "AbortError" || signal.aborted)
+        throw new RetryableStatus(408, new Headers());
+      throw error;
+    }
+    if (!response.ok) {
+      const status = response.status;
+      if (status === 401 || status === 403)
+        throw new AuthStop(`Model request was rejected (HTTP ${status}).`);
+      if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504)
+        throw new RetryableStatus(status, response.headers);
+      throw new Error(`Model request failed (HTTP ${status}).`);
+    }
+    const body = (await response.json()) as unknown;
+    const text = outputText(body);
+    const usage = readUsage(body);
+    const reasoning = reasoningTokens(body);
+    if (usage.inputTokens === null || usage.outputTokens === null)
+      throw new Error("Model response did not report token usage.");
+    const cached = usage.cachedInputTokens ?? 0;
+    if (cached > usage.inputTokens) throw new Error("Cached tokens exceed input tokens.");
+    return {
+      text,
+      inputTokens: usage.inputTokens,
+      outputTokens: usage.outputTokens,
+      cachedInputTokens: cached,
+      reasoningTokens: reasoning,
+    };
+  }
+}
+
+class RetryableStatus extends Error {
+  constructor(
+    readonly status: number,
+    readonly headers: Headers,
+  ) {
+    super(`Model request failed (HTTP ${status}).`);
+    this.name = "RetryableStatus";
+  }
+}
+
+export function azureResponsesUrl(endpoint: string, apiVersion: string): string {
+  const url = new URL(endpoint);
+  if (
+    url.protocol !== "https:" ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash ||
+    url.pathname !== "/"
+  )
+    throw new Error("Azure endpoint must be an HTTPS origin without a path or credentials.");
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(apiVersion))
+    throw new Error("Invalid Azure API version.");
+  const target = new URL("openai/v1/responses", url);
+  target.searchParams.set("api-version", apiVersion);
+  return target.href;
+}
+
+function requestBody(messages: readonly ChatMessage[], options: AzureChatOptions) {
+  const systems = messages.filter((message) => message.role === "system").map((message) => message.content);
+  const input = messages
+    .filter((message) => message.role !== "system")
+    .map((message) => ({ role: message.role, content: message.content }));
+  return {
+    model: options.deployment,
+    store: false as const,
+    instructions: systems.join("\n\n"),
+    input,
+    max_output_tokens: options.maxOutputTokens,
+    ...(options.reasoningEffort ? { reasoning: { effort: options.reasoningEffort } } : {}),
+  };
+}
+
+function outputText(body: unknown): string {
+  if (!body || typeof body !== "object") throw new Error("Model response was empty.");
+  const output = (body as { output?: unknown }).output;
+  if (!Array.isArray(output)) throw new Error("Model response was empty.");
+  const texts: string[] = [];
+  for (const item of output) {
+    if (!item || typeof item !== "object") continue;
+    const record = item as { type?: unknown; content?: unknown };
+    if (record.type !== "message" || !Array.isArray(record.content)) continue;
+    for (const part of record.content) {
+      if (!part || typeof part !== "object") continue;
+      const piece = part as { type?: unknown; text?: unknown };
+      if (piece.type === "refusal") throw new Error("Model response refused the request.");
+      if (piece.type === "output_text" && typeof piece.text === "string") texts.push(piece.text);
+    }
+  }
+  if (!texts.length) throw new Error("Model response did not contain text.");
+  return texts.join("");
+}
+
+function reasoningTokens(body: unknown): number {
+  if (!body || typeof body !== "object") return 0;
+  const usage = (body as { usage?: unknown }).usage;
+  if (!usage || typeof usage !== "object") return 0;
+  const details = (usage as { output_tokens_details?: unknown }).output_tokens_details;
+  if (!details || typeof details !== "object") return 0;
+  const value = (details as { reasoning_tokens?: unknown }).reasoning_tokens;
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : 0;
+}
+
+export function secretValues(env: NodeJS.ProcessEnv): string[] {
+  const values = [env.AZURE_OPENAI_API_KEY, env.OPENAI_API_KEY];
+  return values.filter((value): value is string => typeof value === "string" && value.length >= 4);
+}
+
+export function paceFromEnv(env: NodeJS.ProcessEnv): {
+  maxTokensPerMinute: number;
+  maxRequestsPerMinute: number;
+} {
+  return { maxTokensPerMinute: readMaxTpm(env), maxRequestsPerMinute: readMaxRpm(env) };
+}
+
+export function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function measuredCost(result: ChatResult, prices: LivePrices): number {
+  return liveCostMicroUsd(
+    {
+      input: result.inputTokens,
+      output: result.outputTokens,
+      cached: Math.min(result.cachedInputTokens, result.inputTokens),
+    },
+    prices,
+  );
+}

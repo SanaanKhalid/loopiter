@@ -458,6 +458,117 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
             tool["output"]["stream"]["outputs"][0]["toolCalls"][0]["arguments"],
             redact_capture(STREAM["toolArguments"]),
         )
+        structured, _seen, _notes = await drain(
+            [
+                {
+                    "id": "chat-1",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call-9",
+                                        "function": {"name": "save", "arguments": '{"api_key":'},
+                                    }
+                                ]
+                            },
+                            "finish_reason": None,
+                        }
+                    ],
+                },
+                {
+                    "id": "chat-1",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [
+                                    {"index": 0, "function": {"arguments": '"plain-value"}'}}
+                                ]
+                            },
+                            "finish_reason": None,
+                        }
+                    ],
+                },
+                {
+                    "id": "chat-1",
+                    "choices": [{"index": True, "delta": {}, "finish_reason": "tool_calls"}],
+                },
+            ]
+        )
+        self.assertEqual(structured["output"]["stream"]["outputs"][0]["index"], 0)
+        self.assertEqual(
+            structured["output"]["stream"]["outputs"][0]["toolCalls"][0]["arguments"],
+            {"api_key": "[REDACTED]"},
+        )
+        self.assertNotIn("plain-value", json.dumps(structured))
+        responses, _seen, _notes = await drain(
+            [
+                {
+                    "type": "response.output_text.delta",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": "left",
+                },
+                {
+                    "type": "response.output_text.delta",
+                    "output_index": 0,
+                    "content_index": 1,
+                    "delta": "right",
+                },
+                {"type": "response.reasoning_text.delta", "output_index": 0, "delta": "think"},
+                {
+                    "type": "response.custom_tool_call_input.delta",
+                    "output_index": 0,
+                    "delta": "custom",
+                },
+                {"type": "response.completed", "response": {"id": "resp-1"}},
+            ]
+        )
+        self.assertEqual(responses["output"]["stream"]["outputs"][0]["content"], "left\nright")
+        self.assertEqual(responses["output"]["stream"]["outputs"][0]["reasoning"], "think")
+        self.assertEqual(responses["output"]["stream"]["outputs"][0]["other"], "custom")
+
+        partial = {
+            "id": "chat-1",
+            "choices": [
+                {"index": 0, "delta": {"content": "sk-partialsecr"}, "finish_reason": None}
+            ],
+        }
+
+        class Raising(Stream):
+            def __init__(self, events):
+                super().__init__(events)
+                self._sent = False
+                self._payload = events[0]
+
+            async def __anext__(self):
+                if not self._sent:
+                    self._sent = True
+                    return self._payload
+                raise RuntimeError("stream failed")
+
+        loop = FeedbackLoop(store=InMemoryStore(), namespace="stream-failed")
+        client = create_observer(loop, failure_mode="closed", capture={"mode": "redacted"})
+        create = AsyncMock(return_value=Raising([partial]))
+        base = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=create)),
+            responses=SimpleNamespace(create=AsyncMock()),
+        )
+        wrapped = with_loopiter(
+            base,
+            loop=loop,
+            context=lambda _request: {"artifacts": {"prompt": "v1"}},
+            capture=client,
+        )
+        with self.assertRaises(RuntimeError):
+            async for _event in await wrapped.chat.completions.create(**PARAMS, stream=True):
+                pass
+        failed = (await self.rows(loop))[0]
+        self.assertNotIn("sk-partialsecr", json.dumps(failed))
+        self.assertTrue(failed["output"]["stream"]["truncated"])
 
         events = STREAM["events"]
         total = sum(json_size(event) for event in events)

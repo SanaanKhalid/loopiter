@@ -185,8 +185,22 @@ jobs:
       - run: npm run build
       - run: node --test dist/test/offline-benchmark.test.js
       - run: node dist/benchmarks/kb-qa/run.js --seeds 5 --out reports/offline-kb-qa-ci.json
-      - run: node --test dist/benchmarks/public/offline.test.js dist/benchmarks/public/review.test.js dist/benchmarks/public/item-failures.test.js dist/benchmarks/public/rate-limit.test.js
+      - run: node --test dist/benchmarks/public/offline.test.js dist/benchmarks/public/review.test.js dist/benchmarks/public/item-failures.test.js dist/benchmarks/public/rate-limit.test.js dist/benchmarks/public/analysis.test.js dist/benchmarks/public/live-report.test.js
+      - run: node --test dist/benchmarks/appworld/harness.test.js dist/benchmarks/appworld/sandbox.test.js
+      - run: node dist/benchmarks/appworld/run.js --estimate --seeds 1 --arms baseline,strong,icl,playbook
+        env:
+          LOOPITER_BENCH_PRICE_INPUT_PER_1M: "1"
+          LOOPITER_BENCH_PRICE_CACHED_INPUT_PER_1M: "0"
+          LOOPITER_BENCH_PRICE_OUTPUT_PER_1M: "2"
       - run: node dist/benchmarks/public/estimate-main.js
         env:
           LOOPITER_BENCH_PRICE_INPUT_PER_1M: "1"
           LOOPITER_BENCH_PRICE_OUTPUT_PER_1M: "2"
+      - run: node dist/src/cli.js eval verify benchmarks/hotpotqa/fixtures.eval.json --lock benchmarks/hotpotqa/fixtures.eval.lock.json
+      - run: node dist/src/cli.js eval verify benchmarks/ifbench/fixtures.eval.json --lock benchmarks/ifbench/fixtures.eval.lock.json
+      - run: node dist/src/cli.js eval leakage --train benchmarks/hotpotqa/fixtures.train.json --eval benchmarks/hotpotqa/fixtures.eval.json
+      - run: node dist/src/cli.js eval leakage --train benchmarks/ifbench/fixtures.train.json --eval benchmarks/ifbench/fixtures.eval.json
+      - run: PYTHONPATH=python/src python -m loopiter eval verify benchmarks/hotpotqa/fixtures.eval.json --lock benchmarks/hotpotqa/fixtures.eval.lock.json
+      - run: PYTHONPATH=python/src python -m loopiter eval verify benchmarks/ifbench/fixtures.eval.json --lock benchmarks/ifbench/fixtures.eval.lock.json
+      - run: PYTHONPATH=python/src python -m loopiter eval leakage --train benchmarks/hotpotqa/fixtures.train.json --eval benchmarks/hotpotqa/fixtures.eval.json
+      - run: PYTHONPATH=python/src python -m loopiter eval leakage --train benchmarks/ifbench/fixtures.train.json --eval benchmarks/ifbench/fixtures.eval.json

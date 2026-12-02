@@ -1,11 +1,20 @@
 import { FIXTURE_SIZES, FULL_SIZES, PROMPT_CAP, SMOKE_ROWS } from "../public/constants.js";
 import { fragmentSchema, textSchema } from "../public/instructions.js";
 import { scriptedAnswer } from "../public/propose.js";
-import type { JsonValue } from "../../src/index.js";
 import type { BenchmarkTask, InstructionMark, RowScore } from "../public/task.js";
 import { loadIfbenchCache } from "./cache.js";
-import { ifbenchFixtures, type IfExample } from "./fixtures.js";
-import { IFBENCH_PROMPT_VERSION, IFBENCH_SYSTEM_PROMPT } from "./prompt.js";
+import {
+  ifbenchDatasetInput,
+  ifbenchDatasetLabel,
+  ifbenchFixtures,
+  type IfExample,
+} from "./fixtures.js";
+import {
+  IFBENCH_PROMPT_VERSION,
+  IFBENCH_STRONG_PROMPT,
+  IFBENCH_STRONG_PROMPT_VERSION,
+  IFBENCH_SYSTEM_PROMPT,
+} from "./prompt.js";
 import { selectProposeExamples } from "../public/propose-bound.js";
 import { scoreWithVerifiers } from "./score.js";
 
@@ -18,6 +27,8 @@ export const ifbenchTask: BenchmarkTask<IfExample> = {
   promptCap: PROMPT_CAP,
   promptVersion: IFBENCH_PROMPT_VERSION,
   baselinePrompt: IFBENCH_SYSTEM_PROMPT,
+  strongPromptVersion: IFBENCH_STRONG_PROMPT_VERSION,
+  strongPrompt: IFBENCH_STRONG_PROMPT,
   fullSizes: FULL_SIZES,
   smokeRows: SMOKE_ROWS,
   feedbackPredicts: true,
@@ -27,20 +38,15 @@ export const ifbenchTask: BenchmarkTask<IfExample> = {
   fixtures: ifbenchFixtures,
   loadCache: loadIfbenchCache,
   userText: (row) => row.prompt,
-  datasetInput: (row) => ({ text: row.prompt }),
-  datasetLabel: (row) =>
-    JSON.parse(
-      JSON.stringify({
-        instructionIdList: row.instructionIdList,
-        kwargs: row.kwargs,
-      }),
-    ) as JsonValue,
+  datasetInput: ifbenchDatasetInput,
+  datasetLabel: ifbenchDatasetLabel,
   mockAnswer: (prompt, row) => scriptedAnswer(prompt, row.baselinePass, passText(row), FAIL_TEXT),
   scoreMany: async (items) => scoreItems(items),
   predictPayload: (row) => JSON.stringify({ task: row.prompt }),
-  proposePayload: (current, rows, feedback) => {
+  proposePayload: (current, rows, feedback, options) => {
     const examples = selectProposeExamples({
       rows,
+      ...(options?.seed !== undefined ? { seed: options.seed } : {}),
       failed: (_row, index) => failedFeedback(feedback[index] ?? []),
       project: (row, index) => ({
         prompt: row.prompt,

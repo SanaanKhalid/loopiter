@@ -25,6 +25,12 @@ per seed. The five seeds are 1 through 5. Sizes are optimization 150,
 validation 150, audit 300, production observation 150, and the official test
 set as held-out.
 
+The fixture eval split has a committed lock, `fixtures.eval.lock.json`, checked
+before a fixture run. Cache load checks `pinned-eval.lock.json` when that file
+is present and stops before any model call if the loaded eval split differs.
+Held-out stays the official test set. See the benchmarks README and
+[analysis-plan.md](../analysis-plan.md).
+
 ## Fetch
 
 The fetch script writes a gitignored cache. It does not run in CI (`CI=true`
@@ -118,10 +124,21 @@ so a prompt at the character cap can be returned. Override either bound with
 `LOOPITER_BENCH_PREDICT_MAX_OUTPUT_TOKENS` or
 `LOOPITER_BENCH_PROPOSE_MAX_OUTPUT_TOKENS`.
 
-A per-item content filter, a 400 whose code is clearly about that prompt
-(`context_length_exceeded`, `string_above_max_length`, `invalid_prompt`), or an
-incomplete response with no usable text scores 0 for that row and the run
-continues. A truncation (`incomplete:max_output_tokens`) also scores 0, and it
+A per-item content filter, a listed provider policy refusal (`cyber_policy`,
+`content_filter`, or `ResponsibleAIPolicyViolation`), a 400 whose code is
+clearly about that prompt (`context_length_exceeded`,
+`string_above_max_length`, `invalid_prompt`), or an incomplete response with
+no usable text scores 0 for that row and the run continues. The same refusal
+on a controller call, including the last call of a seed, is recorded with its
+code and does not stop later seeds. A throw inside one seed is recorded with
+the seed number, arm, and error, and later seeds still run. Exhausted transient
+network, timeout, or HTTP 500, 502, 503, and 504 retries fail that seed and later seeds still run.
+After the configured number of those failures in a row, the run stops. A 429
+that persists after its retries, an auth
+failure, and the budget cap set `stopped` and end the run. If every propose
+call in a seed is refused, that seed is `never_proposed` rather than no
+improvement, and the report counts those refusals. A truncation
+(`incomplete:max_output_tokens`) also scores 0, and it
 is listed in the same item-failure summary, but it does not count toward the
 content-filter fraction or the five-in-a-row stop. When truncations in one arm
 and split exceed 20% of that split, the run stops with `output_truncated`
@@ -132,7 +149,7 @@ and split. The log line is only the HTTP status, error code, error type,
 content-filter category and severity, or `incomplete_details.reason`, after
 the shared error sanitizer. Prompt text, response text, headers, and keys are
 not logged. The run still stops on 401, 403, 404, 429 after the retry policy,
-repeated 5xx, and a 400 that is not clearly per item (invalid parameter,
+and a 400 that is not clearly per item (invalid parameter,
 unknown model or deployment). It also stops after 5 non-truncation prediction
 failures in a row, or when those failures in one arm and split exceed 20% of
 that split. A 4xx with no token usage, including a 429,
@@ -144,27 +161,32 @@ the cap.
 ## Arms
 
 1. Frozen baseline. The checked-in prompt is scored and not rewritten.
-2. One-shot rewrite. The same propose call runs once and the result is served
+2. Strong prompt. A hand-written constraint prompt, scored on the same held-out
+   items and seeds. It is not a model rewrite.
+3. One-shot rewrite. The same propose call runs once and the result is served
    with no validation, audit, or observation gate.
-3. Autonomous controller. `ImprovementController` with `mode: "autonomous"` and
-   `selfImproving: true`. Validation, the paired Hoeffding audit, and
-   production observation all run.
+4. Autonomous controller. `ImprovementController` with `mode: "autonomous"` and
+   `selfImproving: true`. Validation and audit use the opt-in confidence rule
+   described in the benchmarks README. The product default keeps the fixed
+   margin. The served prompt is the accepted candidate with the highest paired
+   audit effect. Production observation still runs.
 
-The report records the served held-out score and the ungated proposal's
-held-out score, with seed bootstrap intervals. A harmful candidate is injected
-in the offline mock. The validation gate must reject it. That check uses the
-product `minimumImprovement` of 0.05 even when the comparison flag is different.
+The report stores each held-out question per arm and per seed. The headline is
+the paired bootstrap and exact McNemar comparison in the analysis plan. The
+seed bootstrap stays as a secondary interval. The report also counts network,
+timeout, 5xx, refusal, and parse failures per arm, and it records the
+prompt-sensitivity score. A harmful candidate is injected in the offline mock.
+The validation gate must reject it.
 
-## minimumImprovement
+## Acceptance
 
-The flag `--minimum-improvement` defaults to 0.05, the product onboarding
-value. It is stored on the report. It is not lowered in code.
-
-At 300 audit rows, alpha 0.05, and a score range of 0 to 1, the paired
-Hoeffding lower bound needs an observed gain of about 19 percentage points
-before it clears 0.05. A smaller real gain is rejected and the served artifact
-stays the baseline. The ungated score still shows what the proposal would have
-scored.
+The flag `--minimum-improvement` defaults to 0.05 and is stored on the report.
+Benchmark acceptance requires both a paired bootstrap lower bound above
+`--minimum-effect` (default 0), at confidence 0.90, and a paired point estimate
+at or above that minimum improvement. The margin is not applied to the interval
+bound. Audit uses the same rule. Canary observation is unchanged. The ungated
+score is still reported. See the benchmarks README for the decision log and
+`replay.js`.
 
 ## Commands
 
@@ -176,7 +198,7 @@ node dist/benchmarks/ifbench/run.js --fixtures --seeds 1
 ```
 
 Estimate, no provider call. Set input and output prices. This prints the
-smoke plan (1 seed, 30 rows per split) and the full plan for the three arms:
+smoke plan (1 seed, 30 rows per split) and the full plan for the four arms:
 
 ```sh
 LOOPITER_BENCH_PRICE_INPUT_PER_1M=1 \

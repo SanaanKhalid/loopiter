@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import type { FeedbackLoop } from "./feedback-loop.js";
 import type {
   ControlRecord,
@@ -9,8 +8,10 @@ import type {
 } from "./contracts.js";
 import type { StoreTransaction } from "./store.js";
 import type {
+  AutonomyPolicy,
   CallbackContext,
   Comparison,
+  DatasetSnapshot,
   ImprovementControllerOptions,
   ImprovementRun,
   ImprovementRunData,
@@ -20,14 +21,39 @@ import type {
   TickResult,
 } from "./improvement-contracts.js";
 import {
+  loadRetentionLedger,
+  nextBestEver,
+  rememberRetentionDecision,
+  type RetentionDecision,
+  type RetentionLedger,
+} from "./acceptance-gate.js";
+import {
   compare,
   minimumCertifiableAuditUnits,
   passesGates,
   prepareDataset,
+  promotionRetention,
   validateChange,
   validatePolicy,
 } from "./improvement-evidence.js";
+import { readEvalLock, verifyEvalLock } from "./eval-lock.js";
+import { isPromotion, promoteFeedbackCursor, readFeedbackHead } from "./feedback.js";
+import { admitModelCall, capBlock } from "./run-caps.js";
+
+function evalLockSplits(
+  splits: readonly ("validation" | "audit")[] | undefined,
+): readonly ("validation" | "audit")[] {
+  const selected = splits ?? ["validation", "audit"];
+  if (
+    selected.length === 0 ||
+    selected.some((split) => split !== "validation" && split !== "audit") ||
+    new Set(selected).size !== selected.length
+  )
+    fail("invalid_input", "requireEvalLock splits must be validation or audit.");
+  return selected;
+}
 import { redactCapture } from "./integrations/privacy.js";
+import failureDetailRuleFile from "./failure-detail-rules.js";
 import {
   cancellable,
   clone,
@@ -71,15 +97,6 @@ const MAX_STEP_MS = 7_200_000;
 const MAX_TICK_MS = 7_260_000;
 const FAILURE_DETAIL_UNAVAILABLE = "[detail unavailable]";
 
-interface FailureDetailRuleFile {
-  inputMax: number;
-  outputMax: number;
-  rules: { pattern: string; flags: string; replace: string }[];
-}
-
-const failureDetailRuleFile = JSON.parse(
-  readFileSync(new URL("./failure-detail-rules.json", import.meta.url), "utf8"),
-) as FailureDetailRuleFile;
 const failureDetailRules = failureDetailRuleFile.rules.map(
   (rule) => [new RegExp(rule.pattern, rule.flags), rule.replace] as const,
 );
@@ -140,6 +157,14 @@ function failureDetailFrom(error: unknown): string | undefined {
 /** First pre-deployment timeout is retried. The next one ends the run as timed_out. */
 const STEP_TIMEOUT_ATTEMPTS = 2;
 const asJson = (x: unknown) => x as JsonObject;
+
+/** The trigger that started a rollback. The terminal reason stays `previous_version_restored`. */
+export function rollbackCause(reason: string): string {
+  if (reason === "observation_timeout") return "watch_timeout";
+  if (reason === "production_guardrail_failed") return "error_rate";
+  if (reason === "retention_regression") return "regression";
+  return reason;
+}
 const plus = (time: string, ms: number) =>
   new Date(Date.parse(time) + ms).toISOString();
 
@@ -168,6 +193,45 @@ export function warnAmbiguousImprovementDisable(
   console.error(
     `warning: LOOPITER_DISABLE=${shown} disables improvement work. It does not turn work on. Unset it, or set 0, false, no, or off, to leave improvement work running.`,
   );
+}
+
+function auditEvaluationNotes(
+  policy: AutonomyPolicy,
+  gate: { outcome: string; decisive: number | null; required: number | null },
+): string {
+  if (gate.outcome === "insufficient")
+    return `Insufficient decisive items (${gate.decisive} of ${gate.required}); not a rejection.`;
+  if (policy.auditMethod)
+    return `Trusted application audit: ${policy.auditMethod.name}@${policy.auditMethod.version}`;
+  if (policy.objective.acceptance === "confidence")
+    return "Paired bootstrap lower bound; independent units required.";
+  return "Fixed-sample paired Hoeffding; independent units required.";
+}
+
+function acceptanceRecord(
+  split: "validation" | "audit",
+  candidateId: string,
+  gate: {
+    improvement: number;
+    lower: number | null;
+    upper: number | null;
+    decisive: number | null;
+    required: number | null;
+  },
+  policy: AutonomyPolicy,
+): NonNullable<ImprovementRunData["acceptance"]> {
+  return {
+    split,
+    candidateId,
+    outcome: "insufficient",
+    reason: "insufficient_decisive",
+    decisive: gate.decisive,
+    required: gate.required,
+    effect: gate.improvement,
+    lower: gate.lower,
+    upper: gate.upper,
+    threshold: policy.objective.minimumEffect ?? 0,
+  };
 }
 
 export class ImprovementController {
@@ -268,6 +332,27 @@ export class ImprovementController {
         }),
       );
     }
+    if (options.requireEvalLock !== undefined) {
+      readEvalLock(options.requireEvalLock.lock);
+      evalLockSplits(options.requireEvalLock.splits);
+    }
+  }
+  private assertRequiredEvalLock(dataset: DatasetSnapshot): void {
+    const required = this.options.requireEvalLock;
+    if (!required) return;
+    const items = evalLockSplits(required.splits).flatMap((split) =>
+      dataset[split].map((row) => ({
+        id: row.id,
+        input: row.input,
+        expected: row.label,
+      })),
+    );
+    const report = verifyEvalLock({ items }, required.lock);
+    if (!report.ok)
+      fail(
+        "eval_lock_drift",
+        `Eval lock drift added ${report.added} removed ${report.removed} changed ${report.changed}.`,
+      );
   }
   private workflow(key: string) {
     return (
@@ -316,6 +401,7 @@ export class ImprovementController {
     if (d.leaseOwner !== null) nonempty(d.leaseOwner, "leaseOwner");
     integer(d.proposalCalls, "proposalCalls", 0);
     if (d.stepTimeouts !== undefined) integer(d.stepTimeouts, "stepTimeouts", 0);
+    if (d.cause !== undefined) nonempty(d.cause, "cause");
     if (!Array.isArray(d.candidateIds))
       fail("integrity_error", "Invalid candidate references.");
     d.candidateIds.forEach((v) => nonempty(v, "candidateId"));
@@ -558,7 +644,8 @@ export class ImprovementController {
         details: { reason: data.reason },
       };
       await tx.insert("events", event);
-      if (terminal.includes(data.state)) {
+      const waiting = data.state === "waiting_for_evidence";
+      if (terminal.includes(data.state) || waiting) {
         const w = this.workflow(data.workflowId),
           key = this.targetKey(w),
           lock = await this.read(tx, "coordination", key);
@@ -567,7 +654,7 @@ export class ImprovementController {
           const consecutiveFailures =
             data.state === "completed"
               ? 0
-              : timedOut
+              : timedOut || waiting
                 ? Number(lock.data.consecutiveFailures ?? 0)
                 : Number(lock.data.consecutiveFailures ?? 0) + 1;
           const consecutiveTimeouts =
@@ -580,16 +667,28 @@ export class ImprovementController {
             ...((lock.data.previousOutcomes ?? []) as JsonValue[]),
             { state: data.state, reason: data.reason },
           ].slice(-10);
-          await this.put(tx, "coordination", key, {
+          const nextLock: JsonObject = {
             ...lock.data,
             activeRun: null,
             consecutiveFailures,
             consecutiveTimeouts,
             previousOutcomes,
             nextEligibleAt: plus(this.loop.now(), w.policy.cooldownMs),
-          });
+          };
+          const retention = retainedLedger(w, data, lock.data.retention);
+          if (retention) nextLock.retention = retention as unknown as JsonValue;
+          await this.put(tx, "coordination", key, nextLock);
         }
       }
+      if (isPromotion(data.state, data.reason))
+        await promoteFeedbackCursor(
+          tx,
+          this.loop.namespace,
+          this.loop.now(),
+          this.targetKey(this.workflow(data.workflowId)),
+          runId,
+          data.feedbackSeen ?? { id: null, recordedAt: null, seq: null },
+        );
       return this.parse(row);
     });
   }
@@ -633,6 +732,14 @@ export class ImprovementController {
           "Callback was dispatched previously; not replayed.",
         );
       }
+      await admitModelCall(
+        tx,
+        this.loop.namespace,
+        w.policy.caps,
+        this.loop.now(),
+        kind,
+        this.targetKey(w),
+      );
       await this.put(tx, "operations", operationId, {
         runId: run.id,
         kind,
@@ -918,6 +1025,7 @@ export class ImprovementController {
           return idle("self_improvement_disabled", "paused");
         if (
           mode === "autonomous" &&
+          w.policy.objective.acceptance !== "confidence" &&
           !w.policy.auditMethod &&
           w.policy.minimumAuditUnits <
             minimumCertifiableAuditUnits(w.policy.objective)
@@ -938,6 +1046,7 @@ export class ImprovementController {
           w.policy,
           this.loop.now(),
         );
+        this.assertRequiredEvalLock(dataset);
         if (mode === "observe") return idle("observation_only");
         if (
           dataset.optimization.length < w.policy.minimumNewUnits ||
@@ -945,6 +1054,10 @@ export class ImprovementController {
           dataset.audit.length < w.policy.minimumAuditUnits
         )
           return idle("insufficient_evidence");
+        const blocked = await this.loop.store.transaction(this.loop.namespace, (tx) =>
+          capBlock(tx, w.policy.caps, this.loop.now(), "propose:0", this.targetKey(w)),
+        );
+        if (blocked) return idle(blocked);
         const definitionHash = this.definitions.get(w.id)!,
           decisionKey = hash({
             namespace: this.loop.namespace,
@@ -995,6 +1108,7 @@ export class ImprovementController {
               leaseUntil: this.loop.now(),
               configuration: this.configuration(w),
               operationIds: [],
+              feedbackSeen: await readFeedbackHead(tx, this.targetKey(w)),
               previousOutcomes: (target?.data.previousOutcomes ?? []) as {
                 state: string;
                 reason: string;
@@ -1084,10 +1198,16 @@ export class ImprovementController {
               "out_of_band_change",
               "Reviewed rollback does not match actual serving state.",
             );
+          const cause =
+            d.state === "rolling_back" ? rollbackCause(d.reason) : undefined;
           run = await this.save(
             rid,
             owner,
-            { state: "rolled_back", reason: "reviewed_rollback_confirmed" },
+            {
+              state: "rolled_back",
+              reason: "reviewed_rollback_confirmed",
+              ...(cause ? { cause } : {}),
+            },
             true,
           );
           return {
@@ -1096,6 +1216,7 @@ export class ImprovementController {
             reason: run.data.reason,
             candidateIds: d.candidateIds,
             budget: await this.budget(w),
+            ...(run.data.cause ? { cause: run.data.cause } : {}),
           };
         }
       }
@@ -1248,31 +1369,43 @@ export class ImprovementController {
             reason: "validation_recorded",
           });
         }
-        const ranked = d.candidateIds
-          .filter(
-            (cid) =>
-              compare(comparisons[cid]!, d.dataset.validation, w.policy).passed,
-          )
-          .sort((a, b) => {
-            const x = compare(comparisons[a]!, d.dataset.validation, w.policy),
-              y = compare(comparisons[b]!, d.dataset.validation, w.policy);
-            return (
-              y.improvement - x.improvement ||
-              comparisons[a]!.estimatedServingCost -
-                comparisons[b]!.estimatedServingCost ||
-              a.localeCompare(b)
-            );
-          });
-        if (!ranked.length)
+        const judged = d.candidateIds.map((cid) => ({
+          cid,
+          gate: compare(comparisons[cid]!, d.dataset.validation, w.policy),
+        }));
+        const ranked = judged
+          .filter((row) => row.gate.passed)
+          .sort(
+            (a, b) =>
+              b.gate.improvement - a.gate.improvement ||
+              comparisons[a.cid]!.estimatedServingCost -
+                comparisons[b.cid]!.estimatedServingCost ||
+              a.cid.localeCompare(b.cid),
+          );
+        const waiting = judged.find((row) => row.gate.outcome === "insufficient");
+        if (ranked.length)
           run = await this.save(rid, owner, {
-            state: "no_improvement",
-            reason: "validation_failed",
+            selectedId: ranked[0]!.cid,
+            state: "selected",
+            reason: "winner_selected",
+          });
+        else if (waiting)
+          run = await this.save(rid, owner, {
+            state: "waiting_for_evidence",
+            reason: "insufficient_decisive",
+            acceptance: acceptanceRecord(
+              "validation",
+              waiting.cid,
+              waiting.gate,
+              w.policy,
+            ),
           });
         else
           run = await this.save(rid, owner, {
-            selectedId: ranked[0]!,
-            state: "selected",
-            reason: "winner_selected",
+            state: "no_improvement",
+            reason: judged.some((row) => row.gate.marginBlocked)
+              ? "below_minimum_improvement"
+              : "validation_failed",
           });
       } else if (d.state === "selected") {
         const cid = d.selectedId!,
@@ -1296,8 +1429,10 @@ export class ImprovementController {
         const auditMetrics = {
           ...audit.metrics,
           improvement: gates.improvement,
-          lowerBound: gates.lower!,
+          ...(typeof gates.lower === "number" ? { lowerBound: gates.lower } : {}),
           sampleCount: gates.sampleCount,
+          ...(typeof gates.decisive === "number" ? { decisiveItems: gates.decisive } : {}),
+          ...(typeof gates.required === "number" ? { requiredDecisive: gates.required } : {}),
         };
         if (candidate.status === "proposed")
           await this.loop.evaluateCandidate(
@@ -1311,9 +1446,10 @@ export class ImprovementController {
             () => ({
               passed: gates.passed,
               metrics: auditMetrics,
-              notes: w.policy.auditMethod
-                ? `Trusted application audit: ${w.policy.auditMethod.name}@${w.policy.auditMethod.version}`
-                : "Fixed-sample paired Hoeffding; independent units required.",
+              notes: auditEvaluationNotes(w.policy, gates),
+              ...(gates.outcome === "insufficient"
+                ? { outcome: "insufficient" as const, reason: "insufficient_decisive" }
+                : {}),
             }),
           );
         const audited = (await this.loop.getCandidate(cid))!;
@@ -1336,11 +1472,18 @@ export class ImprovementController {
           audit,
           auditEvaluationId: auditEvaluation.id,
         });
-        if (!gates.passed)
+        if (gates.outcome === "insufficient")
+          run = await this.save(rid, owner, {
+            audit,
+            state: "waiting_for_evidence",
+            reason: "insufficient_decisive",
+            acceptance: acceptanceRecord("audit", cid, gates, w.policy),
+          });
+        else if (!gates.passed)
           run = await this.save(rid, owner, {
             audit,
             state: "no_improvement",
-            reason: "audit_failed",
+            reason: gates.marginBlocked ? "below_minimum_improvement" : "audit_failed",
           });
         else if (mode !== "autonomous")
           run = await this.save(rid, owner, {
@@ -1348,36 +1491,31 @@ export class ImprovementController {
             state: "completed",
             reason: "experiment_only",
           });
-        else {
-          const current = await this.plain(w, (c) => w.artifact(c), signal2);
-          this.baseline(current);
-          if (hash(current) !== hash(d.baseline))
-            fail("stale_baseline", "Serving baseline changed.");
-          await this.loop.store.transaction(this.loop.namespace, async (tx) => {
-            await this.owned(tx, rid, owner);
-            const opId = `${rid}:deployment_budget`;
-            if (!(await this.read(tx, "operations", opId))) {
-              await this.reserve(tx, w, 0, 0, 1);
-              await this.put(tx, "operations", opId, {
-                status: "completed",
-                result: true,
-              });
-            }
-          });
-          const evaluated = (await this.loop.getCandidate(cid))!;
-          if (evaluated.status === "evaluated")
-            await this.loop.approveCandidate(cid, {
-              actor: "loopiter/autonomous",
-              evaluationId: auditEvaluation.id,
-              authorization: { runId: rid, leaseOwner: owner },
+        else if (w.policy.objective.retention) {
+          const retention = promotionRetention(
+            w.policy,
+            audit.cases,
+            (await this.retentionLedger(w)).bestEver,
+          );
+          if (retention.outcome === "retention_regression") {
+            run = await this.save(rid, owner, {
+              audit,
+              retention,
+              state: "no_improvement",
+              reason: "retention_regression",
             });
-          run = await this.save(rid, owner, {
-            audit,
-            state: "deploying",
-            reason: "audit_passed",
-            attemptId: `${rid}:apply`,
-            operation: "apply",
-          });
+          } else if (retention.outcome === "insufficient") {
+            run = await this.save(rid, owner, {
+              audit,
+              retention,
+              state: "waiting_for_evidence",
+              reason: "insufficient_decisive",
+            });
+          } else {
+            run = await this.deployPassedAudit(rid, owner, w, audit, signal2, retention);
+          }
+        } else {
+          run = await this.deployPassedAudit(rid, owner, w, audit, signal2);
         }
       } else if (
         (["deploying", "rolling_back", "reconciliation_required"].includes(
@@ -1494,7 +1632,11 @@ export class ImprovementController {
           run = await this.save(
             rid,
             owner,
-            { state: "rolled_back", reason: "previous_version_restored" },
+            {
+              state: "rolled_back",
+              reason: "previous_version_restored",
+              cause: rollbackCause(d.reason),
+            },
             true,
           );
         else {
@@ -1785,7 +1927,14 @@ export class ImprovementController {
             ["deploying", "rolling_back", "reconciliation_required"].includes(
               current.data.state,
             );
-          const pause = ["paused", "policy_changed"].includes(code);
+          const pause = [
+            "paused",
+            "policy_changed",
+            "budget_cap",
+            "daily_run_cap",
+            "invalid_state",
+            "cap_conflict",
+          ].includes(code);
           // Observation failure must never restart the deployment/observation clock.
           run = await this.save(
             rid,
@@ -1827,6 +1976,7 @@ export class ImprovementController {
         ? { nextEligibleAt: run!.data.nextEligibleAt }
         : {}),
       ...(run!.data.detail ? { detail: safeDetail(run!.data.detail) } : {}),
+      ...(run!.data.cause ? { cause: run!.data.cause } : {}),
     };
   }
   private async evaluatePartition(
@@ -1955,4 +2105,92 @@ export class ImprovementController {
       });
     }
   }
+  private async deployPassedAudit(
+    rid: string,
+    owner: string,
+    w: ImprovementWorkflow,
+    audit: Comparison,
+    signal: AbortSignal,
+    retention?: RetentionDecision,
+  ) {
+    const currentRun = (await this.getRun(rid))!;
+    const current = await this.plain(w, (c) => w.artifact(c), signal);
+    this.baseline(current);
+    if (hash(current) !== hash(currentRun.data.baseline))
+      fail("stale_baseline", "Serving baseline changed.");
+    await this.loop.store.transaction(this.loop.namespace, async (tx) => {
+      await this.owned(tx, rid, owner);
+      const opId = `${rid}:deployment_budget`;
+      if (!(await this.read(tx, "operations", opId))) {
+        await this.reserve(tx, w, 0, 0, 1);
+        await this.put(tx, "operations", opId, {
+          status: "completed",
+          result: true,
+        });
+      }
+    });
+    const cid = currentRun.data.selectedId!;
+    const evaluated = (await this.loop.getCandidate(cid))!;
+    if (evaluated.status === "evaluated")
+      await this.loop.approveCandidate(cid, {
+        actor: "loopiter/autonomous",
+        evaluationId: currentRun.data.auditEvaluationId!,
+        authorization: { runId: rid, leaseOwner: owner },
+      });
+    return this.save(rid, owner, {
+      audit,
+      ...(retention ? { retention } : {}),
+      state: "deploying",
+      reason: "audit_passed",
+      attemptId: `${rid}:apply`,
+      operation: "apply",
+    });
+  }
+  private async retentionLedger(w: ImprovementWorkflow): Promise<RetentionLedger> {
+    const row = await this.loop.store.transaction(this.loop.namespace, (tx) =>
+      this.read(tx, "coordination", this.targetKey(w)),
+    );
+    try {
+      return loadRetentionLedger(row?.data.retention);
+    } catch (error) {
+      fail(
+        "invalid_retention",
+        error instanceof Error ? error.message : "Invalid retention ledger.",
+      );
+    }
+  }
+}
+
+function retainedLedger(
+  w: ImprovementWorkflow,
+  data: ImprovementRunData,
+  stored: unknown,
+): RetentionLedger | undefined {
+  const retention = data.retention;
+  if (!w.policy.objective.retention || !retention || !data.selectedId || !data.audit)
+    return undefined;
+  const finished =
+    data.state === "completed" &&
+    data.reason !== "experiment_only" &&
+    (retention.outcome === "pass" || retention.outcome === "not_measured");
+  const blocked =
+    data.reason === "retention_regression" ||
+    (data.state === "waiting_for_evidence" && retention.outcome === "insufficient");
+  if (!finished && !blocked) return undefined;
+  let ledger = rememberRetentionDecision(loadRetentionLedger(stored), {
+    ...retention,
+    candidateId: data.selectedId,
+  });
+  if (finished) {
+    ledger = {
+      ...ledger,
+      bestEver: nextBestEver({
+        current: ledger.bestEver,
+        candidateId: data.selectedId,
+        items: data.audit.cases.map((row) => ({ id: row.id, score: row.candidate })),
+        direction: w.policy.objective.direction,
+      }),
+    };
+  }
+  return ledger;
 }

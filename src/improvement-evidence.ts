@@ -7,6 +7,7 @@ import type {
   MetricGate,
 } from "./improvement-contracts.js";
 import type { JsonValue } from "./contracts.js";
+import { validateCaps } from "./run-caps.js";
 import {
   enumeration,
   fail,
@@ -18,6 +19,17 @@ import {
   object,
   timestamp,
 } from "./utils.js";
+import {
+  decideAcceptance,
+  decideRetention,
+  gateParameters,
+  MAX_BOOTSTRAP_SAMPLES,
+  minimumDecisiveFloor,
+  notMeasuredRetention,
+  type BestEverRecord,
+  type GateDecision,
+  type RetentionDecision,
+} from "./acceptance-gate.js";
 import { fields, target } from "./validation.js";
 
 export function validateSchema(schema: ChangeSchema): void {
@@ -138,6 +150,7 @@ export function validatePolicy(p: AutonomyPolicy): void {
     "outcomeMaturityMs",
     "maximumRows",
     "daily",
+    "caps",
     "callbackReservation",
     "cooldownMs",
     "rollout",
@@ -159,6 +172,16 @@ export function validatePolicy(p: AutonomyPolicy): void {
     "minimumImprovement",
     "range",
     "alpha",
+    "acceptance",
+    "minimumEffect",
+    "confidence",
+    "bootstrapSamples",
+    "bootstrapSeed",
+    "minimumItems",
+    "minimumValidationDecisive",
+    "minimumAuditDecisive",
+    "noiseFloor",
+    "retention",
   ]);
   nonempty(p.objective.metric, "objective");
   enumeration(p.objective.direction, ["maximize", "minimize"], "direction");
@@ -171,6 +194,71 @@ export function validatePolicy(p: AutonomyPolicy): void {
   finite(p.objective.alpha, "alpha");
   if (p.objective.alpha <= 0 || p.objective.alpha >= 1)
     fail("invalid_policy", "alpha must be between 0 and 1.");
+  if (p.objective.acceptance !== undefined)
+    enumeration(p.objective.acceptance, ["confidence"], "acceptance");
+  if (p.objective.minimumEffect !== undefined)
+    finite(p.objective.minimumEffect, "minimumEffect");
+  if (p.objective.confidence !== undefined) {
+    finite(p.objective.confidence, "confidence");
+    if (p.objective.confidence <= 0 || p.objective.confidence >= 1)
+      fail("invalid_policy", "confidence must be between 0 and 1.");
+  }
+  if (p.objective.bootstrapSamples !== undefined) {
+    integer(p.objective.bootstrapSamples, "bootstrapSamples", 100);
+    if (p.objective.bootstrapSamples > MAX_BOOTSTRAP_SAMPLES)
+      fail(
+        "invalid_policy",
+        `bootstrapSamples cannot exceed ${MAX_BOOTSTRAP_SAMPLES}.`,
+      );
+  }
+  if (p.objective.bootstrapSeed !== undefined) {
+    finite(p.objective.bootstrapSeed, "bootstrapSeed");
+    if (!Number.isSafeInteger(p.objective.bootstrapSeed))
+      fail("invalid_policy", "bootstrapSeed must be an integer.");
+  }
+  if (p.objective.minimumItems !== undefined)
+    integer(p.objective.minimumItems, "minimumItems", 0);
+  if (p.objective.minimumValidationDecisive !== undefined)
+    integer(p.objective.minimumValidationDecisive, "minimumValidationDecisive");
+  if (p.objective.minimumAuditDecisive !== undefined)
+    integer(p.objective.minimumAuditDecisive, "minimumAuditDecisive");
+  if (
+    p.objective.acceptance !== "confidence" &&
+    (p.objective.minimumValidationDecisive !== undefined ||
+      p.objective.minimumAuditDecisive !== undefined)
+  )
+    fail(
+      "invalid_policy",
+      "Decisive-item minimums require confidence acceptance.",
+    );
+  if (p.objective.noiseFloor !== undefined) {
+    if (p.objective.acceptance !== "confidence")
+      fail("invalid_policy", "Noise floor requires confidence acceptance.");
+    const setting = p.objective.noiseFloor;
+    if (!setting || typeof setting !== "object" || Array.isArray(setting))
+      fail("invalid_policy", "noiseFloor must name the validation and audit splits.");
+    fields(setting, ["validation", "audit"]);
+    for (const key of ["validation", "audit"] as const) {
+      if (setting[key] !== undefined && typeof setting[key] !== "boolean")
+        fail("invalid_policy", `noiseFloor.${key} must be a boolean.`);
+    }
+  }
+  if (p.objective.retention !== undefined) {
+    if (p.objective.acceptance !== "confidence")
+      fail("invalid_policy", "Retention requires confidence acceptance.");
+    const setting = p.objective.retention;
+    if (!setting || typeof setting !== "object" || Array.isArray(setting))
+      fail("invalid_policy", "retention must set a margin.");
+    fields(setting, ["margin", "confidence"]);
+    if (!Object.hasOwn(setting, "margin"))
+      fail("invalid_policy", "retention must set a margin.");
+    finite(setting.margin, "retention margin", 0);
+    if (setting.confidence !== undefined) {
+      finite(setting.confidence, "retention confidence");
+      if (setting.confidence <= 0 || setting.confidence >= 1)
+        fail("invalid_policy", "retention confidence must be between 0 and 1.");
+    }
+  }
   gates(p.guardrails);
   gates(p.observation?.guardrails);
   if (!Array.isArray(p.trustedSources) || !p.trustedSources.length)
@@ -193,6 +281,7 @@ export function validatePolicy(p: AutonomyPolicy): void {
     integer(p.callbackReservation[key], key, 0);
   if (p.daily.deployments < 1)
     fail("invalid_policy", "A finite positive deployment ceiling is required.");
+  if (p.caps !== undefined) validateCaps(p.caps);
   fields(p.rollout, ["mode"]);
   enumeration(p.rollout.mode, ["immediate", "canary"], "rollout mode");
   fields(p.observation, [
@@ -223,6 +312,103 @@ export function validatePolicy(p: AutonomyPolicy): void {
     nonempty(p.auditMethod.name, "audit method");
     nonempty(p.auditMethod.version, "audit method version");
   }
+  if (p.objective.acceptance === "confidence") {
+    if (p.rollout.mode !== "immediate")
+      fail(
+        "invalid_policy",
+        "Confidence acceptance requires immediate rollout. Canary observation still uses the fixed margin.",
+      );
+    if (p.auditMethod)
+      fail(
+        "invalid_policy",
+        "Confidence acceptance does not combine with a custom audit method.",
+      );
+    const floor = minimumDecisiveFloor(p.objective.confidence ?? 0.9);
+    const validationDecisive = p.objective.minimumValidationDecisive ?? floor;
+    const auditDecisive = p.objective.minimumAuditDecisive ?? floor;
+    if (validationDecisive < floor)
+      fail(
+        "invalid_policy",
+        "minimumValidationDecisive is below the confidence decisive floor.",
+      );
+    if (auditDecisive < floor)
+      fail(
+        "invalid_policy",
+        "minimumAuditDecisive is below the confidence decisive floor.",
+      );
+    if (p.minimumValidationUnits < floor || p.minimumAuditUnits < floor)
+      fail(
+        "invalid_policy",
+        `Confidence acceptance needs at least ${floor} validation units and ${floor} audit units.`,
+      );
+    if (p.minimumValidationUnits < validationDecisive)
+      fail(
+        "invalid_policy",
+        "minimumValidationDecisive cannot exceed minimumValidationUnits.",
+      );
+    if (p.minimumAuditUnits < auditDecisive)
+      fail(
+        "invalid_policy",
+        "minimumAuditDecisive cannot exceed minimumAuditUnits.",
+      );
+  }
+}
+
+/**
+ * Retention check for a candidate that has already passed audit.
+ * Omitted policy returns `not_measured` and does not read the ledger.
+ * The decisive floor follows the audit check, and a higher retention
+ * confidence can only raise that floor.
+ */
+export function promotionRetention(
+  policy: AutonomyPolicy,
+  cases: readonly { id: string; candidate: number }[],
+  bestEver: BestEverRecord | null,
+): RetentionDecision {
+  const setting = policy.objective.retention;
+  if (!setting) return notMeasuredRetention();
+  const confidence = setting.confidence ?? policy.objective.confidence ?? 0.9;
+  const floor = minimumDecisiveFloor(confidence);
+  const auditFloor = minimumDecisiveFloor(policy.objective.confidence ?? 0.9);
+  const configured = policy.objective.minimumAuditDecisive ?? Math.max(floor, auditFloor);
+  return decideRetention({
+    enabled: true,
+    candidateItems: cases.map((row) => ({ id: row.id, score: row.candidate })),
+    bestEver,
+    margin: setting.margin,
+    direction: policy.objective.direction,
+    parameters: gateParameters({
+      confidence,
+      ...(policy.objective.bootstrapSamples !== undefined
+        ? { samples: policy.objective.bootstrapSamples }
+        : {}),
+      ...(policy.objective.bootstrapSeed !== undefined
+        ? { seed: policy.objective.bootstrapSeed }
+        : {}),
+      minimumDecisive: Math.max(floor, configured),
+    }),
+  });
+}
+
+/** True when this split re-scores the incumbent. Omitted or false leaves the check off. */
+export function noiseFloorEnabled(
+  objective: AutonomyPolicy["objective"],
+  audit: boolean,
+): boolean {
+  const setting = objective.noiseFloor;
+  if (!setting) return false;
+  return audit ? setting.audit === true : setting.validation === true;
+}
+
+export function confidenceDecisiveMinimum(
+  objective: AutonomyPolicy["objective"],
+  audit: boolean,
+): number {
+  const floor = minimumDecisiveFloor(objective.confidence ?? 0.9);
+  const configured = audit
+    ? objective.minimumAuditDecisive
+    : objective.minimumValidationDecisive;
+  return configured ?? floor;
 }
 /** Reject leakage; quarantine conflicting corrections and deduplicate episodes before scoring. */
 export function prepareDataset(
@@ -337,6 +523,50 @@ export function passesGates(
         : metrics[g.metric]! <= g.value),
   );
 }
+const acceptanceCache = new Map<string, GateDecision>();
+
+function cachedAcceptance(
+  items: { id: string; incumbent: number; candidate: number }[],
+  direction: "maximize" | "minimize",
+  parameters: ReturnType<typeof gateParameters>,
+): GateDecision {
+  const key = hash({ items, direction, parameters });
+  const hit = acceptanceCache.get(key);
+  if (hit) return hit;
+  const decision = decideAcceptance({ items, direction, parameters });
+  if (acceptanceCache.size > 32) acceptanceCache.clear();
+  acceptanceCache.set(key, decision);
+  return decision;
+}
+
+export interface PointEstimateMargin {
+  minimumImprovement: number;
+  effect: number;
+  passed: boolean;
+  outcome: "passed" | "below_margin";
+}
+
+/**
+ * Immediate confidence acceptance checks `minimumImprovement` against the
+ * paired point estimate. The interval lower bound is a separate rule.
+ * Canary observation keeps its own lower-bound check, so this returns null there.
+ */
+export function pointEstimateMargin(
+  policy: AutonomyPolicy,
+  effect: number,
+): PointEstimateMargin | null {
+  if (policy.objective.acceptance !== "confidence") return null;
+  if ((policy.rollout?.mode ?? "immediate") !== "immediate") return null;
+  const minimumImprovement = policy.objective.minimumImprovement;
+  const passed = effect >= minimumImprovement;
+  return {
+    minimumImprovement,
+    effect,
+    passed,
+    outcome: passed ? "passed" : "below_margin",
+  };
+}
+
 export function compare(
   result: Comparison,
   rows: DatasetRow[],
@@ -359,10 +589,16 @@ export function compare(
     [lo, hi] = p.objective.range;
   let a = 0,
     b = 0;
+  const measureNoise =
+    p.objective.acceptance === "confidence" && !(audit && p.auditMethod) && noiseFloorEnabled(p.objective, audit);
   for (const r of result.cases) {
-    fields(r, ["id", "baseline", "candidate"]);
+    fields(r, ["id", "baseline", "candidate", "baselineRepeat"]);
     if (!ids.has(r.id)) fail("invalid_evaluation", "Unrecognized case.");
-    for (const v of [r.baseline, r.candidate]) {
+    const scores = [r.baseline, r.candidate];
+    if (r.baselineRepeat !== undefined) scores.push(r.baselineRepeat);
+    else if (measureNoise)
+      fail("invalid_evaluation", "Noise floor needs a second incumbent score on every item.");
+    for (const v of scores) {
       finite(v, "case", lo);
       if (v > hi) fail("invalid_evaluation", "Score outside declared range.");
     }
@@ -378,6 +614,36 @@ export function compare(
     ? improvement -
       (hi - lo) * Math.sqrt((2 * Math.log(1 / p.objective.alpha)) / n)
     : -Infinity;
+  const confidence =
+    p.objective.acceptance === "confidence" && !(audit && p.auditMethod)
+        ? cachedAcceptance(
+          result.cases.map((row) => ({
+            id: row.id,
+            incumbent: row.baseline,
+            candidate: row.candidate,
+            ...(measureNoise ? { incumbentRepeat: row.baselineRepeat } : {}),
+          })),
+          p.objective.direction,
+          gateParameters({
+            ...(p.objective.minimumEffect !== undefined
+              ? { minimumEffect: p.objective.minimumEffect }
+              : {}),
+            ...(p.objective.confidence !== undefined
+              ? { confidence: p.objective.confidence }
+              : {}),
+            ...(p.objective.bootstrapSamples !== undefined
+              ? { samples: p.objective.bootstrapSamples }
+              : {}),
+            ...(p.objective.bootstrapSeed !== undefined
+              ? { seed: p.objective.bootstrapSeed }
+              : {}),
+            ...(p.objective.minimumItems !== undefined
+              ? { minimumItems: p.objective.minimumItems }
+              : {}),
+            minimumDecisive: confidenceDecisiveMinimum(p.objective, audit),
+          }),
+        )
+      : undefined;
   if (audit && p.auditMethod) {
     const u = result.uncertainty;
     fields(u, ["method", "version", "lowerBound", "assumptionsValid"]);
@@ -398,18 +664,43 @@ export function compare(
       );
     lower = u.lowerBound;
   }
+  const margin = confidence ? pointEstimateMargin(p, improvement) : null;
+  // The interval rule is unchanged. Immediate confidence also requires the
+  // point estimate to meet minimumImprovement. Canary does not use this check.
+  const marginBlocked = Boolean(margin && confidence?.accept && !margin.passed);
+  const marginPassed = confidence
+    ? confidence.accept && !marginBlocked
+    : (audit ? lower : improvement) > p.objective.minimumImprovement;
   const passed =
     n > 0 &&
     n >= (audit ? p.minimumAuditUnits : p.minimumValidationUnits) &&
     passesGates(result.metrics, p.guardrails) &&
-    (audit ? lower : improvement) > p.objective.minimumImprovement;
+    marginPassed;
+  const reportedLower = confidence ? confidence.lower : Number.isFinite(lower) ? lower : null;
   return {
     passed,
+    outcome: confidence
+      ? marginBlocked
+        ? "rejected"
+        : confidence.outcome
+      : passed
+        ? "accepted"
+        : "rejected",
+    margin,
+    marginBlocked,
     baseline: n ? a / n : 0,
     candidate: n ? b / n : 0,
     improvement,
-    lower: Number.isFinite(lower) ? lower : null,
+    lower: reportedLower,
+    upper: confidence ? confidence.upper : null,
     sampleCount: n,
+    decisive: confidence ? confidence.decisive : null,
+    required: confidence ? confidence.required : null,
+    noiseFloor: confidence
+      ? confidence.noiseFloor
+      : { value: null, method: "not_measured" as const, items: null, calls: null },
+    effectiveThreshold: confidence ? confidence.effectiveThreshold : null,
+    bindingThreshold: confidence ? confidence.bindingThreshold : null,
   };
 }
 

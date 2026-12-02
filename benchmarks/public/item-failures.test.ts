@@ -5,10 +5,11 @@ import { join } from "node:path";
 import test from "node:test";
 import { ProviderRequestError, parseProviderErrorBody } from "../../examples/prompt-improvement/provider.js";
 import { ifbenchTask } from "../ifbench/task.js";
+import type { IfExample } from "../ifbench/fixtures.js";
 import { UnsupportedInstructionError } from "../ifbench/score.js";
 import { hotpotTask } from "../hotpotqa/task.js";
 import { row } from "../hotpotqa/fixtures.js";
-import { LiveLedger, LiveSession } from "../kb-qa/live.js";
+import { LiveLedger, LiveSession, NETWORK_ATTEMPTS } from "../kb-qa/live.js";
 import { PREDICT_NAME, PROPOSE_NAME } from "./instructions.js";
 import {
   ITEM_FAILURE_CONSECUTIVE,
@@ -47,6 +48,32 @@ test("provider error parsing keeps only allowlisted fields", () => {
   assert.equal(detail.innerCode, "ResponsibleAIPolicyViolation");
   assert.deepEqual(detail.categories, [{ category: "hate", severity: "high" }]);
   assert.equal(perItemReason(new ProviderRequestError(400, null, null, detail)), "content_filter");
+  assert.equal(
+    perItemReason(
+      new ProviderRequestError(400, null, null, {
+        status: 400,
+        code: "cyber_policy",
+        type: "invalid_request",
+        innerCode: null,
+        categories: [],
+        incompleteReason: null,
+      }),
+    ),
+    "cyber_policy",
+  );
+  assert.equal(
+    perItemReason(
+      new ProviderRequestError(400, null, null, {
+        status: 400,
+        code: "organization_policy_violation",
+        type: "invalid_request_error",
+        innerCode: null,
+        categories: [],
+        incompleteReason: null,
+      }),
+    ),
+    null,
+  );
   assert.equal(
     perItemReason(
       new ProviderRequestError(400, null, null, {
@@ -168,6 +195,10 @@ test("a refusal and an empty output score 0 and the run continues", async () => 
   );
   assert.equal(seen.report.itemFailures[0]?.arm, "baseline");
   assert.equal(seen.report.itemFailures[0]?.split, "held-out");
+  assert.equal(seen.report.armFailures.baseline.refusal, 1);
+  assert.equal(seen.report.armFailures.baseline.parse, 1);
+  assert.equal(seen.report.armFailures.baseline.network, 0);
+  assert.equal(seen.report.armFailures["strong-prompt"].refusal, 0);
   assertNoLeaks(seen.logs);
   assertNoLeaks(JSON.stringify(seen.report));
 });
@@ -229,12 +260,235 @@ test("prompt-scoped 400s score 0 and 403 and 404 stop the run", async () => {
   }
 });
 
-test("auth, systemic 400, repeated 5xx, and 429 stop the run", async () => {
+test("policy refusals stay on the item report and later seeds still run", async () => {
+  for (const code of ["cyber_policy", "content_filter"] as const) {
+    const item = await runIfbench(2, (call) =>
+      call.kind === "predict" && call.predicts === 1 ? policyResponse(code) : answerResponse("quartz done"),
+    );
+    assert.equal(item.report.stopped, null);
+    assert.equal(item.report.perSeed.length, 2);
+    assert.equal(item.report.perSeed.at(-1)?.seed, 2);
+    assert.equal(item.report.itemFailures.some((failure) => failure.reason === code), true);
+    assert.equal(item.report.perSeed.some((row) => row.controllerReason === "callback_failed"), false);
+    assertNoLeaks(JSON.stringify(item.report));
+
+    const controller = await runIfbench(2, (call) =>
+      call.kind === "propose" && call.proposes === 2 ? policyResponse(code) : answerResponse("quartz done"),
+    );
+    assert.equal(controller.report.stopped, null);
+    assert.equal(controller.report.perSeed.length, 2);
+    assert.equal(controller.report.perSeed.at(-1)?.seed, 2);
+    assert.equal(
+      controller.report.itemFailures.some(
+        (failure) => failure.reason === code && failure.arm === "controller" && failure.split === "propose",
+      ),
+      true,
+    );
+    assert.equal(controller.report.perSeed.some((row) => row.controllerReason === "callback_failed"), false);
+    assertNoLeaks(JSON.stringify(controller.report));
+
+    const probe = await runIfbench(2, () => answerResponse("quartz done"));
+    assert.equal(probe.report.perSeed.length, 2);
+    assert.equal(probe.fetches % 2, 0);
+    const lastOfSeed = probe.fetches / 2;
+    const last = await runIfbench(2, (call) =>
+      call.index === lastOfSeed ? policyResponse(code) : answerResponse("quartz done"),
+    );
+    assert.equal(last.report.stopped, null);
+    assert.equal(last.report.perSeed.length, 2);
+    assert.equal(last.report.perSeed.at(-1)?.seed, 2);
+    assert.equal(last.report.itemFailures.some((failure) => failure.reason === code), true);
+    assertNoLeaks(JSON.stringify(last.report));
+  }
+
+  const unauthorized = await runIfbench(2, () =>
+    jsonResponse(401, { error: { message: `${PROMPT} ${KEY}`, type: "invalid_request_error", code: "invalid_api_key" } }),
+  );
+  assert.equal(unauthorized.report.stopped?.reason, "provider_error");
+  assert.match(unauthorized.report.stopped?.message ?? "", /HTTP 401/);
+  assert.equal(unauthorized.report.itemFailures.length, 0);
+  assert.equal(unauthorized.report.perSeed.length, 0);
+  assert.equal(unauthorized.fetches, 1);
+  assertNoLeaks(JSON.stringify(unauthorized.report));
+});
+
+test("a throw inside one seed is reported and the other seeds finish", async () => {
+  const seen = await runIfbench(2, (call) => {
+    if (call.index === 1) throw new Error("provider threw inside the seed");
+    return answerResponse("quartz done");
+  });
+  assert.equal(seen.report.stopped, null);
+  assert.equal(seen.report.perSeed.length, 2);
+  assert.equal(seen.report.perSeed[0]?.seed, 1);
+  assert.equal(seen.report.perSeed[0]?.status, "failed");
+  assert.equal(seen.report.perSeed[0]?.failure?.arm, "baseline");
+  assert.equal(seen.report.perSeed[0]?.failure?.code, "seed_failed");
+  assert.match(seen.report.perSeed[0]?.failure?.message ?? "", /provider threw inside the seed/);
+  assert.equal(seen.report.seedFailures[0]?.seed, 1);
+  assert.equal(seen.report.seedFailures[0]?.arm, "baseline");
+  assert.equal(seen.report.seedFailures[0]?.code, "seed_failed");
+  assert.equal(seen.report.perSeed[1]?.status, "complete");
+  assert.ok((seen.report.perSeed[1]?.baseline.trials ?? 0) > 0);
+  assert.equal(seen.report.passed, false);
+  assertNoLeaks(JSON.stringify(seen.report));
+});
+
+test("the headline uses completed seeds and a stopped run has none", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "completed-seeds-"));
+  let predicts = 0;
+  try {
+    const report = await runLiveTask(
+      { ...hotpotTask, fullSizes: { optimization: 2, validation: 5, audit: 10, production: 2, heldOut: 2 } },
+      {
+        seeds: [1, 2],
+        smoke: true,
+        deployment: "loopiter-gpt-5-6",
+        apiVersion: "v1",
+        endpoint: "https://example.openai.azure.com/",
+        apiKey: KEY,
+        prices: { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0 },
+        totalCapUsd: 50,
+        warnUsd: 40,
+        invocationCapUsd: 50,
+        stopAtWarn: false,
+        ledgerPath: join(directory, "ledger.json"),
+        limits: resolveLimits({}, hotpotTask),
+        minimumImprovement: 0,
+        maxTokensPerMinute: 0,
+        maxRetryWaitMs: 1_000,
+        max429Retries: 0,
+        requestTimeoutMs: 5_000,
+        maxTotalWaitMs: 5_000,
+        stallTimeoutMs: 600_000,
+        fetch: async (_url, init) => {
+          const raw = typeof init?.body === "string" ? init.body : "";
+          const parsed = raw ? (JSON.parse(raw) as { text?: { format?: { name?: string } } }) : {};
+          if (parsed.text?.format?.name === PROPOSE_NAME) return answerResponse(hotpotTask.baselinePrompt, "fragment");
+          predicts += 1;
+          if (predicts === 5) throw new Error("seed broke after the prompt arms");
+          return answerResponse("Paris");
+        },
+      },
+      {
+        pool: Array.from({ length: 19 }, (_, index) => row(`pool-${index}`, "Paris", false)),
+        heldOut: [row("held-0", "Paris", false), row("held-1", "Paris", false)],
+      },
+    );
+    assert.equal(report.stopped, null);
+    assert.equal(report.perSeed[0]?.status, "failed");
+    assert.equal(report.perSeed[0]?.baseline.items.length, 2);
+    assert.equal(report.perSeed[1]?.status, "complete");
+    assert.equal(report.headline?.questions, 2);
+    assert.equal(report.headline?.unpairedReference, 0);
+    assert.equal(report.headline?.unpairedTreatment, 0);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("exhausted network retries fail the seed and the run continues", async () => {
+  const seen = await runNetwork({ seeds: 2, failCalls: 1 });
+  assert.equal(seen.report.stopped, null);
+  assert.equal(seen.report.perSeed.length, 2);
+  assert.equal(seen.report.perSeed[0]?.status, "failed");
+  assert.equal(seen.report.perSeed[0]?.failure?.code, "network");
+  assert.match(seen.report.perSeed[0]?.failure?.message ?? "", /socket down/);
+  assert.equal(seen.report.armFailures.baseline.network, 1);
+  assert.equal(seen.report.armFailures.baseline.timeout, 0);
+  assert.equal(seen.report.perSeed[1]?.status, "complete");
+  assert.equal(seen.report.headline?.questions, 4);
+  assert.equal(seen.report.headline?.unpairedReference, 0);
+  assert.equal(seen.report.passed, false);
+  assert.ok(seen.fetches > NETWORK_ATTEMPTS);
+  assertNoLeaks(JSON.stringify(seen.report));
+});
+
+test("exhausted server errors fail the seed and the run continues", async () => {
+  const seen = await runNetwork({ seeds: 2, failCalls: 1, status: 500 });
+  assert.equal(seen.report.stopped, null);
+  assert.equal(seen.report.perSeed.length, 2);
+  assert.equal(seen.report.perSeed[0]?.status, "failed");
+  assert.equal(seen.report.perSeed[0]?.failure?.code, "network");
+  assert.match(seen.report.perSeed[0]?.failure?.message ?? "", /HTTP 500/);
+  assert.equal(seen.report.armFailures.baseline.http5xx, 1);
+  assert.equal(seen.report.armFailures.baseline.network, 0);
+  assert.equal(seen.report.perSeed[1]?.status, "complete");
+  assert.equal(seen.fetches > NETWORK_ATTEMPTS, true);
+  assert.equal(seen.report.passed, false);
+  assertNoLeaks(JSON.stringify(seen.report));
+});
+
+test("consecutive exhausted server errors trip the breaker", async () => {
+  const seen = await runNetwork({ seeds: 2, failCalls: 99, networkFailures: 2, status: 503 });
+  assert.equal(seen.report.stopped?.reason, "network_outage");
+  assert.match(seen.report.stopped?.message ?? "", /2 calls in a row/);
+  assert.equal(seen.report.perSeed.length, 1);
+  assert.equal(seen.report.perSeed[0]?.status, "failed");
+  assert.equal(seen.fetches, NETWORK_ATTEMPTS * 2);
+  assert.equal(seen.report.passed, false);
+  assertNoLeaks(JSON.stringify(seen.report));
+});
+
+test("the network breaker stops the run after consecutive failures", async () => {
+  const seen = await runNetwork({ seeds: 2, failCalls: 99, networkFailures: 2 });
+  assert.equal(seen.report.stopped?.reason, "network_outage");
+  assert.match(seen.report.stopped?.message ?? "", /2 calls in a row/);
+  assert.equal(seen.report.perSeed.length, 1);
+  assert.equal(seen.report.perSeed[0]?.status, "failed");
+  assert.equal(seen.fetches, NETWORK_ATTEMPTS * 2);
+  assert.equal(seen.report.passed, false);
+  assertNoLeaks(JSON.stringify(seen.report));
+});
+
+test("a seed whose propose calls are all refused is never_proposed", async () => {
+  const seen = await runIfbench(2, (call) =>
+    call.kind === "propose" ? policyResponse("cyber_policy") : answerResponse("quartz done"),
+  );
+  assert.equal(seen.report.stopped, null);
+  assert.equal(seen.report.perSeed.length, 2);
+  assert.ok(seen.report.proposeRefusals.calls > 0);
+  assert.equal(seen.report.proposeRefusals.refused, seen.report.proposeRefusals.calls);
+  for (const row of seen.report.perSeed) {
+    assert.equal(row.status, "never_proposed");
+    assert.equal(row.controllerReason, "never_proposed");
+    assert.ok(row.proposeCalls > 0);
+    assert.equal(row.proposeRefusals, row.proposeCalls);
+  }
+  assert.equal(
+    seen.report.proposeRefusals.refused,
+    seen.report.perSeed.reduce((sum, row) => sum + row.proposeRefusals, 0),
+  );
+  assertNoLeaks(JSON.stringify(seen.report));
+});
+
+test("an unlisted invalid_request policy code stops the run", async () => {
+  const seen = await runScript(4, () =>
+    jsonResponse(400, {
+      error: {
+        message: `${PROMPT} ${KEY}`,
+        type: "invalid_request_error",
+        code: "organization_policy_violation",
+      },
+    }),
+  );
+  assert.equal(seen.report.stopped?.reason, "provider_error");
+  assert.match(seen.report.stopped?.message ?? "", /organization_policy_violation/);
+  assert.equal(seen.report.itemFailures.length, 0);
+  assert.equal(seen.report.perSeed.length, 0);
+  assert.equal(seen.fetches, 1);
+  assertNoLeaks(JSON.stringify(seen.report));
+});
+
+test("auth, a systemic 400, and a persistent 429 stop the run", async () => {
   const unauthorized = await runScript(4, () =>
     jsonResponse(401, { error: { message: `${PROMPT} ${KEY}`, code: "invalid_api_key" } }),
   );
   assert.equal(unauthorized.report.stopped?.reason, "provider_error");
   assert.match(unauthorized.report.stopped?.message ?? "", /HTTP 401/);
+  assert.equal(unauthorized.report.headline, null);
+  assert.equal(unauthorized.report.comparisons, null);
+  assert.equal(unauthorized.report.promptSensitivity, null);
+  assert.match(unauthorized.report.analysisPlanSha256, /^[0-9a-f]{64}$/);
   assert.equal(unauthorized.report.itemFailures.length, 0);
   assert.equal(unauthorized.report.perSeed.length, 0);
   assert.equal(unauthorized.fetches, 1);
@@ -251,15 +505,6 @@ test("auth, systemic 400, repeated 5xx, and 429 stop the run", async () => {
   assert.equal(systemic.report.itemFailures.length, 0);
   assert.equal(systemic.fetches, 1);
   assertNoLeaks(JSON.stringify(systemic.report));
-
-  const server = await runScript(4, () =>
-    jsonResponse(500, { error: { message: `${PROMPT} ${KEY}`, code: "internal_error" } }),
-  );
-  assert.equal(server.report.stopped?.reason, "provider_error");
-  assert.match(server.report.stopped?.message ?? "", /HTTP 500/);
-  assert.equal(server.report.itemFailures.length, 0);
-  assert.equal(server.fetches, 2);
-  assertNoLeaks(JSON.stringify(server.report));
 
   const limited = await runScript(
     4,
@@ -417,7 +662,7 @@ async function runScript(
   try {
     const task = {
       ...hotpotTask,
-      fullSizes: { optimization: 2, validation: 2, audit: 2, production: 2, heldOut },
+      fullSizes: { optimization: 2, validation: 5, audit: 10, production: 2, heldOut },
     };
     const report = await runLiveTask(
       task,
@@ -455,7 +700,7 @@ async function runScript(
         ...extra,
       },
       {
-        pool: Array.from({ length: 8 }, (_, index) => row(`pool-${index}`, "Paris", false)),
+        pool: Array.from({ length: 19 }, (_, index) => row(`pool-${index}`, "Paris", false)),
         heldOut: Array.from({ length: heldOut }, (_, index) => row(`held-${index}`, "Paris", false)),
       },
     );
@@ -468,6 +713,173 @@ async function runScript(
 
 function assertNoLeaks(text: string): void {
   for (const leak of LEAKS) assert.equal(text.includes(leak), false, leak);
+}
+
+interface ScriptCall {
+  index: number;
+  predicts: number;
+  proposes: number;
+  kind: "predict" | "propose";
+}
+
+async function runIfbench(
+  seeds: number,
+  onCall: (call: ScriptCall) => Response,
+): Promise<{ report: Awaited<ReturnType<typeof runLiveTask>>; fetches: number }> {
+  const directory = await mkdtemp(join(tmpdir(), "ifbench-policy-"));
+  let fetches = 0;
+  let predicts = 0;
+  let proposes = 0;
+  const sizes = { optimization: 6, validation: 6, audit: 10, production: 6, heldOut: 6 };
+  const pool = Array.from({ length: 28 }, (_, index) => ifRow(`pool-${index}`));
+  const heldOut = Array.from({ length: sizes.heldOut }, (_, index) => ifRow(`held-${index}`));
+  try {
+    const report = await runLiveTask(
+      {
+        ...ifbenchTask,
+        fullSizes: sizes,
+        scoreMany: async (items) => items.map(() => ifbenchTask.emptyScore()),
+      },
+      {
+        seeds: Array.from({ length: seeds }, (_, index) => index + 1),
+        smoke: true,
+        deployment: "loopiter-gpt-5-6",
+        apiVersion: "v1",
+        endpoint: "https://example.openai.azure.com/",
+        apiKey: KEY,
+        prices: { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0 },
+        totalCapUsd: 50,
+        warnUsd: 40,
+        invocationCapUsd: 50,
+        stopAtWarn: false,
+        ledgerPath: join(directory, "ledger.json"),
+        limits: resolveLimits({}, ifbenchTask),
+        minimumImprovement: 0,
+        maxTokensPerMinute: 0,
+        maxRetryWaitMs: 1_000,
+        max429Retries: 0,
+        requestTimeoutMs: 5_000,
+        maxTotalWaitMs: 5_000,
+        stallTimeoutMs: 600_000,
+        fetch: async (_url, init) => {
+          fetches += 1;
+          const raw = typeof init?.body === "string" ? init.body : "";
+          const parsed = raw
+            ? (JSON.parse(raw) as { text?: { format?: { name?: string } } })
+            : {};
+          const kind = parsed.text?.format?.name === PROPOSE_NAME ? "propose" : "predict";
+          if (kind === "propose") proposes += 1;
+          else predicts += 1;
+          const scripted = onCall({ index: fetches, predicts, proposes, kind });
+          if (kind === "propose" && scripted.status === 200)
+            return answerResponse(ifbenchTask.baselinePrompt, "fragment");
+          return scripted;
+        },
+      },
+      { pool, heldOut },
+    );
+    return { report, fetches };
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+async function runNetwork(input: {
+  seeds: number;
+  failCalls: number;
+  networkFailures?: number;
+  status?: number;
+}): Promise<{ report: Awaited<ReturnType<typeof runLiveTask>>; fetches: number }> {
+  const directory = await mkdtemp(join(tmpdir(), "network-seed-"));
+  let fetches = 0;
+  let failedCalls = 0;
+  const sizes = { optimization: 2, validation: 5, audit: 10, production: 2, heldOut: 4 };
+  try {
+    const report = await runLiveTask(
+      { ...hotpotTask, fullSizes: sizes },
+      {
+        seeds: Array.from({ length: input.seeds }, (_, index) => index + 1),
+        smoke: true,
+        deployment: "loopiter-gpt-5-6",
+        apiVersion: "v1",
+        endpoint: "https://example.openai.azure.com/",
+        apiKey: KEY,
+        prices: { inputUsdPerMillion: 1, outputUsdPerMillion: 2, cachedInputUsdPerMillion: 0 },
+        totalCapUsd: 50,
+        warnUsd: 40,
+        invocationCapUsd: 50,
+        stopAtWarn: false,
+        ledgerPath: join(directory, "ledger.json"),
+        limits: resolveLimits({}, hotpotTask),
+        minimumImprovement: 0,
+        maxTokensPerMinute: 0,
+        maxRetryWaitMs: 1,
+        max429Retries: 1,
+        requestTimeoutMs: 1_000,
+        maxTotalWaitMs: 60_000,
+        stallTimeoutMs: 600_000,
+        ...(input.networkFailures === undefined
+          ? {}
+          : { maxConsecutiveNetworkFailures: input.networkFailures }),
+        fetch: async (_url, init) => {
+          fetches += 1;
+          const attempt = (fetches - 1) % NETWORK_ATTEMPTS;
+          if (failedCalls < input.failCalls) {
+            if (attempt === NETWORK_ATTEMPTS - 1) failedCalls += 1;
+            if (input.status !== undefined)
+              return jsonResponse(input.status, {
+                error: { message: "unavailable", type: "server_error", code: "internal_error" },
+              });
+            const error = new Error("socket down") as Error & { code: string };
+            error.code = "ECONNRESET";
+            throw error;
+          }
+          const raw = typeof init?.body === "string" ? init.body : "";
+          const parsed = raw
+            ? (JSON.parse(raw) as { text?: { format?: { name?: string } } })
+            : {};
+          if (parsed.text?.format?.name === PROPOSE_NAME)
+            return answerResponse(hotpotTask.baselinePrompt, "fragment");
+          return answerResponse("Paris");
+        },
+      },
+      {
+        pool: Array.from({ length: 19 }, (_, index) => row(`pool-${index}`, "Paris", false)),
+        heldOut: Array.from({ length: sizes.heldOut }, (_, index) => row(`held-${index}`, "Paris", false)),
+      },
+    );
+    return { report, fetches };
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+function ifRow(id: string): IfExample {
+  return {
+    id,
+    baselinePass: false,
+    prompt: `Fixture ${id}`,
+    instructionIdList: ["keywords:existence"],
+    kwargs: [{ keywords: ["quartz"] }],
+  };
+}
+
+function policyResponse(code: "cyber_policy" | "content_filter"): Response {
+  return jsonResponse(400, {
+    error: {
+      message: `The prompt was ${PROMPT}. key ${KEY}.`,
+      type: code === "cyber_policy" ? "invalid_request" : "invalid_request_error",
+      code,
+      ...(code === "content_filter"
+        ? {
+            innererror: {
+              code: "ResponsibleAIPolicyViolation",
+              content_filter_result: { hate: { filtered: true, severity: "high" } },
+            },
+          }
+        : {}),
+    },
+  });
 }
 
 function contentFilterResponse(): Response {

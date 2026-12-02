@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { capturePayload, type CapturePolicy } from "./privacy.js";
+import { capturePayload, redactCapture, type CapturePolicy } from "./privacy.js";
 import type {
   AiExecution,
   ArtifactVersions,
@@ -142,10 +142,62 @@ function streamOutput(index: number) {
     index,
     content: "",
     refusal: "",
+    reasoning: "",
+    other: "",
+    parts: new Map<number, { content: string; refusal: string; reasoning: string; other: string }>(),
     toolCalls: new Map<number, { index: number; id?: string; name?: string; arguments: string }>(),
     id: undefined as string | undefined,
     finishReason: undefined as string | undefined,
   };
+}
+
+type StreamRow = ReturnType<typeof streamOutput>;
+
+function numericIndex(value: JsonValue | undefined): number {
+  return typeof value === "number" ? value : 0;
+}
+
+const RESPONSE_TEXT: Record<string, "content" | "refusal" | "reasoning" | "other"> = {
+  "response.output_text.delta": "content",
+  "response.refusal.delta": "refusal",
+  "response.reasoning_text.delta": "reasoning",
+  "response.reasoning_summary_text.delta": "reasoning",
+};
+
+const RESPONSE_ARGUMENTS = new Set([
+  "response.function_call_arguments.delta",
+  "response.mcp_call_arguments.delta",
+]);
+
+function responsePart(row: StreamRow, index: number) {
+  let part = row.parts.get(index);
+  if (!part) {
+    part = { content: "", refusal: "", reasoning: "", other: "" };
+    row.parts.set(index, part);
+  }
+  return part;
+}
+
+function joinedField(row: StreamRow, field: "content" | "refusal" | "reasoning" | "other"): string {
+  if (row.parts.size === 0) return row[field];
+  return [...row.parts.entries()]
+    .sort((left, right) => left[0] - right[0])
+    .map(([, part]) => part[field])
+    .filter((text) => text.length > 0)
+    .join("\n");
+}
+
+/** JSON arguments get the same key redaction as an object payload. */
+function redactArguments(raw: string): JsonValue {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return raw;
+  try {
+    const parsed = JSON.parse(trimmed) as JsonValue;
+    if (!parsed || typeof parsed !== "object") return raw;
+    return redactCapture(parsed);
+  } catch {
+    return raw;
+  }
 }
 
 /** Redacted streams keep assembled text, not the raw deltas. */
@@ -173,15 +225,16 @@ function assembleStream(events: readonly JsonValue[]): JsonValue {
     if (!record) continue;
     if (recordOf(record.usage)) usage = record.usage;
     const type = typeof record.type === "string" ? record.type : "";
-    if (type.endsWith(".delta") && typeof record.delta === "string") {
-      const index = typeof record.output_index === "number" ? record.output_index : 0;
-      const row = ensure(index);
-      if (type.includes("function_call") || type.includes("tool_call")) {
-        const call = tool(row, 0);
+    if (type.startsWith("response.") && type.endsWith(".delta") && typeof record.delta === "string") {
+      const row = ensure(numericIndex(record.output_index));
+      if (RESPONSE_ARGUMENTS.has(type)) {
+        const call = tool(row, numericIndex(record.content_index));
         call.arguments += record.delta;
         if (typeof record.item_id === "string" && !call.id) call.id = record.item_id;
-      } else if (type.includes("refusal")) row.refusal += record.delta;
-      else row.content += record.delta;
+      } else {
+        const field = RESPONSE_TEXT[type] ?? "other";
+        responsePart(row, numericIndex(record.content_index))[field] += record.delta;
+      }
       continue;
     }
     const response = recordOf(record.response);
@@ -226,15 +279,21 @@ function assembleStream(events: readonly JsonValue[]): JsonValue {
       const stored: Record<string, JsonValue> = { index: row.index };
       if (row.id) stored.id = row.id;
       if (row.finishReason) stored.finishReason = row.finishReason;
-      stored.content = row.content;
-      if (row.refusal) stored.refusal = row.refusal;
+      const content = joinedField(row, "content");
+      const refusal = joinedField(row, "refusal");
+      const reasoning = joinedField(row, "reasoning");
+      const other = joinedField(row, "other");
+      stored.content = content;
+      if (refusal) stored.refusal = refusal;
+      if (reasoning) stored.reasoning = reasoning;
+      if (other) stored.other = other;
       const calls = [...row.toolCalls.values()]
         .sort((left, right) => left.index - right.index)
         .map((call) => {
           const storedCall: Record<string, JsonValue> = { index: call.index };
           if (call.id) storedCall.id = call.id;
           if (call.name) storedCall.name = call.name;
-          storedCall.arguments = call.arguments;
+          storedCall.arguments = redactArguments(call.arguments);
           return storedCall;
         });
       if (calls.length) stored.toolCalls = calls;
@@ -243,6 +302,83 @@ function assembleStream(events: readonly JsonValue[]): JsonValue {
   const stream: Record<string, JsonValue> = { outputs: list };
   if (usage) stream.usage = usage;
   return { stream };
+}
+
+function textOf(record: Record<string, JsonValue>): string {
+  if (typeof record.textDelta === "string") return record.textDelta;
+  if (typeof record.delta === "string") return record.delta;
+  if (typeof record.text === "string") return record.text;
+  return "";
+}
+
+/** AI SDK stream parts are not OpenAI events. */
+function assembleAiSdk(events: readonly JsonValue[]): JsonValue {
+  let content = "";
+  let reasoning = "";
+  let other = "";
+  const tools = new Map<string, { id?: string; name?: string; arguments: string }>();
+  const loose: { id?: string; name?: string; arguments: string }[] = [];
+  for (const event of events) {
+    const record = recordOf(event);
+    if (!record) continue;
+    const type = typeof record.type === "string" ? record.type : "";
+    const text = textOf(record);
+    if (type === "text-delta") {
+      content += text;
+      continue;
+    }
+    if (type === "reasoning-delta" || type === "reasoning") {
+      reasoning += text;
+      continue;
+    }
+    if (type === "tool-call" || type === "tool-input-delta" || type === "tool-call-delta") {
+      const id = typeof record.toolCallId === "string" ? record.toolCallId : undefined;
+      const name = typeof record.toolName === "string" ? record.toolName : undefined;
+      let call = id ? tools.get(id) : undefined;
+      if (!call) {
+        call = { arguments: "", ...(id ? { id } : {}), ...(name ? { name } : {}) };
+        if (id) tools.set(id, call);
+        else loose.push(call);
+      }
+      if (name && !call.name) call.name = name;
+      if (typeof record.input === "string") call.arguments += record.input;
+      else if (typeof record.args === "string") call.arguments += record.args;
+      else if (record.input && typeof record.input === "object")
+        call.arguments = JSON.stringify(record.input);
+      else if (record.args && typeof record.args === "object") call.arguments = JSON.stringify(record.args);
+      else if (text && type !== "tool-call") call.arguments += text;
+      continue;
+    }
+    if (text) other += text;
+  }
+  const stored: Record<string, JsonValue> = { index: 0, content };
+  if (reasoning) stored.reasoning = reasoning;
+  if (other) stored.other = other;
+  const calls = [...tools.values(), ...loose].map((call) => {
+    const storedCall: Record<string, JsonValue> = {};
+    if (call.id) storedCall.id = call.id;
+    if (call.name) storedCall.name = call.name;
+    storedCall.arguments = redactArguments(call.arguments);
+    return storedCall;
+  });
+  if (calls.length) stored.toolCalls = calls;
+  return { stream: { outputs: [stored] } };
+}
+
+function omitPartial(value: JsonValue): JsonValue {
+  const stream = recordOf(recordOf(value)?.stream);
+  const outputs = Array.isArray(stream?.outputs) ? stream.outputs : [];
+  const kept = outputs.map((item) => {
+    const row = recordOf(item);
+    const stored: Record<string, JsonValue> = {};
+    if (row && typeof row.index === "number") stored.index = row.index;
+    if (row && typeof row.id === "string") stored.id = row.id;
+    if (row && typeof row.finishReason === "string") stored.finishReason = row.finishReason;
+    return stored;
+  });
+  const next: Record<string, JsonValue> = { outputs: kept, truncated: true };
+  if (stream && stream.usage) next.usage = stream.usage;
+  return { stream: next };
 }
 
 export class CaptureSession {
@@ -306,9 +442,25 @@ export class CaptureSession {
     return session;
   }
 
-  private streamedValue(): JsonValue {
-    if (this.options.capture?.mode === "redacted") return assembleStream(this.events);
-    return { events: this.events };
+  private integrationName(): string {
+    const identity = recordOf(this.execution.metadata.loopiterCapture);
+    const integration = identity?.integration;
+    return typeof integration === "string" ? integration : "";
+  }
+
+  private streamedValue(status: CaptureStatus): JsonValue {
+    if (this.options.capture?.mode !== "redacted") return { events: this.events };
+    const integration = this.integrationName();
+    const assembled = integration.startsWith("openai.")
+      ? assembleStream(this.events)
+      : integration === "ai-sdk"
+        ? assembleAiSdk(this.events)
+        : { events: this.events };
+    if (status !== "completed" && status !== "incomplete" && integration.startsWith("openai."))
+      return omitPartial(assembled);
+    if (status !== "completed" && status !== "incomplete" && integration === "ai-sdk")
+      return omitPartial(assembled);
+    return assembled;
   }
 
   append(event: unknown): void {
@@ -329,7 +481,7 @@ export class CaptureSession {
   async finish(status: CaptureStatus, output?: unknown): Promise<void> {
     if (this.finalization) return this.finalization;
     let value =
-      this.options.capture?.mode === "metadata-only" ? null : output === undefined ? this.streamedValue() : captureJson(output);
+      this.options.capture?.mode === "metadata-only" ? null : output === undefined ? this.streamedValue(status) : captureJson(output);
     if (this.options.capture) {
       const captured = capturePayload(value, this.options.capture);
       this.truncated ||= captured.truncated;

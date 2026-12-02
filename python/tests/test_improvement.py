@@ -2,8 +2,12 @@ import asyncio
 import json
 import os
 import re
+import subprocess
+import sys
+import tempfile
 import time
 import unittest
+from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -19,13 +23,17 @@ from loopiter import (
     InMemoryStore,
     LoopiterError,
     assign_cohort,
+    served_answer_id,
 )
+from loopiter._validation import fail
+from loopiter.feedback import feedback_cursor_id, target_scope
 from loopiter.improvement import failure_detail_text
 from loopiter.improvement_evidence import (
     compare,
     minimum_certifiable_audit_units,
     prepare_dataset,
     validate_change,
+    validate_policy,
 )
 
 
@@ -44,6 +52,10 @@ def snake(value):
 
 
 FIXTURES = snake(json.loads((Path(__file__).parent / "fixtures/autonomy.json").read_text()))
+
+
+def _status_cli(args, **kwargs):
+    return subprocess.run(args, **kwargs)
 
 
 def dataset():
@@ -145,6 +157,546 @@ class ImprovementTests(unittest.IsolatedAsyncioTestCase):
             workflows=[self.workflow],
             **{"mode": "autonomous", "self_improving": True, **options},
         )
+
+    async def test_immediate_confidence_stops_below_the_point_estimate_margin(self):
+        self.setup_workflow({"name": "margin-validation", "scores": [1], "errors": 0})
+        self.workflow.policy["objective"] = {
+            **self.workflow.policy["objective"],
+            "acceptance": "confidence",
+            "minimum_effect": 0,
+            "minimum_improvement": 0.5,
+            "confidence": 0.9,
+            "bootstrap_samples": 200,
+            "bootstrap_seed": 17,
+        }
+
+        async def validation_scores(input_, _context):
+            return {
+                "cases": [
+                    {"id": row["id"], "baseline": 0, "candidate": 1 if index < 8 else 0}
+                    for index, row in enumerate(input_["examples"])
+                ],
+                "metrics": {"errors": 0},
+                "estimated_serving_cost": 1,
+            }
+
+        self.workflow = replace(self.workflow, evaluate=validation_scores)
+        rejected = await self.controller().tick("classification")
+        for _ in range(8):
+            if rejected["reason"] == "below_minimum_improvement":
+                break
+            rejected = await self.controller().tick("classification")
+        self.assertEqual(rejected["state"], "no_improvement")
+        self.assertEqual(rejected["reason"], "below_minimum_improvement")
+        self.assertEqual(self.registry.calls, 0)
+
+        self.setup_workflow({"name": "margin-audit", "scores": [1], "errors": 0})
+        self.workflow.policy["objective"] = {
+            **self.workflow.policy["objective"],
+            "acceptance": "confidence",
+            "minimum_effect": 0,
+            "minimum_improvement": 0.5,
+            "confidence": 0.9,
+            "bootstrap_samples": 200,
+            "bootstrap_seed": 17,
+        }
+
+        async def audit_scores(input_, _context):
+            wins = input_["partition"] != "audit"
+            return {
+                "cases": [
+                    {
+                        "id": row["id"],
+                        "baseline": 0,
+                        "candidate": 1 if wins or index < 8 else 0,
+                    }
+                    for index, row in enumerate(input_["examples"])
+                ],
+                "metrics": {"errors": 0},
+                "estimated_serving_cost": 1,
+            }
+
+        self.workflow = replace(self.workflow, evaluate=audit_scores)
+        held = await self.controller().tick("classification")
+        for _ in range(10):
+            if held["reason"] == "below_minimum_improvement":
+                break
+            held = await self.controller().tick("classification")
+        self.assertEqual(held["state"], "no_improvement")
+        self.assertEqual(held["reason"], "below_minimum_improvement")
+        self.assertEqual(self.registry.calls, 0)
+
+    async def test_reviewed_rollback_keeps_the_cause_that_started_it(self):
+        self.setup_workflow(
+            {"name": "regression", "scores": [1], "errors": 0, "production_errors": 1}
+        )
+        result = await self.controller().tick("classification")
+        for _ in range(8):
+            if result["state"] == "rolling_back":
+                break
+            if result["state"] == "observing":
+                self.now += timedelta(hours=2)
+            result = await self.controller().tick("classification")
+        self.assertEqual(result["state"], "rolling_back", result)
+        self.assertEqual(result["reason"], "production_guardrail_failed")
+        run = await self.controller().get_run(result["run_id"])
+        await self.loop.rollback_candidate(run["data"]["selected_id"], self.registry)
+        recovered = await self.controller().tick("classification")
+        self.assertEqual(recovered["state"], "rolled_back")
+        self.assertEqual(recovered["reason"], "reviewed_rollback_confirmed")
+        self.assertEqual(recovered["cause"], "error_rate")
+
+    async def test_confidence_waits_instead_of_burning_a_short_sample(self):
+        self.setup_workflow({"name": "sparse", "scores": [1], "errors": 0})
+        objective = {
+            **self.workflow.policy["objective"],
+            "acceptance": "confidence",
+            "minimum_effect": 0,
+            "confidence": 0.9,
+            "bootstrap_samples": 200,
+            "bootstrap_seed": 17,
+        }
+        self.workflow.policy["objective"] = objective
+
+        async def evaluate(input_, _context):
+            return {
+                "cases": [
+                    {
+                        "id": row["id"],
+                        "baseline": 0,
+                        "candidate": 1 if input_["partition"] == "validation" and index < 2 else 0,
+                    }
+                    for index, row in enumerate(input_["examples"])
+                ],
+                "metrics": {"errors": 0},
+                "estimated_serving_cost": 1,
+            }
+
+        self.workflow = replace(self.workflow, evaluate=evaluate)
+        result = await self.controller().tick("classification")
+        for _ in range(6):
+            if result["reason"] == "insufficient_decisive":
+                break
+            result = await self.controller().tick("classification")
+        self.assertEqual(result["state"], "waiting_for_evidence")
+        self.assertEqual(result["reason"], "insufficient_decisive")
+        self.assertEqual(self.registry.calls, 0)
+        run = await self.controller().get_run(result["run_id"])
+        self.assertEqual(run["data"]["acceptance"]["decisive"], 2)
+        self.assertEqual(run["data"]["acceptance"]["required"], 5)
+        self.assertIsNone(run["data"]["acceptance"]["lower"])
+        for candidate_id in run["data"]["candidate_ids"]:
+            candidate = await self.loop.get_candidate(candidate_id)
+            self.assertEqual(candidate["status"], "proposed")
+        again = await self.controller().tick("classification")
+        self.assertEqual(again["reason"], "unchanged_evidence")
+        self.assertEqual(again["state"], "waiting_for_evidence")
+        coordination = (await self.loop.list("coordination", limit=100))["items"]
+        lock = next(row for row in coordination if row["id"].startswith("target:"))
+        self.assertEqual(lock["data"].get("consecutive_failures", 0), 0)
+        self.assertIsNone(lock["data"].get("active_run"))
+
+        self.setup_workflow({"name": "loss", "scores": [0], "errors": 0})
+        self.workflow.policy["objective"] = {
+            **self.workflow.policy["objective"],
+            "acceptance": "confidence",
+            "minimum_effect": 0,
+            "confidence": 0.9,
+            "bootstrap_samples": 200,
+            "bootstrap_seed": 17,
+        }
+
+        async def losing(input_, _context):
+            return {
+                "cases": [
+                    {"id": row["id"], "baseline": 1, "candidate": 0} for row in input_["examples"]
+                ],
+                "metrics": {"errors": 0},
+                "estimated_serving_cost": 1,
+            }
+
+        self.workflow = replace(self.workflow, evaluate=losing)
+        rejected = await self.controller().tick("classification")
+        for _ in range(6):
+            if rejected["reason"] == "validation_failed":
+                break
+            rejected = await self.controller().tick("classification")
+        self.assertEqual(rejected["state"], "no_improvement")
+        self.assertEqual(rejected["reason"], "validation_failed")
+        loss_lock = next(
+            row
+            for row in (await self.loop.list("coordination", limit=100))["items"]
+            if row["id"].startswith("target:")
+        )
+        self.assertEqual(loss_lock["data"].get("consecutive_failures"), 1)
+
+        self.setup_workflow({"name": "audit-short", "scores": [1], "errors": 0})
+        self.workflow.policy["objective"] = {
+            **self.workflow.policy["objective"],
+            "acceptance": "confidence",
+            "minimum_effect": 0,
+            "confidence": 0.9,
+            "bootstrap_samples": 200,
+            "bootstrap_seed": 17,
+        }
+
+        async def audit_short(input_, _context):
+            return {
+                "cases": [
+                    {
+                        "id": row["id"],
+                        "baseline": 0,
+                        "candidate": 1 if input_["partition"] != "audit" or index < 2 else 0,
+                    }
+                    for index, row in enumerate(input_["examples"])
+                ],
+                "metrics": {"errors": 0},
+                "estimated_serving_cost": 1,
+            }
+
+        self.workflow = replace(self.workflow, evaluate=audit_short)
+        held = await self.controller().tick("classification")
+        for _ in range(8):
+            if held["reason"] == "insufficient_decisive":
+                break
+            held = await self.controller().tick("classification")
+        self.assertEqual(held["state"], "waiting_for_evidence")
+        self.assertEqual(held["reason"], "insufficient_decisive")
+        self.assertEqual(self.registry.calls, 0)
+        audited = await self.controller().get_run(held["run_id"])
+        self.assertEqual(audited["data"]["acceptance"]["split"], "audit")
+        self.assertEqual(audited["data"]["acceptance"]["decisive"], 2)
+        candidate = await self.loop.get_candidate(audited["data"]["selected_id"])
+        evaluation = candidate["evaluations"][-1]
+        self.assertEqual(candidate["status"], "evaluated")
+        self.assertIs(evaluation["passed"], False)
+        self.assertEqual(evaluation["outcome"], "insufficient")
+        self.assertEqual(evaluation["reason"], "insufficient_decisive")
+        self.assertIn("2 of 5", evaluation["notes"])
+        self.assertIn("not a rejection", evaluation["notes"])
+        self.assertEqual(evaluation["metrics"]["decisive_items"], 2)
+        self.assertEqual(evaluation["metrics"]["required_decisive"], 5)
+
+    def test_confidence_policy_floor(self):
+        base = deepcopy(FIXTURES["policy"])
+        base["objective"] = {**base["objective"], "acceptance": "confidence", "minimum_effect": 0}
+        validate_policy(base)
+        short = deepcopy(base)
+        short["minimum_validation_units"] = 4
+        with self.assertRaises(LoopiterError) as caught:
+            validate_policy(short)
+        self.assertEqual(caught.exception.code, "invalid_policy")
+        above = deepcopy(base)
+        above["objective"] = {**above["objective"], "minimum_validation_decisive": 100}
+        with self.assertRaises(LoopiterError) as exceeded:
+            validate_policy(above)
+        self.assertEqual(exceeded.exception.code, "invalid_policy")
+        zero = deepcopy(base)
+        zero["objective"] = {**zero["objective"], "minimum_audit_decisive": 0}
+        with self.assertRaises(LoopiterError) as invalid:
+            validate_policy(zero)
+        self.assertEqual(invalid.exception.code, "invalid_input")
+        under = deepcopy(base)
+        under["objective"] = {**under["objective"], "minimum_validation_decisive": 4}
+        with self.assertRaises(LoopiterError) as under_floor:
+            validate_policy(under)
+        self.assertEqual(under_floor.exception.code, "invalid_policy")
+        audit_under = deepcopy(base)
+        audit_under["objective"] = {**audit_under["objective"], "minimum_audit_decisive": 4}
+        with self.assertRaises(LoopiterError) as audit_floor:
+            validate_policy(audit_under)
+        self.assertEqual(audit_floor.exception.code, "invalid_policy")
+        at_floor = deepcopy(base)
+        at_floor["objective"] = {
+            **at_floor["objective"],
+            "minimum_validation_decisive": 5,
+            "minimum_audit_decisive": 5,
+        }
+        validate_policy(at_floor)
+        fixed = deepcopy(FIXTURES["policy"])
+        fixed["objective"] = {**fixed["objective"], "minimum_validation_decisive": 5}
+        with self.assertRaises(LoopiterError) as fixed_error:
+            validate_policy(fixed)
+        self.assertEqual(fixed_error.exception.code, "invalid_policy")
+        noise = deepcopy(base)
+        noise["objective"] = {
+            **noise["objective"],
+            "noise_floor": {"validation": True, "audit": False},
+        }
+        validate_policy(noise)
+        fixed_noise = deepcopy(FIXTURES["policy"])
+        fixed_noise["objective"] = {**fixed_noise["objective"], "noise_floor": {"audit": True}}
+        with self.assertRaises(LoopiterError) as noise_error:
+            validate_policy(fixed_noise)
+        self.assertEqual(noise_error.exception.code, "invalid_policy")
+        bad_flag = deepcopy(base)
+        bad_flag["objective"] = {**bad_flag["objective"], "noise_floor": {"validation": "yes"}}
+        with self.assertRaises(LoopiterError) as flag_error:
+            validate_policy(bad_flag)
+        self.assertEqual(flag_error.exception.code, "invalid_policy")
+        validate_policy(deepcopy(FIXTURES["policy"]))
+        kept = deepcopy(base)
+        kept["objective"] = {**kept["objective"], "retention": {"margin": 0.02}}
+        validate_policy(kept)
+        with_confidence = deepcopy(base)
+        with_confidence["objective"] = {
+            **with_confidence["objective"],
+            "retention": {"margin": 0, "confidence": 0.8},
+        }
+        validate_policy(with_confidence)
+        fixed_retention = deepcopy(FIXTURES["policy"])
+        fixed_retention["objective"] = {
+            **fixed_retention["objective"],
+            "retention": {"margin": 0.02},
+        }
+        with self.assertRaises(LoopiterError) as retention_error:
+            validate_policy(fixed_retention)
+        self.assertEqual(retention_error.exception.code, "invalid_policy")
+        missing = deepcopy(base)
+        missing["objective"] = {**missing["objective"], "retention": {}}
+        with self.assertRaises(LoopiterError):
+            validate_policy(missing)
+        negative = deepcopy(base)
+        negative["objective"] = {**negative["objective"], "retention": {"margin": -0.01}}
+        with self.assertRaises(LoopiterError) as negative_error:
+            validate_policy(negative)
+        self.assertEqual(negative_error.exception.code, "invalid_input")
+        bad_confidence = deepcopy(base)
+        bad_confidence["objective"] = {
+            **bad_confidence["objective"],
+            "retention": {"margin": 0.1, "confidence": 1},
+        }
+        with self.assertRaises(LoopiterError) as confidence_error:
+            validate_policy(bad_confidence)
+        self.assertEqual(confidence_error.exception.code, "invalid_policy")
+        extra_retention = deepcopy(base)
+        extra_retention["objective"] = {
+            **extra_retention["objective"],
+            "retention": {"margin": 0.1, "samples": 10},
+        }
+        with self.assertRaises(LoopiterError):
+            validate_policy(extra_retention)
+
+    async def _finish(self, controller):
+        result = await controller.tick("classification")
+        for _ in range(10):
+            if result["state"] in (
+                "completed",
+                "no_improvement",
+                "rolled_back",
+                "waiting_for_evidence",
+            ):
+                return result
+            if result["state"] == "observing":
+                self.now += timedelta(hours=2)
+            result = await controller.tick("classification")
+        return result
+
+    async def _ledger(self):
+        page = await self.loop.list("coordination", limit=1000)
+        target = next(row for row in page["items"] if str(row["id"]).startswith("target:"))
+        return target["data"].get("retention") or {"best_ever": None, "decisions": []}
+
+    def _ready(self, scores, margin, production_errors=0):
+        self.setup_workflow(
+            {
+                "name": "accepted",
+                "scores": scores,
+                "errors": 0,
+                "production_errors": production_errors,
+            }
+        )
+        self.workflow.policy["objective"] = {
+            **self.workflow.policy["objective"],
+            "acceptance": "confidence",
+            "minimum_effect": 0,
+            "confidence": 0.9,
+            "bootstrap_samples": 200,
+            "bootstrap_seed": 17,
+            "retention": {"margin": margin},
+        }
+        self.workflow.policy["daily"] = {"model_requests": 20, "tokens": 5000, "deployments": 5}
+
+    async def _seed_best(self, score, count=50):
+        from loopiter._validation import fingerprint
+
+        now = self.now.isoformat().replace("+00:00", "Z")
+        key = "target:" + fingerprint(self.workflow.policy["target"])
+        items = [{"id": f"customer-audit-{index}", "score": score} for index in range(count)]
+        async with self.loop.store.transaction(self.loop.namespace) as tx:
+            await tx.insert(
+                "coordination",
+                {
+                    "id": key,
+                    "namespace": self.loop.namespace,
+                    "revision": 1,
+                    "created_at": now,
+                    "updated_at": now,
+                    "format": 1,
+                    "data": {
+                        "retention": {
+                            "best_ever": {"id": "seeded", "score": score, "items": items},
+                            "decisions": [],
+                        }
+                    },
+                },
+            )
+
+    async def test_retention_blocks_regression_and_survives_rollback(self):
+        self._ready([0.5], 0.05)
+        controller = self.controller()
+        first = await self._finish(controller)
+        self.assertEqual(first["state"], "completed", first)
+        self.assertEqual(self.registry.calls, 1)
+        opened = await controller.get_run(first["run_id"])
+        self.assertEqual(opened["data"]["retention"]["outcome"], "not_measured")
+        self.assertIsNone(opened["data"]["retention"]["best_ever_id"])
+        self.assertIsNone(opened["data"]["retention"]["lower"])
+        self.assertIsNone(opened["data"]["retention"]["margin"])
+        self.assertIsNone(opened["data"]["retention"]["items"])
+        ledger = await self._ledger()
+        self.assertEqual(ledger["best_ever"]["score"], 0.5)
+        self.assertEqual(ledger["best_ever"]["id"], opened["data"]["selected_id"])
+        self.assertIsNone(ledger["decisions"][-1]["items"])
+
+        self._ready([0.2], 0.05)
+        await self._seed_best(1)
+        regressed = await self._finish(self.controller())
+        self.assertEqual(regressed["state"], "no_improvement", regressed)
+        self.assertEqual(regressed["reason"], "retention_regression")
+        self.assertEqual(self.registry.calls, 0)
+        ledger = await self._ledger()
+        self.assertEqual(ledger["best_ever"]["id"], "seeded")
+        self.assertEqual(ledger["best_ever"]["score"], 1)
+        self.assertEqual(ledger["decisions"][-1]["outcome"], "retention_regression")
+        self.assertLess(ledger["decisions"][-1]["lower"], -0.05)
+
+        self._ready([0.5], 0.5)
+        await self._seed_best(0.75)
+        within = await self._finish(self.controller())
+        self.assertEqual(within["state"], "completed", within)
+        self.assertEqual(self.registry.calls, 1)
+        ledger = await self._ledger()
+        self.assertEqual(ledger["best_ever"]["id"], "seeded")
+        self.assertEqual(ledger["best_ever"]["score"], 0.75)
+        self.assertEqual(ledger["decisions"][-1]["outcome"], "pass")
+
+        self._ready([1], 0.05, 0.5)
+        await self._seed_best(0.5)
+        controller = self.controller()
+        rising = await controller.tick("classification")
+        for _ in range(8):
+            if rising["state"] in ("observing", "rolling_back"):
+                break
+            rising = await controller.tick("classification")
+        self.assertEqual(rising["state"], "observing", rising)
+        promoted = await controller.get_run(rising["run_id"])
+        ledger = await self._ledger()
+        self.assertEqual(ledger["best_ever"]["id"], "seeded")
+        self.assertEqual(ledger["best_ever"]["score"], 0.5)
+        self.assertNotEqual(ledger["best_ever"]["id"], promoted["data"]["selected_id"])
+        self.now += timedelta(hours=2)
+        rolled = await controller.tick("classification")
+        for _ in range(4):
+            if rolled["state"] == "rolled_back":
+                break
+            rolled = await controller.tick("classification")
+        self.assertEqual(rolled["state"], "rolled_back", rolled)
+        self.assertEqual(rolled["reason"], "previous_version_restored")
+        self.assertEqual(rolled["cause"], "error_rate")
+        after = await self._ledger()
+        self.assertEqual(after["best_ever"]["id"], "seeded")
+        self.assertEqual(after["best_ever"]["score"], 0.5)
+        self.assertNotEqual(after["best_ever"]["id"], promoted["data"]["selected_id"])
+
+        self._ready([0.4], 0.05)
+        await self._seed_best(1, 2)
+        held = await self._finish(self.controller())
+        self.assertEqual(held["state"], "waiting_for_evidence", held)
+        self.assertEqual(held["reason"], "insufficient_decisive")
+        self.assertEqual(self.registry.calls, 0)
+        held_run = await self.controller().get_run(held["run_id"])
+        self.assertEqual(held_run["data"]["retention"]["outcome"], "insufficient")
+        self.assertIsNone(held_run["data"]["retention"]["lower"])
+        self.assertEqual(held_run["data"]["retention"]["items"], 2)
+        held_ledger = await self._ledger()
+        self.assertEqual(held_ledger["best_ever"]["id"], "seeded")
+        self.assertEqual(held_ledger["best_ever"]["score"], 1)
+
+        self._ready([1], 0.05)
+        finished = await self._finish(self.controller())
+        self.assertEqual(finished["state"], "completed", finished)
+        opened = await self.controller().get_run(finished["run_id"])
+        document = {
+            "version": 3,
+            "namespaces": {self.loop.namespace: self.loop.store._state[self.loop.namespace]},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = Path(directory) / "state.json"
+            state_path.write_text(json.dumps(document), encoding="utf-8")
+            shown = _status_cli(
+                [
+                    sys.executable,
+                    "-m",
+                    "loopiter",
+                    "retention",
+                    "status",
+                    "--file",
+                    str(state_path),
+                    "--namespace",
+                    self.loop.namespace,
+                    "--json",
+                ],
+                cwd=directory,
+                env={**os.environ, "PYTHONPATH": str(Path(__file__).parents[1] / "src")},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(shown.returncode, 0, shown.stderr)
+            parsed = json.loads(shown.stdout)
+            self.assertEqual(parsed["targets"][0]["bestEver"]["id"], opened["data"]["selected_id"])
+            self.assertEqual(parsed["targets"][0]["bestEver"]["score"], 1)
+
+    async def test_invalid_best_ever_fails_closed(self):
+        from loopiter._validation import fingerprint
+
+        self._ready([1], 0.05)
+        now = self.now.isoformat().replace("+00:00", "Z")
+        key = "target:" + fingerprint(self.workflow.policy["target"])
+        async with self.loop.store.transaction(self.loop.namespace) as tx:
+            await tx.insert(
+                "coordination",
+                {
+                    "id": key,
+                    "namespace": self.loop.namespace,
+                    "revision": 1,
+                    "created_at": now,
+                    "updated_at": now,
+                    "format": 1,
+                    "data": {
+                        "retention": {
+                            "best_ever": {
+                                "id": "bad",
+                                "score": 1,
+                                "items": [
+                                    {"id": "customer-audit-0", "score": 1},
+                                    {"id": "customer-audit-0", "score": 1},
+                                ],
+                            },
+                            "decisions": [],
+                        }
+                    },
+                },
+            )
+        result = await self.controller().tick("classification")
+        for _ in range(8):
+            if result["reason"] == "invalid_retention":
+                break
+            result = await self.controller().tick("classification")
+        self.assertEqual(result["reason"], "invalid_retention", result)
+        self.assertIn("Duplicate retention best-ever item id", result.get("detail") or "")
+        self.assertEqual(self.registry.calls, 0)
 
     async def test_shared_behavioral_fixtures(self):
         for scenario in FIXTURES["scenarios"]:
@@ -251,6 +803,131 @@ class ImprovementTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["data"]["mode"], "autonomous")
         self.assertIs(row["data"]["self_improving"], True)
 
+    async def test_promoted_run_consumes_seen_feedback_and_rollback_rewinds(self):
+        self.setup_workflow(FIXTURES["scenarios"][0])
+        target = self.workflow.policy["target"]
+        scope = target_scope(target)
+        answer_id = served_answer_id({"namespace": "test", "answer": "billing"})
+        saved = await self.loop.record_feedback(
+            answerId=answer_id, target=target, rating={"kind": "thumbs", "value": "up"}
+        )
+        result = await self.controller().tick("classification")
+        later = await self.loop.record_feedback(
+            answerId=answer_id, target=target, edit="after the run started"
+        )
+        for _ in range(8):
+            if result["state"] in ("completed", "no_improvement", "rolled_back"):
+                break
+            if result["state"] == "observing":
+                self.now += timedelta(hours=2)
+            result = await self.controller().tick("classification")
+        self.assertEqual(result["state"], "completed")
+        async with self.loop.store.transaction("test") as tx:
+            cursor = await tx.get("coordination", feedback_cursor_id(scope))
+        self.assertEqual(cursor["data"]["position"], saved["id"])
+        self.assertNotEqual(cursor["data"]["position"], later["id"])
+        self.assertEqual(cursor["data"]["promotion_id"], result["run_id"])
+        run = await self.controller().get_run(result["run_id"])
+        await self.loop.rollback_candidate(run["data"]["selected_id"], self.registry)
+        async with self.loop.store.transaction("test") as tx:
+            rewound = await tx.get("coordination", feedback_cursor_id(scope))
+        self.assertIsNone(rewound["data"]["position"])
+        self.assertIsNone(rewound["data"]["promotion_id"])
+
+        self.setup_workflow(FIXTURES["scenarios"][0])
+        self.workflow.policy["caps"] = {"runs_per_day": 0, "monthly_budget": 1, "call_cost": 1}
+        calls = {"n": 0}
+
+        async def propose(*_):
+            calls["n"] += 1
+            return [{"score": 1}]
+
+        self.workflow = replace(self.workflow, propose=propose)
+        idle = await self.controller().tick("classification")
+        self.assertEqual(idle["reason"], "daily_run_cap")
+        self.assertEqual(calls["n"], 0)
+        self.assertIsNone(idle["run_id"])
+
+        self.setup_workflow(FIXTURES["scenarios"][0])
+        self.workflow.policy["caps"] = {"monthly_budget": 0, "call_cost": 1}
+        self.assertEqual((await self.controller().tick("classification"))["reason"], "budget_cap")
+
+        self.setup_workflow(FIXTURES["scenarios"][0])
+        self.workflow.policy["caps"] = {"runs_per_day": 0, "monthly_budget": 0, "call_cost": 1}
+        watching = ImprovementController(
+            self.loop, workflows=[self.workflow], mode="observe", self_improving=True
+        )
+        self.assertEqual((await watching.tick("classification"))["reason"], "observation_only")
+
+        self.setup_workflow(FIXTURES["scenarios"][0])
+        self.workflow.policy["caps"] = {"monthly_budget": 10, "call_cost": 1}
+        proposed = {"n": 0}
+
+        async def counting(*_):
+            proposed["n"] += 1
+            return [{"score": 1}]
+
+        self.workflow = replace(self.workflow, propose=counting)
+        original = self.loop.store.transaction
+
+        @asynccontextmanager
+        async def transaction(namespace):
+            async with original(namespace) as tx:
+                insert, replace_row = tx.insert, tx.replace
+
+                async def wrapped_insert(collection, row):
+                    if collection == "coordination" and str(row["id"]).startswith("cap-"):
+                        fail("conflict", "injected")
+                    return await insert(collection, row)
+
+                async def wrapped_replace(collection, row, expected):
+                    if collection == "coordination" and str(row["id"]).startswith("cap-"):
+                        fail("conflict", "injected")
+                    return await replace_row(collection, row, expected)
+
+                tx.insert = wrapped_insert
+                tx.replace = wrapped_replace
+                yield tx
+
+        self.loop.store.transaction = transaction
+        paused = await self.controller().tick("classification")
+        self.assertEqual(paused["reason"], "cap_conflict")
+        self.assertNotEqual(paused["state"], "failed")
+        self.assertEqual(proposed["n"], 0)
+        async with self.loop.store.transaction("test") as tx:
+            spent = await tx.get(
+                "coordination",
+                "cap-spend:" + target_scope(self.workflow.policy["target"]) + ":2026-02",
+            )
+        self.assertIsNone(spent)
+
+        self.setup_workflow(FIXTURES["scenarios"][0])
+        self.workflow.policy["caps"] = {"monthly_budget": 10, "call_cost": 1}
+        blocked = {"n": 0}
+
+        async def blocked_propose(*_):
+            blocked["n"] += 1
+            return [{"score": 1}]
+
+        self.workflow = replace(self.workflow, propose=blocked_propose)
+        async with self.loop.store.transaction("test") as tx:
+            await tx.insert(
+                "coordination",
+                {
+                    "id": "cap-spend:" + target_scope(self.workflow.policy["target"]) + ":2026-02",
+                    "namespace": "test",
+                    "revision": 1,
+                    "created_at": "2026-02-01T00:00:00.000Z",
+                    "updated_at": "2026-02-01T00:00:00.000Z",
+                    "format": 1,
+                    "data": {"amount": "999"},
+                },
+            )
+        stopped = await self.controller().tick("classification")
+        self.assertEqual(stopped["reason"], "invalid_state")
+        self.assertEqual(blocked["n"], 0)
+        self.assertIsNone(stopped["run_id"])
+
     async def test_recommend_mode_stores_a_proposal_and_never_applies(self):
         self.setup_workflow(FIXTURES["scenarios"][0])
         controller = ImprovementController(self.loop, workflows=[self.workflow], mode="recommend")
@@ -280,6 +957,92 @@ class ImprovementTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["reason"], "self_improvement_disabled", mode)
             self.assertEqual(calls["n"], 0, mode)
             self.assertEqual(self.registry.calls, 0, mode)
+
+    async def test_opt_out_idles_autonomous_experiment_and_observe(self):
+        for mode in ("autonomous", "experiment", "observe"):
+            self.setup_workflow(FIXTURES["scenarios"][0])
+            calls = {"n": 0}
+
+            async def touch(*_args, _calls=calls):
+                _calls["n"] += 1
+                raise AssertionError("provider")
+
+            self.workflow = replace(self.workflow, artifact=touch, dataset=touch, propose=touch)
+            result = await ImprovementController(
+                self.loop, workflows=[self.workflow], mode=mode, self_improving=False
+            ).tick("classification")
+            self.assertEqual(result["state"], "paused", mode)
+            self.assertEqual(result["reason"], "self_improvement_disabled", mode)
+            self.assertEqual(calls["n"], 0, mode)
+            self.assertEqual(self.registry.calls, 0, mode)
+            self.assertEqual(self.proposals, 0, mode)
+
+    async def test_self_improving_on_follows_each_mode_gate(self):
+        self.setup_workflow(FIXTURES["scenarios"][0])
+        paused = self.controller(mode="autonomous", self_improving=True)
+        await paused.pause("classification", "operator pause")
+        held = await paused.tick("classification")
+        self.assertEqual(held["state"], "paused")
+        self.assertEqual(held["reason"], "workflow_paused")
+        self.assertEqual(self.proposals, 0)
+        self.assertEqual(self.registry.calls, 0)
+
+        self.setup_workflow(FIXTURES["scenarios"][0])
+        autonomous = self.controller(mode="autonomous", self_improving=True)
+        result = await autonomous.tick("classification")
+        for _ in range(8):
+            if result["state"] in (
+                "completed",
+                "no_improvement",
+                "rolled_back",
+                "waiting_for_evidence",
+            ):
+                break
+            if result["state"] == "observing":
+                self.now += timedelta(hours=2)
+            result = await autonomous.tick("classification")
+        self.assertEqual(result["state"], "completed")
+        self.assertEqual(self.registry.calls, 1)
+        self.assertGreater(self.proposals, 0)
+
+        self.setup_workflow(FIXTURES["scenarios"][0])
+        experiment = self.controller(mode="experiment", self_improving=True)
+        audited = await experiment.tick("classification")
+        for _ in range(8):
+            if audited["state"] == "completed":
+                break
+            audited = await experiment.tick("classification")
+        self.assertEqual(audited["state"], "completed")
+        self.assertEqual(audited["reason"], "experiment_only")
+        self.assertEqual(self.registry.calls, 0)
+        self.assertGreater(self.proposals, 0)
+
+        self.setup_workflow(FIXTURES["scenarios"][0])
+        reads = {"n": 0}
+        original = self.workflow.artifact
+
+        async def artifact(ctx, _reads=reads, _original=original):
+            _reads["n"] += 1
+            return await _original(ctx)
+
+        self.workflow = replace(self.workflow, artifact=artifact)
+        seen = await self.controller(mode="observe", self_improving=True).tick("classification")
+        self.assertEqual(seen["reason"], "observation_only")
+        self.assertEqual(seen["state"], "waiting_for_evidence")
+        self.assertGreater(reads["n"], 0)
+        self.assertEqual(self.proposals, 0)
+        self.assertEqual(self.registry.calls, 0)
+
+    def test_failure_detail_rules_match_node(self):
+        source = (Path(__file__).parents[2] / "src" / "failure-detail-rules.ts").read_text()
+        start = source.index("export default ") + len("export default ")
+        node = json.loads(source[start : source.rindex(" as const")])
+        python = json.loads(
+            (
+                Path(__file__).parents[1] / "src" / "loopiter" / "failure_detail_rules.json"
+            ).read_text()
+        )
+        self.assertEqual(node, python)
 
     async def test_null_mode_is_rejected_and_disable_env_fails_closed(self):
         from loopiter.improvement import improvement_work_disabled
@@ -548,6 +1311,62 @@ class ImprovementTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(
                         (await self.controller().tick("classification"))["state"], "rolled_back"
                     )
+
+    async def test_canary_observation_still_uses_the_lower_bound(self):
+        self.setup_workflow(FIXTURES["scenarios"][0])
+        self.workflow.policy["rollout"]["mode"] = "canary"
+        self.workflow.policy["objective"]["minimum_improvement"] = 0.05
+
+        class Rollout:
+            calls = 0
+
+            async def promote(inner, *_):
+                inner.calls += 1
+
+            async def inspect(inner, *_):
+                return "promoted"
+
+        rollout, observe = Rollout(), self.workflow.observe
+
+        async def blocked(i, c, observe=observe):
+            return {
+                **await observe(i, c),
+                "control_version": i["baseline"]["artifact_version"],
+                "assignment_hash": "stable-cohort-v1",
+                "control_unit_ids": [f"control-{n}" for n in range(10)],
+                "improvement_lower_bound": 0.04,
+            }
+
+        self.workflow = replace(self.workflow, rollout=rollout, observe=blocked)
+        await self.advance_to_observation()
+        self.now += timedelta(hours=2)
+        held = await self.controller().tick("classification")
+        self.assertEqual(held["reason"], "canary_not_superior")
+        self.assertEqual(held["state"], "observing")
+        self.assertEqual(rollout.calls, 0)
+
+        self.setup_workflow(FIXTURES["scenarios"][0])
+        self.workflow.policy["rollout"]["mode"] = "canary"
+        self.workflow.policy["objective"]["minimum_improvement"] = 0.05
+        cleared = Rollout()
+        observe = self.workflow.observe
+
+        async def passing(i, c, observe=observe):
+            return {
+                **await observe(i, c),
+                "control_version": i["baseline"]["artifact_version"],
+                "assignment_hash": "stable-cohort-v1",
+                "control_unit_ids": [f"control-{n}" for n in range(10)],
+                "improvement_lower_bound": 0.06,
+            }
+
+        self.workflow = replace(self.workflow, rollout=cleared, observe=passing)
+        await self.advance_to_observation()
+        self.now += timedelta(hours=2)
+        promoted = await self.controller().tick("classification")
+        self.assertEqual(promoted["state"], "completed")
+        self.assertEqual(promoted["reason"], "canary_promoted")
+        self.assertEqual(cleared.calls, 1)
 
     async def test_disable_setting_on_apply_paths(self):
         previous = os.environ.get("LOOPITER_DISABLE")

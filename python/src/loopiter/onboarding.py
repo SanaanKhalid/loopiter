@@ -16,6 +16,14 @@ from pathlib import Path
 
 from . import FeedbackLoop, ImprovementController
 from ._validation import fingerprint
+from .decision_explain import (
+    explain_decision_log,
+    format_explanation,
+    format_explanation_json,
+    format_retention_report,
+    format_retention_report_json,
+    retention_report_from_state,
+)
 from .improvement import improvement_work_disabled, warn_ambiguous_improvement_disable
 from .improvement_evidence import describe_audit_floor, minimum_certifiable_audit_units
 
@@ -541,6 +549,11 @@ async def run_self_hosted_worker(
 
 
 def main(argv=None):
+    raw = sys.argv[1:] if argv is None else list(argv)
+    if raw and raw[0] == "eval" and "--help" not in raw and "-h" not in raw:
+        from .eval_lock import run_eval_command
+
+        return run_eval_command(raw[1:])
     parser = argparse.ArgumentParser(
         description="Loopiter self-hosted SDK tools; no platform account required."
     )
@@ -586,8 +599,37 @@ def main(argv=None):
         action="store_true",
         help="Deprecated no-op. Same as --confirm-activation.",
     )
+    explain = commands.add_parser("explain")
+    explain.add_argument("path")
+    explain.add_argument("--json", action="store_true")
+    commands.add_parser(
+        "eval",
+        help="Lock an eval set, verify it, or check exact train/eval overlap.",
+    ).add_argument("args", nargs=argparse.REMAINDER)
+    retention = commands.add_parser("retention")
+    retention_commands = retention.add_subparsers(dest="retention_command", required=True)
+    retention_status = retention_commands.add_parser("status")
+    retention_status.add_argument("--file", required=True)
+    retention_status.add_argument("--namespace", required=True)
+    retention_status.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     try:
+        if args.command == "retention":
+            report = retention_report_from_state(
+                Path(args.file).read_text(encoding="utf-8"), args.namespace
+            )
+            sys.stdout.write(
+                format_retention_report_json(report)
+                if args.json
+                else format_retention_report(report)
+            )
+            return 0
+        if args.command == "explain":
+            explained = explain_decision_log(args.path)
+            sys.stdout.write(
+                format_explanation_json(explained) if args.json else format_explanation(explained)
+            )
+            return 0
         if args.command == "guide":
             print(read_agent_guide(), end="")
             return 0

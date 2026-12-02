@@ -19,19 +19,75 @@ from typing import Any
 from uuid import uuid4
 
 from . import _validation as v
+from .acceptance_gate import load_retention_ledger, next_best_ever, remember_retention_decision
 from .client import FeedbackLoop, _callback
+from .eval_lock import read_eval_lock, verify_eval_lock
+from .feedback import is_promotion, promote_feedback_cursor, read_feedback_head
 from .improvement_evidence import (
     compare,
     minimum_certifiable_audit_units,
     passes_gates,
     prepare_dataset,
+    promotion_retention,
     validate_change,
     validate_policy,
 )
 from .integrations.privacy import _redact_text
+from .run_caps import admit_model_call, cap_block
 
 TERMINAL = {"completed", "no_improvement", "failed", "timed_out", "rolled_back"}
+
+
+def rollback_cause(reason):
+    """The trigger that started a rollback. The terminal reason stays previous_version_restored."""
+    if reason == "observation_timeout":
+        return "watch_timeout"
+    if reason == "production_guardrail_failed":
+        return "error_rate"
+    if reason == "retention_regression":
+        return "regression"
+    return reason
+
+
 _DISABLE_OFF = {"0", "false", "no", "off"}
+
+
+def _eval_lock_splits(splits):
+    selected = ["validation", "audit"] if splits is None else splits
+    if (
+        type(selected) is not list
+        or not selected
+        or any(name not in ("validation", "audit") for name in selected)
+        or len(set(selected)) != len(selected)
+    ):
+        v.fail("invalid_input", "require_eval_lock splits must be validation or audit.")
+    return selected
+
+
+def _audit_notes(policy, gate):
+    if gate["outcome"] == "insufficient":
+        return f"Insufficient decisive items ({gate['decisive']} of {gate['required']}); not a rejection."
+    if policy.get("audit_method"):
+        method = policy["audit_method"]
+        return f"Trusted application audit: {method['name']}@{method['version']}"
+    if policy["objective"].get("acceptance") == "confidence":
+        return "Paired bootstrap lower bound; independent units required."
+    return "Fixed-sample paired Hoeffding; independent units required."
+
+
+def _acceptance_record(split, candidate_id, gate, policy):
+    return {
+        "split": split,
+        "candidate_id": candidate_id,
+        "outcome": "insufficient",
+        "reason": "insufficient_decisive",
+        "decisive": gate["decisive"],
+        "required": gate["required"],
+        "effect": gate["improvement"],
+        "lower": gate["lower"],
+        "upper": gate["upper"],
+        "threshold": policy["objective"].get("minimum_effect", 0),
+    }
 
 
 def improvement_work_disabled(environment=None):
@@ -179,6 +235,7 @@ class ImprovementController:
         callback_timeout_ms=None,
         tick_timeout_ms=None,
         step_timeout_ms=None,
+        require_eval_lock=None,
         **obsolete,
     ):
         if obsolete:
@@ -231,6 +288,29 @@ class ImprovementController:
                     "policy": w.policy,
                 }
             )
+        self.require_eval_lock = None
+        if require_eval_lock is not None:
+            if not isinstance(require_eval_lock, dict) or "lock" not in require_eval_lock:
+                v.fail("invalid_input", "require_eval_lock requires a lock.")
+            read_eval_lock(require_eval_lock["lock"])
+            _eval_lock_splits(require_eval_lock.get("splits"))
+            self.require_eval_lock = require_eval_lock
+
+    def _assert_eval_lock(self, dataset):
+        required = self.require_eval_lock
+        if not required:
+            return
+        items = []
+        for name in _eval_lock_splits(required.get("splits")):
+            for row in dataset[name]:
+                items.append({"id": row["id"], "input": row["input"], "expected": row["label"]})
+        report = verify_eval_lock({"items": items}, required["lock"])
+        if not report["ok"]:
+            v.fail(
+                "eval_lock_drift",
+                "Eval lock drift added "
+                f"{report['added']} removed {report['removed']} changed {report['changed']}.",
+            )
 
     def _workflow(self, key):
         if key not in self.workflows:
@@ -268,6 +348,8 @@ class ImprovementController:
         v.integer(d.get("proposal_calls"), "proposal calls", 0)
         if "step_timeouts" in d:
             v.integer(d["step_timeouts"], "step timeouts", 0)
+        if d.get("cause") is not None:
+            v.nonempty(d["cause"], "cause")
         if type(d.get("candidate_ids")) is not list:
             v.fail("integrity_error", "Invalid candidate references.")
         for cid in d["candidate_ids"]:
@@ -462,35 +544,53 @@ class ImprovementController:
                 data.pop("detail", None)
             row = await self._put(tx, "runs", rid, data)
             await self.loop._event(tx, "improvement." + data["state"], rid, reason=data["reason"])
-            if data["state"] in TERMINAL:
+            waiting = data["state"] == "waiting_for_evidence"
+            if data["state"] in TERMINAL or waiting:
                 w = self._workflow(data["workflow_id"])
                 lock = await self._read(tx, "coordination", self._target(w))
                 if lock and lock["data"].get("active_run") == rid:
                     timed_out = data["state"] == "timed_out"
-                    await self._put(
-                        tx,
-                        "coordination",
-                        self._target(w),
-                        {
-                            **lock["data"],
-                            "active_run": None,
-                            "consecutive_failures": 0
-                            if data["state"] == "completed"
-                            else lock["data"].get("consecutive_failures", 0)
-                            if timed_out
-                            else lock["data"].get("consecutive_failures", 0) + 1,
-                            "consecutive_timeouts": 0
-                            if data["state"] == "completed"
-                            else lock["data"].get("consecutive_timeouts", 0) + 1
-                            if timed_out
-                            else lock["data"].get("consecutive_timeouts", 0),
-                            "previous_outcomes": [
-                                *lock["data"].get("previous_outcomes", []),
-                                {"state": data["state"], "reason": data["reason"]},
-                            ][-10:],
-                            "next_eligible_at": _plus(self.loop.now(), w.policy["cooldown_ms"]),
-                        },
-                    )
+                    if data["state"] == "completed":
+                        failures = 0
+                        timeouts = 0
+                    elif timed_out:
+                        failures = lock["data"].get("consecutive_failures", 0)
+                        timeouts = lock["data"].get("consecutive_timeouts", 0) + 1
+                    elif waiting:
+                        failures = lock["data"].get("consecutive_failures", 0)
+                        timeouts = lock["data"].get("consecutive_timeouts", 0)
+                    else:
+                        failures = lock["data"].get("consecutive_failures", 0) + 1
+                        timeouts = lock["data"].get("consecutive_timeouts", 0)
+                    next_lock = {
+                        **lock["data"],
+                        "active_run": None,
+                        "consecutive_failures": failures,
+                        "consecutive_timeouts": timeouts,
+                        "previous_outcomes": [
+                            *lock["data"].get("previous_outcomes", []),
+                            {"state": data["state"], "reason": data["reason"]},
+                        ][-10:],
+                        "next_eligible_at": _plus(self.loop.now(), w.policy["cooldown_ms"]),
+                    }
+                    retained = _retained_ledger(w, data, lock["data"].get("retention"))
+                    if retained is not None:
+                        next_lock["retention"] = retained
+                    await self._put(tx, "coordination", self._target(w), next_lock)
+            if is_promotion(data["state"], data["reason"]):
+                seen = data.get("feedback_seen") or {
+                    "id": None,
+                    "recorded_at": None,
+                    "seq": None,
+                }
+                await promote_feedback_cursor(
+                    tx,
+                    self.loop.namespace,
+                    self.loop.now(),
+                    self._target(w),
+                    rid,
+                    seen,
+                )
             return self._parse(row)
 
     async def _operation(self, run, owner, kind, fn, recovery=False):
@@ -512,6 +612,14 @@ class ImprovementController:
                         v.fail("integrity_error", "Completed callback has no durable result.")
                     return deepcopy(old["data"]["result"])
                 v.fail("ambiguous_callback", "Callback previously dispatched; not replayed.")
+            await admit_model_call(
+                tx,
+                self.loop.namespace,
+                w.policy.get("caps"),
+                self.loop.now(),
+                kind,
+                self._target(w),
+            )
             await self._put(
                 tx,
                 "operations",
@@ -786,6 +894,7 @@ class ImprovementController:
                     return await self._idle(w, "self_improvement_disabled", "paused")
                 if (
                     self.mode == "autonomous"
+                    and p["objective"].get("acceptance") != "confidence"
                     and "audit_method" not in p
                     and p["minimum_audit_units"] < minimum_certifiable_audit_units(p["objective"])
                 ):
@@ -802,6 +911,7 @@ class ImprovementController:
                 baseline = await self._plain(w, w.artifact)
                 v.baseline(baseline)
                 dataset = prepare_dataset(await self._plain(w, w.dataset), p, self.loop.now())
+                self._assert_eval_lock(dataset)
                 if self.mode == "observe":
                     return await self._idle(w, "observation_only")
                 if any(
@@ -813,6 +923,12 @@ class ImprovementController:
                     ]
                 ):
                     return await self._idle(w, "insufficient_evidence")
+                async with self._tx() as tx:
+                    blocked = await cap_block(
+                        tx, w.policy.get("caps"), self.loop.now(), "propose:0", self._target(w)
+                    )
+                if blocked:
+                    return await self._idle(w, blocked)
                 definition = self.definitions[w.id]
                 decision = v.fingerprint(
                     {
@@ -860,6 +976,7 @@ class ImprovementController:
                         "previous_outcomes": deepcopy(data.get("previous_outcomes", [])),
                         "configuration": self._configuration(w),
                         "operation_ids": [],
+                        "feedback_seen": await read_feedback_head(tx, self._target(w)),
                     }
                     run = await self._put(tx, "runs", rid, d)
                     await self._put(
@@ -935,17 +1052,21 @@ class ImprovementController:
                             "out_of_band_change",
                             "Reviewed rollback does not match actual serving state.",
                         )
-                    await self._save(
-                        rid,
-                        owner,
-                        {"state": "rolled_back", "reason": "reviewed_rollback_confirmed"},
-                        True,
-                    )
-                    return {
+                    patch = {
+                        "state": "rolled_back",
+                        "reason": "reviewed_rollback_confirmed",
+                    }
+                    if d["state"] == "rolling_back":
+                        patch["cause"] = rollback_cause(d["reason"])
+                    saved = await self._save(rid, owner, patch, True)
+                    result = {
                         **await self._idle(w, "reviewed_rollback_confirmed", "rolled_back"),
                         "run_id": rid,
                         "candidate_ids": d["candidate_ids"],
                     }
+                    if saved["data"].get("cause"):
+                        result["cause"] = saved["data"]["cause"]
+                    return result
             if d["definition_hash"] != self.definitions[w.id]:
                 await self._save(rid, owner, {"reason": "policy_changed_requires_recovery"}, True)
                 return {
@@ -1004,7 +1125,14 @@ class ImprovementController:
                         "reconciliation_required",
                     ):
                         state = "reconciliation_required"
-                    elif state != "observing" and code not in ("paused", "policy_changed"):
+                    elif state != "observing" and code not in (
+                        "paused",
+                        "policy_changed",
+                        "budget_cap",
+                        "daily_run_cap",
+                        "invalid_state",
+                        "cap_conflict",
+                    ):
                         state = "failed"
                     patch = {"state": state, "reason": code}
                     if detail:
@@ -1033,6 +1161,8 @@ class ImprovementController:
         }
         if d.get("detail"):
             result["detail"] = _safe_detail(d["detail"])
+        if d.get("cause"):
+            result["cause"] = d["cause"]
         return result
 
     async def _advance(self, run, owner, w, paused):
@@ -1123,25 +1253,38 @@ class ImprovementController:
                 run = await self._save(
                     rid, owner, {"comparisons": comparisons, "reason": "validation_recorded"}
                 )
+            judged = [
+                (cid, compare(comparisons[cid], d["dataset"]["validation"], p))
+                for cid in d["candidate_ids"]
+            ]
             ranked = sorted(
-                [
-                    cid
-                    for cid in d["candidate_ids"]
-                    if compare(comparisons[cid], d["dataset"]["validation"], p)["passed"]
-                ],
-                key=lambda cid: (
-                    -compare(comparisons[cid], d["dataset"]["validation"], p)["improvement"],
-                    comparisons[cid]["estimated_serving_cost"],
-                    cid,
+                [row for row in judged if row[1]["passed"]],
+                key=lambda row: (
+                    -row[1]["improvement"],
+                    comparisons[row[0]]["estimated_serving_cost"],
+                    row[0],
                 ),
             )
-            await self._save(
-                rid,
-                owner,
-                {"selected_id": ranked[0], "state": "selected", "reason": "winner_selected"}
-                if ranked
-                else {"state": "no_improvement", "reason": "validation_failed"},
-            )
+            waiting = next((row for row in judged if row[1]["outcome"] == "insufficient"), None)
+            if ranked:
+                patch = {
+                    "selected_id": ranked[0][0],
+                    "state": "selected",
+                    "reason": "winner_selected",
+                }
+            elif waiting:
+                patch = {
+                    "state": "waiting_for_evidence",
+                    "reason": "insufficient_decisive",
+                    "acceptance": _acceptance_record("validation", waiting[0], waiting[1], p),
+                }
+            else:
+                blocked = any(row[1].get("margin_blocked") for row in judged)
+                patch = {
+                    "state": "no_improvement",
+                    "reason": "below_minimum_improvement" if blocked else "validation_failed",
+                }
+            await self._save(rid, owner, patch)
         elif d["state"] == "selected":
             cid = d["selected_id"]
             candidate = await self.loop.get_candidate(cid)
@@ -1166,24 +1309,26 @@ class ImprovementController:
             audit_metrics = {
                 **audit["metrics"],
                 "improvement": gates["improvement"],
-                "lower_bound": gates["lower"],
                 "sample_count": gates["sample_count"],
             }
+            if isinstance(gates["lower"], (int, float)):
+                audit_metrics["lower_bound"] = gates["lower"]
+            if isinstance(gates["decisive"], int):
+                audit_metrics["decisive_items"] = gates["decisive"]
+            if isinstance(gates["required"], int):
+                audit_metrics["required_decisive"] = gates["required"]
             if candidate["status"] == "proposed":
 
                 async def evaluate(*_):
-                    return {
+                    recorded = {
                         "passed": gates["passed"],
                         "metrics": audit_metrics,
-                        "notes": (
-                            "Trusted application audit: "
-                            + p["audit_method"]["name"]
-                            + "@"
-                            + p["audit_method"]["version"]
-                        )
-                        if p.get("audit_method")
-                        else "Fixed-sample paired Hoeffding; independent units required.",
+                        "notes": _audit_notes(p, gates),
                     }
+                    if gates["outcome"] == "insufficient":
+                        recorded["outcome"] = "insufficient"
+                        recorded["reason"] = "insufficient_decisive"
+                    return recorded
 
                 await self.loop.evaluate_candidate(
                     cid,
@@ -1211,48 +1356,63 @@ class ImprovementController:
             await self._save(
                 rid, owner, {"audit": audit, "audit_evaluation_id": audit_evaluation["id"]}
             )
-            if not gates["passed"]:
-                await self._save(
-                    rid,
-                    owner,
-                    {"audit": audit, "state": "no_improvement", "reason": "audit_failed"},
-                )
-            elif self.mode != "autonomous":
-                await self._save(
-                    rid, owner, {"audit": audit, "state": "completed", "reason": "experiment_only"}
-                )
-            else:
-                current = await self._plain(w, w.artifact)
-                v.baseline(current)
-                if current != d["baseline"]:
-                    v.fail("stale_baseline", "Serving baseline changed.")
-                async with self._tx() as tx:
-                    await self._owned(tx, rid, owner)
-                    opid = rid + ":deployment_budget"
-                    if not await self._read(tx, "operations", opid):
-                        await self._reserve(tx, w, 0, 0, 1)
-                        await self._put(
-                            tx, "operations", opid, {"status": "completed", "result": True}
-                        )
-                candidate = await self.loop.get_candidate(cid)
-                if candidate["status"] == "evaluated":
-                    await self.loop.approve_candidate(
-                        cid,
-                        actor="loopiter/autonomous",
-                        authorization={"run_id": rid, "lease_owner": owner},
-                        evaluation_id=audit_evaluation["id"],
-                    )
+            if gates["outcome"] == "insufficient":
                 await self._save(
                     rid,
                     owner,
                     {
                         "audit": audit,
-                        "state": "deploying",
-                        "reason": "audit_passed",
-                        "attempt_id": rid + ":apply",
-                        "operation": "apply",
+                        "state": "waiting_for_evidence",
+                        "reason": "insufficient_decisive",
+                        "acceptance": _acceptance_record("audit", cid, gates, p),
                     },
                 )
+            elif not gates["passed"]:
+                await self._save(
+                    rid,
+                    owner,
+                    {
+                        "audit": audit,
+                        "state": "no_improvement",
+                        "reason": "below_minimum_improvement"
+                        if gates.get("margin_blocked")
+                        else "audit_failed",
+                    },
+                )
+            elif self.mode != "autonomous":
+                await self._save(
+                    rid, owner, {"audit": audit, "state": "completed", "reason": "experiment_only"}
+                )
+            elif p["objective"].get("retention"):
+                retention = promotion_retention(
+                    p, audit["cases"], (await self._retention_ledger(w))["best_ever"]
+                )
+                if retention["outcome"] == "retention_regression":
+                    await self._save(
+                        rid,
+                        owner,
+                        {
+                            "audit": audit,
+                            "retention": retention,
+                            "state": "no_improvement",
+                            "reason": "retention_regression",
+                        },
+                    )
+                elif retention["outcome"] == "insufficient":
+                    await self._save(
+                        rid,
+                        owner,
+                        {
+                            "audit": audit,
+                            "retention": retention,
+                            "state": "waiting_for_evidence",
+                            "reason": "insufficient_decisive",
+                        },
+                    )
+                else:
+                    await self._deploy_passed_audit(rid, owner, w, audit, retention)
+            else:
+                await self._deploy_passed_audit(rid, owner, w, audit, None)
         elif (
             d["state"] in ("deploying", "rolling_back", "reconciliation_required")
             or (d["state"] == "paused" and d.get("operation") == "apply")
@@ -1344,7 +1504,11 @@ class ImprovementController:
                 await self._save(
                     rid,
                     owner,
-                    {"state": "rolled_back", "reason": "previous_version_restored"},
+                    {
+                        "state": "rolled_back",
+                        "reason": "previous_version_restored",
+                        "cause": rollback_cause(d["reason"]),
+                    },
                     True,
                 )
             else:
@@ -1600,3 +1764,81 @@ class ImprovementController:
                 v.nonempty(key, "control unit")
             if len(set(control)) != len(control) or set(control) & set(o["unit_ids"]):
                 v.fail("invalid_observation", "Canary/control units overlap.")
+
+    async def _deploy_passed_audit(self, rid, owner, w, audit, retention):
+        current_run = await self.get_run(rid)
+        current = await self._plain(w, w.artifact)
+        v.baseline(current)
+        if current != current_run["data"]["baseline"]:
+            v.fail("stale_baseline", "Serving baseline changed.")
+        async with self._tx() as tx:
+            await self._owned(tx, rid, owner)
+            opid = rid + ":deployment_budget"
+            if not await self._read(tx, "operations", opid):
+                await self._reserve(tx, w, 0, 0, 1)
+                await self._put(tx, "operations", opid, {"status": "completed", "result": True})
+        cid = current_run["data"]["selected_id"]
+        candidate = await self.loop.get_candidate(cid)
+        if candidate["status"] == "evaluated":
+            await self.loop.approve_candidate(
+                cid,
+                actor="loopiter/autonomous",
+                authorization={"run_id": rid, "lease_owner": owner},
+                evaluation_id=current_run["data"]["audit_evaluation_id"],
+            )
+        patch = {
+            "audit": audit,
+            "state": "deploying",
+            "reason": "audit_passed",
+            "attempt_id": rid + ":apply",
+            "operation": "apply",
+        }
+        if retention is not None:
+            patch["retention"] = retention
+        await self._save(rid, owner, patch)
+
+    async def _retention_ledger(self, w):
+        async with self._tx() as tx:
+            row = await self._read(tx, "coordination", self._target(w))
+        try:
+            return load_retention_ledger(None if row is None else row["data"].get("retention"))
+        except ValueError as error:
+            v.fail("invalid_retention", str(error))
+
+
+def _retained_ledger(w, data, stored):
+    retention = data.get("retention")
+    if (
+        not w.policy["objective"].get("retention")
+        or not retention
+        or not data.get("selected_id")
+        or not data.get("audit")
+    ):
+        return None
+    finished = (
+        data.get("state") == "completed"
+        and data.get("reason") != "experiment_only"
+        and retention["outcome"] in ("pass", "not_measured")
+    )
+    blocked = data.get("reason") == "retention_regression" or (
+        data.get("state") == "waiting_for_evidence" and retention["outcome"] == "insufficient"
+    )
+    if not finished and not blocked:
+        return None
+    ledger = remember_retention_decision(
+        load_retention_ledger(stored),
+        {**retention, "candidate_id": data["selected_id"]},
+    )
+    if finished:
+        ledger = {
+            **ledger,
+            "best_ever": next_best_ever(
+                current=ledger["best_ever"],
+                candidate_id=data["selected_id"],
+                items=[
+                    {"id": row["id"], "score": row["candidate"]} for row in data["audit"]["cases"]
+                ],
+                direction=w.policy["objective"]["direction"],
+            ),
+        }
+    return ledger

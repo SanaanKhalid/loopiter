@@ -458,6 +458,47 @@ test("AI SDK truncation, cancellation and error events preserve failure status",
   }
 });
 
+test("redacted AI SDK streams assemble text and drop a cancelled partial", async () => {
+  const { loop, options } = setup("ai-redacted");
+  const base = new FakeModel();
+  base.doStream = async () => ({
+    stream: new ReadableStream<unknown>({
+      start(controller) {
+        controller.enqueue({ type: "text-delta", textDelta: "sk-stre" });
+        controller.enqueue({ type: "text-delta", id: "1", delta: "amsecretvalue01" });
+        controller.enqueue({ type: "finish", finishReason: { unified: "stop" } });
+        controller.close();
+      },
+    }),
+  });
+  const wrapped = wrapModel(base, { ...options, capture: { mode: "redacted" } });
+  const completed = await wrapped.doStream({ prompt: call.messages });
+  for await (const _part of completed.stream) {
+    /* drain */
+  }
+  const stored = (await loop.list("executions")).items[0]!;
+  const content = (stored.output as { stream: { outputs: { content: string }[] } }).stream.outputs[0]!.content;
+  assert.equal(content.includes("sk-streamsecretvalue01"), false);
+  assert.equal(content.includes("[REDACTED]"), true);
+  const cancelled = new FakeModel();
+  cancelled.doStream = async () => ({
+    stream: new ReadableStream<unknown>({
+      start(controller) {
+        controller.enqueue({ type: "text-delta", textDelta: "sk-partialsecr" });
+        controller.close();
+      },
+    }),
+  });
+  const second = setup("ai-cancelled");
+  const pending = await wrapModel(cancelled, { ...second.options, capture: { mode: "redacted" } }).doStream({
+    prompt: call.messages,
+  });
+  await pending.stream.cancel();
+  const dropped = (await second.loop.list("executions")).items[0]!;
+  assert.equal(JSON.stringify(dropped).includes("sk-partialsecr"), false);
+  assert.equal((dropped.output as { stream: { truncated: boolean } }).stream.truncated, true);
+});
+
 test("redacted streams assemble split secrets before storage", async () => {
   const fixture = JSON.parse(
     readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../test/fixtures/stream-redaction.json"), "utf8"),
@@ -522,6 +563,36 @@ test("redacted streams assemble split secrets before storage", async () => {
     (tool.row.output as { stream: { outputs: { toolCalls: { arguments: string }[] }[] } }).stream.outputs[0]!.toolCalls[0]!.arguments,
     redactCapture(fixture.toolArguments),
   );
+  const structured = await drain([
+    {
+      id: "chat-1",
+      choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call-9", function: { name: "save", arguments: "{\"api_key\":" } }] }, finish_reason: null }],
+    },
+    {
+      id: "chat-1",
+      choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: "\"plain-value\"}" } }] }, finish_reason: null }],
+    },
+    { id: "chat-1", choices: [{ index: true, delta: {}, finish_reason: "tool_calls" }] },
+  ]);
+  const structuredOutput = structured.row.output as {
+    stream: { outputs: { index: number; toolCalls: { arguments: { api_key: string } }[] }[] };
+  };
+  assert.equal(structuredOutput.stream.outputs[0]!.index, 0);
+  assert.deepEqual(structuredOutput.stream.outputs[0]!.toolCalls[0]!.arguments, { api_key: "[REDACTED]" });
+  assert.equal(JSON.stringify(structured.row).includes("plain-value"), false);
+  const responses = await drain([
+    { type: "response.output_text.delta", output_index: 0, content_index: 0, delta: "left" },
+    { type: "response.output_text.delta", output_index: 0, content_index: 1, delta: "right" },
+    { type: "response.reasoning_text.delta", output_index: 0, delta: "think" },
+    { type: "response.custom_tool_call_input.delta", output_index: 0, delta: "custom" },
+    { type: "response.completed", response: { id: "resp-1" } },
+  ]);
+  const responseOutput = responses.row.output as {
+    stream: { outputs: { content: string; reasoning?: string; other?: string }[] };
+  };
+  assert.equal(responseOutput.stream.outputs[0]!.content, "left\nright");
+  assert.equal(responseOutput.stream.outputs[0]!.reasoning, "think");
+  assert.equal(responseOutput.stream.outputs[0]!.other, "custom");
   const total = fixture.events.reduce((sum, event) => sum + Buffer.byteLength(JSON.stringify(captureJson(event)), "utf8"), 0);
   const under = await drain(fixture.events, total);
   assert.equal((under.row.output as { stream: { outputs: { content: string }[] } }).stream.outputs[0]!.content, expected);

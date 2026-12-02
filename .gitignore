@@ -24,4 +24,5 @@ test-results/
 reports/kb-qa-live/
 reports/ifbench-live/
 reports/hotpotqa-live/
+reports/appworld-live/
 benchmarks/.cache/

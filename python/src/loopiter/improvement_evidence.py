@@ -8,6 +8,15 @@ import math
 from copy import deepcopy
 
 from . import _validation as v
+from .acceptance_gate import (
+    MAX_BOOTSTRAP_SAMPLES,
+    decide_acceptance,
+    decide_retention,
+    gate_parameters,
+    minimum_decisive_floor,
+    not_measured_retention,
+)
+from .run_caps import validate_caps
 
 
 def validate_schema(schema):
@@ -106,6 +115,7 @@ def validate_policy(p):
             "maximum_proposal_calls",
             "maximum_consecutive_failures",
             "audit_method",
+            "caps",
         ],
         tuple(names),
     )
@@ -116,7 +126,23 @@ def validate_policy(p):
     o = p["objective"]
     v.fields(
         o,
-        ["metric", "direction", "minimum_improvement", "range", "alpha"],
+        [
+            "metric",
+            "direction",
+            "minimum_improvement",
+            "range",
+            "alpha",
+            "acceptance",
+            "minimum_effect",
+            "confidence",
+            "bootstrap_samples",
+            "bootstrap_seed",
+            "minimum_items",
+            "minimum_validation_decisive",
+            "minimum_audit_decisive",
+            "noise_floor",
+            "retention",
+        ],
         ("metric", "direction", "minimum_improvement", "range", "alpha"),
     )
     v.nonempty(o["metric"], "objective")
@@ -129,6 +155,54 @@ def validate_policy(p):
     v.finite(o["alpha"], "alpha")
     if o["range"][1] <= o["range"][0] or not 0 < o["alpha"] < 1:
         v.fail("invalid_policy", "Invalid range/alpha.")
+    if "acceptance" in o:
+        v.enum(o["acceptance"], ["confidence"], "acceptance")
+    if "minimum_effect" in o:
+        v.finite(o["minimum_effect"], "minimum effect")
+    if "confidence" in o:
+        v.finite(o["confidence"], "confidence")
+        if not 0 < o["confidence"] < 1:
+            v.fail("invalid_policy", "confidence must be between 0 and 1.")
+    if "bootstrap_samples" in o:
+        v.integer(o["bootstrap_samples"], "bootstrap samples", 100)
+        if o["bootstrap_samples"] > MAX_BOOTSTRAP_SAMPLES:
+            v.fail(
+                "invalid_policy",
+                f"bootstrap samples cannot exceed {MAX_BOOTSTRAP_SAMPLES}.",
+            )
+    if "bootstrap_seed" in o:
+        if type(o["bootstrap_seed"]) is not int or isinstance(o["bootstrap_seed"], bool):
+            v.fail("invalid_policy", "bootstrap seed must be an integer.")
+    if "minimum_items" in o:
+        v.integer(o["minimum_items"], "minimum items", 0)
+    if "minimum_validation_decisive" in o:
+        v.integer(o["minimum_validation_decisive"], "minimum validation decisive")
+    if "minimum_audit_decisive" in o:
+        v.integer(o["minimum_audit_decisive"], "minimum audit decisive")
+    if o.get("acceptance") != "confidence" and (
+        "minimum_validation_decisive" in o or "minimum_audit_decisive" in o
+    ):
+        v.fail("invalid_policy", "Decisive-item minimums require confidence acceptance.")
+    if "noise_floor" in o:
+        if o.get("acceptance") != "confidence":
+            v.fail("invalid_policy", "Noise floor requires confidence acceptance.")
+        floor = o["noise_floor"]
+        v.obj(floor, "noise floor")
+        v.fields(floor, ["validation", "audit"])
+        for key in ("validation", "audit"):
+            if key in floor and type(floor[key]) is not bool:
+                v.fail("invalid_policy", f"noise floor {key} must be a boolean.")
+    if "retention" in o:
+        if o.get("acceptance") != "confidence":
+            v.fail("invalid_policy", "Retention requires confidence acceptance.")
+        setting = o["retention"]
+        v.obj(setting, "retention")
+        v.fields(setting, ["margin", "confidence"], ("margin",))
+        v.finite(setting["margin"], "retention margin", 0)
+        if "confidence" in setting:
+            v.finite(setting["confidence"], "retention confidence")
+            if not 0 < setting["confidence"] < 1:
+                v.fail("invalid_policy", "retention confidence must be between 0 and 1.")
     _gates(p["guardrails"])
     if type(p["trusted_sources"]) is not list or not p["trusted_sources"]:
         v.fail("invalid_policy", "Trusted sources required.")
@@ -152,6 +226,8 @@ def validate_policy(p):
             v.integer(p[name][key], key, 0)
     if p["daily"]["deployments"] < 1:
         v.fail("invalid_policy", "A positive deployment ceiling is required.")
+    if "caps" in p:
+        validate_caps(p["caps"])
     v.fields(p["rollout"], ["mode"], ("mode",))
     v.enum(p["rollout"]["mode"], ["immediate", "canary"], "rollout mode")
     obs = p["observation"]
@@ -193,6 +269,45 @@ def validate_policy(p):
         v.fields(p["audit_method"], ["name", "version"], ("name", "version"))
         v.nonempty(p["audit_method"]["name"], "audit method")
         v.nonempty(p["audit_method"]["version"], "audit method version")
+    if p["objective"].get("acceptance") == "confidence":
+        if p["rollout"]["mode"] != "immediate":
+            v.fail(
+                "invalid_policy",
+                "Confidence acceptance requires immediate rollout. Canary observation still uses the fixed margin.",
+            )
+        if "audit_method" in p:
+            v.fail(
+                "invalid_policy",
+                "Confidence acceptance does not combine with a custom audit method.",
+            )
+        floor = minimum_decisive_floor(o.get("confidence", 0.9))
+        validation_decisive = o.get("minimum_validation_decisive", floor)
+        audit_decisive = o.get("minimum_audit_decisive", floor)
+        if validation_decisive < floor:
+            v.fail(
+                "invalid_policy",
+                "minimum_validation_decisive is below the confidence decisive floor.",
+            )
+        if audit_decisive < floor:
+            v.fail(
+                "invalid_policy",
+                "minimum_audit_decisive is below the confidence decisive floor.",
+            )
+        if p["minimum_validation_units"] < floor or p["minimum_audit_units"] < floor:
+            v.fail(
+                "invalid_policy",
+                f"Confidence acceptance needs at least {floor} validation units and {floor} audit units.",
+            )
+        if p["minimum_validation_units"] < validation_decisive:
+            v.fail(
+                "invalid_policy",
+                "minimum_validation_decisive cannot exceed minimum_validation_units.",
+            )
+        if p["minimum_audit_units"] < audit_decisive:
+            v.fail(
+                "invalid_policy",
+                "minimum_audit_decisive cannot exceed minimum_audit_units.",
+            )
 
 
 def prepare_dataset(raw, policy, now):
@@ -256,6 +371,53 @@ def prepare_dataset(raw, policy, now):
     return result
 
 
+def promotion_retention(policy, cases, best_ever):
+    """Retention check for a candidate that has already passed audit.
+
+    An omitted policy returns not_measured and does not read the ledger.
+    The decisive floor follows the audit check. A higher retention confidence
+    can only raise that floor.
+    """
+    setting = policy["objective"].get("retention")
+    if not setting:
+        return not_measured_retention()
+    objective = policy["objective"]
+    confidence = setting.get("confidence", objective.get("confidence", 0.9))
+    floor = minimum_decisive_floor(confidence)
+    audit_floor = minimum_decisive_floor(objective.get("confidence", 0.9))
+    configured = objective.get("minimum_audit_decisive", max(floor, audit_floor))
+    parameters = {
+        "confidence": confidence,
+        "minimum_decisive": max(floor, configured),
+    }
+    if "bootstrap_samples" in objective:
+        parameters["samples"] = objective["bootstrap_samples"]
+    if "bootstrap_seed" in objective:
+        parameters["seed"] = objective["bootstrap_seed"]
+    return decide_retention(
+        enabled=True,
+        candidate_items=[{"id": row["id"], "score": row["candidate"]} for row in cases],
+        best_ever=best_ever,
+        margin=setting["margin"],
+        direction=objective["direction"],
+        parameters=gate_parameters(parameters),
+    )
+
+
+def noise_floor_enabled(objective, audit=False):
+    """True when this split re-scores the incumbent. Omitted or false leaves the check off."""
+    setting = objective.get("noise_floor")
+    if not setting:
+        return False
+    return bool(setting.get("audit") if audit else setting.get("validation"))
+
+
+def confidence_decisive_minimum(objective, audit=False):
+    floor = minimum_decisive_floor(objective.get("confidence", 0.9))
+    key = "minimum_audit_decisive" if audit else "minimum_validation_decisive"
+    return objective.get(key, floor)
+
+
 def passes_gates(metrics, rules):
     v.obj(metrics, "metrics")
     for value in metrics.values():
@@ -271,6 +433,43 @@ def passes_gates(metrics, rules):
     )
 
 
+_ACCEPTANCE_CACHE: dict[str, dict] = {}
+
+
+def _cached_acceptance(items, direction, parameters):
+    key = v.fingerprint({"items": items, "direction": direction, "parameters": parameters})
+    cached = _ACCEPTANCE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    decision = decide_acceptance(items, direction=direction, parameters=parameters)
+    if len(_ACCEPTANCE_CACHE) > 32:
+        _ACCEPTANCE_CACHE.clear()
+    _ACCEPTANCE_CACHE[key] = decision
+    return decision
+
+
+def point_estimate_margin(policy, effect):
+    """Immediate confidence checks minimum_improvement against the point estimate.
+
+    The interval lower bound stays a separate rule. Canary observation keeps its
+    own lower-bound check, so this returns None there.
+    """
+    objective = policy["objective"]
+    if objective.get("acceptance") != "confidence":
+        return None
+    rollout = policy.get("rollout", {}).get("mode", "immediate")
+    if rollout != "immediate":
+        return None
+    minimum = objective["minimum_improvement"]
+    passed = effect >= minimum
+    return {
+        "minimum_improvement": minimum,
+        "effect": effect,
+        "passed": passed,
+        "outcome": "passed" if passed else "below_margin",
+    }
+
+
 def compare(result, rows, p, audit=False):
     v.json_value(result, 16 * 1024 * 1024)
     v.fields(
@@ -284,12 +483,29 @@ def compare(result, rows, p, audit=False):
         v.fail("invalid_evaluation", "One result per independent dataset unit required.")
     ids, seen, a, b = {r["id"] for r in rows}, set(), 0, 0
     lo, hi = p["objective"]["range"]
+    objective = p["objective"]
+    measure_noise = (
+        objective.get("acceptance") == "confidence"
+        and not (audit and "audit_method" in p)
+        and noise_floor_enabled(objective, audit)
+    )
     for row in cases:
-        v.fields(row, ["id", "baseline", "candidate"], ("id", "baseline", "candidate"))
+        v.fields(
+            row,
+            ["id", "baseline", "candidate", "baseline_repeat"],
+            ("id", "baseline", "candidate"),
+        )
         if row["id"] not in ids or row["id"] in seen:
             v.fail("invalid_evaluation", "Unrecognized/duplicate case.")
         seen.add(row["id"])
-        for value in (row["baseline"], row["candidate"]):
+        scores = [row["baseline"], row["candidate"]]
+        if "baseline_repeat" in row:
+            scores.append(row["baseline_repeat"])
+        elif measure_noise:
+            v.fail(
+                "invalid_evaluation", "Noise floor needs a second incumbent score on every item."
+            )
+        for value in scores:
             v.finite(value, "case", lo)
             if value > hi:
                 v.fail("invalid_evaluation", "Score outside declared range.")
@@ -302,6 +518,32 @@ def compare(result, rows, p, audit=False):
         if n
         else None
     )
+    confidence = None
+    if objective.get("acceptance") == "confidence" and not (audit and "audit_method" in p):
+        partial = {}
+        for source, target in (
+            ("minimum_effect", "minimum_effect"),
+            ("confidence", "confidence"),
+            ("bootstrap_samples", "samples"),
+            ("bootstrap_seed", "seed"),
+            ("minimum_items", "minimum_items"),
+        ):
+            if source in objective:
+                partial[target] = objective[source]
+        partial["minimum_decisive"] = confidence_decisive_minimum(objective, audit)
+        confidence = _cached_acceptance(
+            [
+                {
+                    "id": row["id"],
+                    "incumbent": row["baseline"],
+                    "candidate": row["candidate"],
+                    **({"incumbentRepeat": row["baseline_repeat"]} if measure_noise else {}),
+                }
+                for row in cases
+            ],
+            objective["direction"],
+            gate_parameters(partial),
+        )
     if audit and "audit_method" in p:
         u = result.get("uncertainty")
         v.fields(
@@ -319,19 +561,46 @@ def compare(result, rows, p, audit=False):
         if not -(hi - lo) <= u["lower_bound"] <= improvement:
             v.fail("invalid_evaluation", "Custom lower bound inconsistent with observed effect.")
         lower = u["lower_bound"]
+    margin = point_estimate_margin(p, improvement) if confidence else None
+    # The interval rule is unchanged. Immediate confidence also requires the
+    # point estimate to meet minimum_improvement. Canary does not use this check.
+    margin_blocked = bool(margin and confidence["accept"] and not margin["passed"])
+    if confidence:
+        margin_passed = bool(n) and confidence["accept"] and not margin_blocked
+        reported_lower = confidence["lower"]
+    else:
+        margin_passed = (
+            bool(n) and (lower if audit else improvement) > p["objective"]["minimum_improvement"]
+        )
+        reported_lower = lower
     passed = bool(
         n
         and n >= p["minimum_audit_units" if audit else "minimum_validation_units"]
         and passes_gates(result["metrics"], p["guardrails"])
-        and (lower if audit else improvement) > p["objective"]["minimum_improvement"]
+        and margin_passed
     )
+    if confidence:
+        outcome = "rejected" if margin_blocked else confidence["outcome"]
+    else:
+        outcome = "accepted" if passed else "rejected"
     return {
         "passed": passed,
+        "outcome": outcome,
+        "margin": margin,
+        "margin_blocked": margin_blocked,
         "baseline": a / n if n else 0,
         "candidate": b / n if n else 0,
         "improvement": improvement,
-        "lower": lower,
+        "lower": reported_lower,
+        "upper": confidence["upper"] if confidence else None,
         "sample_count": n,
+        "decisive": confidence["decisive"] if confidence else None,
+        "required": confidence["required"] if confidence else None,
+        "noise_floor": confidence["noise_floor"]
+        if confidence
+        else {"value": None, "method": "not_measured", "items": None, "calls": None},
+        "effective_threshold": confidence["effective_threshold"] if confidence else None,
+        "binding_threshold": confidence["binding_threshold"] if confidence else None,
     }
 
 

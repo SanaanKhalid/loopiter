@@ -152,7 +152,8 @@ outside the default core import.
 
 `npm run benchmark:offline` compares a frozen baseline with the autonomous
 controller on a synthetic knowledge-base task. It uses seeded mocks only.
-See [benchmarks/README.md](benchmarks/README.md).
+See [benchmarks/README.md](benchmarks/README.md). A live run writes its report
+when analysis fails, and it saves raw held-out items after each seed.
 
 ## Capture a local example
 
@@ -206,6 +207,46 @@ await pool.end();
 
 Use TLS and your database's credential-management policy. Neither migrations nor
 SDK namespaces replace database authorization, encryption, backups, or restore drills.
+
+## Acceptance gate
+
+The product default, including onboarding, keeps the fixed `minimumImprovement` margin. Set `objective.acceptance` to `confidence` to also require a paired bootstrap lower bound on (candidate − incumbent) above `minimumEffect`. In immediate mode that candidate must still clear `minimumImprovement` on the paired point estimate. The margin is not applied to the interval's lower bound, and the lower-bound check is unchanged. When the interval would accept and the point estimate is still below `minimumImprovement`, the run ends as `no_improvement` with reason `below_minimum_improvement`. Canary observation is unchanged: it still compares its lower bound with `minimumImprovement`. The default confidence is 0.90, items are sorted by id, and the seed is fixed. A confidence check with fewer decisive items than `minimumValidationDecisive` or `minimumAuditDecisive` is `insufficient`: it does not deploy, the incumbent keeps serving, and the controller waits for more evidence instead of counting a rejection. The default minimum is 5 at confidence 0.90, the smallest unanimous decisive count whose one-sided sign-test tail falls under the interval tail. A confidence policy cannot set a lower decisive minimum, and its validation and audit unit counts must be at least that same floor. Fixed-margin policies do not use this rule.
+
+An optional `noiseFloor` (`noise_floor` in Python) re-scores the incumbent on validation, audit, or both. It is off when omitted, and only a confidence policy may set it. The second score uses the same scorer and settings, so incumbent scoring on that split is doubled. The paired bootstrap of the two incumbent runs, with the gate's confidence and fixed seed and with items sorted by id, is an upper bound on the absolute effect of two identical runs. The candidate's lower bound must clear the larger of `minimumEffect` and that bound. The decision records the bound, the method, the item count, the extra scoring calls, which threshold was binding, and the effective threshold. A check that did not measure noise records null and `not_measured`, not 0. `explain` prints those fields. The public benchmark harness does not enable this floor yet. The `explain` command's text escapes every character outside printable ASCII, including DEL, and its `--json` output is ASCII-only in both SDKs.
+
+An optional `retention` object (`retention` in Python, with `margin` and optional `confidence`) compares a candidate that would be promoted with the best control score that agent has ever recorded. It is off when omitted, and only a confidence policy may set it. The comparison pairs item scores by id, sorted by UTF-8 bytes, and uses the same fixed-seed paired bootstrap as the acceptance gate. The candidate fails retention when the lower bound of (candidate − best-ever), in the objective direction, is below `-margin`. That failure blocks promotion and is logged as `retention_regression`. Too few decisive overlapping items is `insufficient`, the same not-a-pass outcome as a short confidence sample, and does not deploy. No best-ever record yet, or no shared item ids, is `not_measured` with nulls, never 0. The best-ever record is written in the same save as the move to completed, after observation passes, and only when the shared item ids have a strictly better control mean. No shared ids leaves the record unchanged. Rollback and a failed observation do not write it. The record stays on the controller target's coordination row. `loopiter retention status --file STATE --namespace NAME` and `python -m loopiter retention status --file STATE --namespace NAME` read that row and write nothing. `explain` prints the retention result for each decision. The public benchmark harness does not enable retention, so it makes no extra model calls and its logs leave the field absent.
+
+The benchmark harness may store candidate prompt text beside the hash in its own decision log. That switch stays in the harness and is off unless the harness turns it on, because a prompt can contain user data. The published SDKs do not expose it. `explain` reads the rounds, so a hash-only log and a log that also has the text explain the same way.
+
+Read a decision log without calling a model:
+
+```sh
+npx --no-install loopiter explain path/to/decisions.json
+python -m loopiter explain path/to/decisions.json --json
+```
+
+## Eval lock and leakage
+
+`lockEvalSet` (`lock_eval_set` in Python) checksums an eval set. Items are sorted by UTF-8 id, object keys are written in a stable order, and the SHA-256 covers each id, input, and expected output. The lock file records that digest, the item count, and hashing scheme version 1. `verifyEvalLock` / `verify_eval_lock` accepts the same bytes and refuses an added, removed, or edited item. The report is the count of added, removed, and changed ids. It does not include the item contents. Run `eval lock` again to re-lock a suite you intend to change.
+
+`checkEvalLeakage` / `check_eval_leakage` compares a train file with an eval file. An id that appears in both is an overlap. So is a content hash that matches after Unicode NFC and whitespace collapsing. Leading and trailing characters are removed only when they belong to that same whitespace set. The default fields are `input` and `expected`. The report lists up to 20 overlapping ids and the full count. Matching is exact.
+
+```sh
+npx --no-install loopiter eval lock suite.json --out suite.lock.json
+npx --no-install loopiter eval verify suite.json --lock suite.lock.json
+npx --no-install loopiter eval leakage --train train.json --eval suite.json --fields input,expected
+python -m loopiter eval verify suite.json --json
+```
+
+Verify exits nonzero when the suite drifts. Leakage exits nonzero when any id overlaps. Text escapes every character outside printable ASCII, and `--json` is ASCII-only in both SDKs.
+
+Pass `requireEvalLock: { lock }` (`require_eval_lock={"lock": lock}` in Python) to `ImprovementController` to check the loaded validation and audit rows against that lock after the dataset is read and before a model or evaluator call. Leaving that option unset leaves the check disabled.
+
+## Served answers and feedback
+
+`servedAnswerId` (`served_answer_id` in Python) is a stable id for one answer an agent serves. The canonical inputs are `namespace`, `answer`, and the optional `episodeId` and `artifactVersion`. The encoding is the eval-set lock's canonical JSON: object keys ordered by UTF-8 bytes, and non-ASCII text left as characters. The same inputs produce the same `ans_` id in both SDKs. `recordFeedback` / `record_feedback` stores a rating and/or a corrected edit for that id and target, with an optional note. A numeric rating is from 0 to 1. A thumbs rating is `up` or `down`. Unknown fields, over-long text, and control characters are rejected. Length is counted in Unicode code points. A string of only blank characters, including U+0085, is empty. The same input stored again returns the existing record. Feedback is stored for one target, so two workflows in one namespace do not share it.
+
+The feedback cursor for that target moves, when a candidate is promoted, only to the feedback the run had already seen when it started. Each feedback row gets the next per-target sequence, allocated with the head row's conditional write, and the snapshot and the cursor compare that sequence only. A later write with the same timestamp or an earlier clock stays after the cursor. It returns to its previous position when that promotion is rolled back, in the same transaction as the rollback. A malformed cursor is left untouched, so the rollback receipt is still recorded, and the next promotion fails closed on that row. Optional policy `caps` (`monthlyBudget` and `callCost`, and `runsPerDay`; `monthly_budget`, `call_cost`, and `runs_per_day` in Python) are checked before a model call and are counted per target. A tick that does not call a model does not count as a run. A monthly cap uses UTC months. A daily cap uses UTC days. Reaching a cap returns `budget_cap` or `daily_run_cap` and does not spend. A corrupt counter stops the model call. A revision conflict on a counter pauses the run as `cap_conflict` and does not spend. One `callCost` / `call_cost` charge is one model operation: each propose, and each validation or audit evaluation, including each batch. It is not one charge per run, and it is not one charge per provider request inside a callback. Observation is not charged. A charge is not refunded after it is admitted.
 
 ## Reliability boundary
 

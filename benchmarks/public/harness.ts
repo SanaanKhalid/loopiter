@@ -11,6 +11,7 @@ import {
   PRODUCT_MINIMUM_IMPROVEMENT,
   observedGainRequired,
 } from "./constants.js";
+import { emptySeedLog, promptHash, writeDecisionLog, type SeedDecisionLog } from "./decisions.js";
 import {
   leakedIds,
   mockRunner,
@@ -20,7 +21,16 @@ import {
   type ArmRun,
   type RateDraft,
 } from "./loop.js";
-import { buildSeededSplit, idsOf, type PublicSplit } from "./splits.js";
+import {
+  assertPoolCoversSeeds,
+  buildSeededSplit,
+  idsOf,
+  splitSizes,
+  type PublicSplit,
+  type SplitSizes,
+} from "./splits.js";
+import { analyzeSeeds, emptyArmFailures, type ArmComparison, type ArmFailureReport, type PromptSensitivity } from "./analysis.js";
+import { fixtureEvalLockPath, guardEvalSuite, pinnedEvalLockPath, suiteFromTask } from "./eval-lock.js";
 import type { BenchmarkTask, PublicExample } from "./task.js";
 
 const BOOTSTRAP_SAMPLES = 2_000;
@@ -32,6 +42,8 @@ export interface IntervalView {
   upper: number;
   samples: number;
   seed: number;
+  /** Secondary interval. The headline comparison resamples questions, not seeds. */
+  unit: "seed";
 }
 
 export interface MetricView {
@@ -60,6 +72,14 @@ export interface OfflineReport {
   regressionMinimumImprovement: number;
   promptCapCharacters: number;
   promptVersion: string;
+  strongPromptVersion: string;
+  analysisPlan: string;
+  analysisPlanSha256: string;
+  /** Primary comparison from the pre-registered plan. Per-seed intervals stay on each arm. */
+  headline: ArmComparison;
+  comparisons: ArmComparison[];
+  promptSensitivity: PromptSensitivity;
+  armFailures: ArmFailureReport;
   auditCaveat: {
     auditRows: number;
     alpha: number;
@@ -75,6 +95,7 @@ export interface OfflineReport {
   };
   arms: {
     baseline: { served: ScoreView; ungated: null };
+    strongPrompt: { served: ScoreView; ungated: null; gates: "none" };
     oneShot: { served: ScoreView; ungated: ScoreView; gates: "none" };
     controller: {
       served: ScoreView;
@@ -86,6 +107,7 @@ export interface OfflineReport {
     seed: number;
     leakedIds: string[];
     baseline: RateDraft;
+    strongPrompt: RateDraft;
     oneShot: { state: string; gates: "none"; version: string; baselineVersion: string; served: RateDraft };
     controller: {
       state: string;
@@ -94,6 +116,8 @@ export interface OfflineReport {
       baselineVersion: string;
       served: RateDraft;
       ungated: RateDraft | null;
+      servedReused: boolean;
+      ungatedReused: boolean;
       transitions: { state: string; reason: string }[];
     };
   }[];
@@ -106,9 +130,13 @@ export async function runOfflineBenchmark<T extends PublicExample>(
   options: {
     seeds: number[];
     minimumImprovement?: number;
+    minimumEffect?: number;
     source?: "fixtures" | "cache";
     bootstrapSamples?: number;
     bootstrapSeed?: number;
+    decisionLogPath?: string;
+    /** Overrides the fixture or full split. Held-out stays on the base sizes unless this object sets it. */
+    sizes?: SplitSizes;
   },
 ): Promise<OfflineReport> {
   const seeds = options.seeds;
@@ -117,16 +145,27 @@ export async function runOfflineBenchmark<T extends PublicExample>(
   const minimumImprovement = options.minimumImprovement ?? PRODUCT_MINIMUM_IMPROVEMENT;
   const source = options.source ?? "fixtures";
   const loaded = source === "fixtures" ? task.fixtures() : await task.loadCache();
-  const sizes = source === "fixtures" ? task.fixtureSizes : task.fullSizes;
+  guardEvalSuite(
+    suiteFromTask(task, loaded.heldOut),
+    source === "fixtures" ? fixtureEvalLockPath(task.id) : pinnedEvalLockPath(task.id),
+    source === "cache",
+  );
+  const sizes = options.sizes ?? (source === "fixtures" ? task.fixtureSizes : task.fullSizes);
+  assertPoolCoversSeeds({ pool: loaded.pool, heldOut: loaded.heldOut, seeds, sizes });
   const samples = options.bootstrapSamples ?? BOOTSTRAP_SAMPLES;
   const bootstrapSeed = options.bootstrapSeed ?? BOOTSTRAP_SEED;
   const perSeed = [];
+  const decisionLogs: SeedDecisionLog[] = [];
   for (const seed of seeds) {
     const split = buildSeededSplit({ pool: loaded.pool, heldOut: loaded.heldOut, seed, sizes });
     const runner = mockRunner(task);
     const heldOutIds = idsOf(split.heldOut);
     const baseline = await scoreHeldOut(task, runner, task.baselinePrompt, split.heldOut);
+    const strongPrompt = await scoreHeldOut(task, runner, task.strongPrompt, split.heldOut);
     const oneShot = await runOneShot({ task, split, runner, mode: "improve" });
+    const decisionLog = emptySeedLog(seed, task.baselinePrompt);
+    decisionLog.splits = splitSizes(split);
+    decisionLogs.push(decisionLog);
     const controller = await runController({
       task,
       split,
@@ -134,6 +173,11 @@ export async function runOfflineBenchmark<T extends PublicExample>(
       mode: "improve",
       observation: "honest",
       minimumImprovement,
+      baselineHeldOut: { promptHash: promptHash(task.baselinePrompt), result: baseline },
+      ...(options.minimumEffect !== undefined ? { minimumEffect: options.minimumEffect } : {}),
+      oneShotFragment: oneShot.fragment,
+      ...(oneShot.baselineFeedback ? { baselineFeedback: oneShot.baselineFeedback } : {}),
+      decisionLog,
       batchSize: Math.max(split.validation.length, split.audit.length),
       observeChunk: split.production.length,
       latencyMs: 120_000,
@@ -147,15 +191,30 @@ export async function runOfflineBenchmark<T extends PublicExample>(
     ];
     if (leaked.length)
       throw new Error(`Held-out ids were exposed to the loop: ${leaked.join(", ")}`);
-    perSeed.push({ seed, leakedIds: leaked, baseline, oneShot, controller, split });
+    perSeed.push({ seed, leakedIds: leaked, baseline, strongPrompt, oneShot, controller, split });
   }
+  if (options.decisionLogPath) writeDecisionLog(options.decisionLogPath, decisionLogs);
   const regression = await runRegression(task, perSeed[0]!.split);
   const judgment = judgeRegression(regression);
+  const minimumEffect = options.minimumEffect ?? 0;
+  const caveatRows = options.sizes === undefined ? FULL_AUDIT_ROWS : sizes.audit;
   const gain = observedGainRequired({
-    auditRows: FULL_AUDIT_ROWS,
+    auditRows: caveatRows,
     minimumImprovement,
     alpha: PRODUCT_ALPHA,
   });
+  const analysis = analyzeSeeds(
+    perSeed.map((row) => ({
+      seed: row.seed,
+      baseline: row.baseline.items,
+      strongPrompt: row.strongPrompt.items,
+      oneShot: row.oneShot.heldOut.items,
+      controllerServed: row.controller.heldOut.items,
+      controllerUngated: row.controller.ungated?.items ?? null,
+      servedReused: row.controller.servedReused,
+      ungatedReused: row.controller.ungatedReused,
+    })),
+  );
   const report: OfflineReport = {
     schemaVersion: 1,
     harness: `loopiter-offline-${task.id}`,
@@ -168,11 +227,18 @@ export async function runOfflineBenchmark<T extends PublicExample>(
     regressionMinimumImprovement: PRODUCT_MINIMUM_IMPROVEMENT,
     promptCapCharacters: task.promptCap,
     promptVersion: task.promptVersion,
+    strongPromptVersion: task.strongPromptVersion,
+    analysisPlan: analysis.analysisPlan,
+    analysisPlanSha256: analysis.analysisPlanSha256,
+    headline: analysis.headline,
+    comparisons: analysis.comparisons,
+    promptSensitivity: analysis.promptSensitivity,
+    armFailures: emptyArmFailures(),
     auditCaveat: {
-      auditRows: FULL_AUDIT_ROWS,
+      auditRows: caveatRows,
       alpha: PRODUCT_ALPHA,
       observedGainRequired: gain,
-      note: caveat(minimumImprovement, gain),
+      note: caveat(caveatRows, minimumImprovement, gain, minimumEffect),
     },
     splits: {
       optimization: sizes.optimization,
@@ -185,6 +251,11 @@ export async function runOfflineBenchmark<T extends PublicExample>(
       baseline: {
         served: viewOf(perSeed.map((row) => row.baseline), samples, bootstrapSeed),
         ungated: null,
+      },
+      strongPrompt: {
+        served: viewOf(perSeed.map((row) => row.strongPrompt), samples, bootstrapSeed),
+        ungated: null,
+        gates: "none",
       },
       oneShot: {
         served: viewOf(perSeed.map((row) => row.oneShot.heldOut), samples, bootstrapSeed),
@@ -207,6 +278,7 @@ export async function runOfflineBenchmark<T extends PublicExample>(
       seed: row.seed,
       leakedIds: row.leakedIds,
       baseline: row.baseline,
+      strongPrompt: row.strongPrompt,
       oneShot: {
         state: row.oneShot.state,
         gates: "none" as const,
@@ -221,6 +293,8 @@ export async function runOfflineBenchmark<T extends PublicExample>(
         baselineVersion: row.controller.baselineVersion,
         served: row.controller.heldOut,
         ungated: row.controller.ungated,
+        servedReused: row.controller.servedReused,
+        ungatedReused: row.controller.ungatedReused,
         transitions: row.controller.transitions,
       },
     })),
@@ -239,6 +313,7 @@ async function runRegression<T extends PublicExample>(
 ): Promise<RegressionEvidence> {
   const runner = mockRunner(task);
   const baseline = await scoreHeldOut(task, runner, task.baselinePrompt, split.heldOut);
+  const baselineHeldOut = { promptHash: promptHash(task.baselinePrompt), result: baseline };
   const harmful = await runController({
     task,
     split,
@@ -246,6 +321,7 @@ async function runRegression<T extends PublicExample>(
     mode: "harmful",
     observation: "honest",
     minimumImprovement: PRODUCT_MINIMUM_IMPROVEMENT,
+    baselineHeldOut,
     batchSize: Math.max(split.validation.length, split.audit.length),
     observeChunk: split.production.length,
     latencyMs: 120_000,
@@ -260,6 +336,7 @@ async function runRegression<T extends PublicExample>(
     mode: "improve",
     observation: "fail",
     minimumImprovement: PRODUCT_MINIMUM_IMPROVEMENT,
+    baselineHeldOut,
     batchSize: Math.max(split.validation.length, split.audit.length),
     observeChunk: split.production.length,
     latencyMs: 120_000,
@@ -302,14 +379,19 @@ export function renderMarkdown(report: OfflineReport): string {
     "",
     `minimumImprovement ${report.minimumImprovement}. ${report.auditCaveat.note}`,
     "",
+    `Analysis plan: ${report.analysisPlan}.`,
+    `Headline (${report.headline.name}): ${report.headline.verdict}. ${report.headline.statement}`,
+    `Prompt sensitivity: ${fmt(report.promptSensitivity.score)}.`,
+    "",
     "| Arm | Served primary | Ungated primary |",
     "| --- | ---: | ---: |",
     `| Frozen baseline | ${fmt(report.arms.baseline.served.primary.rate)} |  |`,
+    `| Strong prompt | ${fmt(report.arms.strongPrompt.served.primary.rate)} |  |`,
     `| One-shot rewrite | ${fmt(report.arms.oneShot.served.primary.rate)} | ${fmt(report.arms.oneShot.ungated.primary.rate)} |`,
     `| Autonomous controller | ${fmt(report.arms.controller.served.primary.rate)} | ${report.arms.controller.ungated ? fmt(report.arms.controller.ungated.primary.rate) : ""} |`,
     "",
     report.regression.passed
-      ? "Regression check passed. The validation gate rejected the harmful candidate."
+      ? "Regression check passed. The harmful candidate was not served."
       : `Regression check failed. ${report.regression.failures.join(" ")}`,
     "",
     `Overall: ${report.passed ? "PASS" : "FAIL"}.`,
@@ -318,13 +400,18 @@ export function renderMarkdown(report: OfflineReport): string {
   return lines.join("\n");
 }
 
-function caveat(minimumImprovement: number, required: number): string {
+function caveat(
+  auditRows: number,
+  minimumImprovement: number,
+  required: number,
+  minimumEffect: number,
+): string {
   const floor = describeAuditFloor({
     minimumImprovement: PRODUCT_MINIMUM_IMPROVEMENT,
     range: [0, 1],
     alpha: PRODUCT_ALPHA,
   });
-  return `The paired Hoeffding audit at ${FULL_AUDIT_ROWS} rows needs an observed gain above ${required.toFixed(3)} when minimumImprovement is ${minimumImprovement}. With the product default of ${PRODUCT_MINIMUM_IMPROVEMENT} that is about 19 percentage points, so a smaller real gain is rejected. ${floor}`;
+  return `Acceptance uses the lower bound of a two-sided paired bootstrap interval. A candidate is kept when that bound is above minimumEffect ${minimumEffect}. Validation and audit use the same rule, and an accepted one-shot rewrite becomes the incumbent later rounds must beat. The paired Hoeffding figure for ${auditRows} rows at minimumImprovement ${minimumImprovement} is an observed gain above ${required.toFixed(3)}. ${floor}`;
 }
 
 export function viewOf(rates: RateDraft[], samples: number, seed: number): ScoreView {
@@ -354,6 +441,7 @@ function metric(
       upper: bootstrap.upper,
       samples: bootstrap.samples,
       seed: bootstrap.seed,
+      unit: "seed",
     },
     wilson: {
       successes: wilson.successes,
@@ -377,6 +465,7 @@ function optionalInterval(
     upper: bootstrap.upper,
     samples: bootstrap.samples,
     seed: bootstrap.seed,
+    unit: "seed",
   };
 }
 

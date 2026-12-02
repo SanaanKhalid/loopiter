@@ -18,7 +18,7 @@ from uuid import uuid4
 from .._validation import LoopiterError
 from .context import guidance_messages, replace_guidance
 from .observe import CaptureClient
-from .privacy import capture_payload, json_size
+from .privacy import capture_payload, json_size, redact_capture
 
 
 def _json(value):
@@ -66,6 +66,65 @@ def _record(value):
     return value if isinstance(value, dict) else None
 
 
+def _index(value):
+    return value if type(value) is int else 0
+
+
+_RESPONSE_TEXT = {
+    "response.output_text.delta": "content",
+    "response.refusal.delta": "refusal",
+    "response.reasoning_text.delta": "reasoning",
+    "response.reasoning_summary_text.delta": "reasoning",
+}
+_RESPONSE_ARGUMENTS = {
+    "response.function_call_arguments.delta",
+    "response.mcp_call_arguments.delta",
+}
+
+
+def _redact_arguments(raw):
+    """JSON arguments get the same key redaction as an object payload."""
+    text = raw.strip()
+    if not text.startswith("{") and not text.startswith("["):
+        return raw
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return raw
+    if not isinstance(parsed, (dict, list)):
+        return raw
+    return redact_capture(parsed)
+
+
+def _join_parts(row, field):
+    parts = row.get("parts") or {}
+    if not parts:
+        return row.get(field) or ""
+    chunks = [parts[index][field] for index in sorted(parts) if parts[index][field]]
+    return "\n".join(chunks)
+
+
+def _omit_partial(value):
+    stream = value.get("stream") if isinstance(value, dict) else None
+    outputs = stream.get("outputs") if isinstance(stream, dict) else []
+    kept = []
+    for item in outputs if isinstance(outputs, list) else []:
+        if not isinstance(item, dict):
+            continue
+        stored = {}
+        if type(item.get("index")) is int:
+            stored["index"] = item["index"]
+        if isinstance(item.get("id"), str):
+            stored["id"] = item["id"]
+        if isinstance(item.get("finishReason"), str):
+            stored["finishReason"] = item["finishReason"]
+        kept.append(stored)
+    next_stream = {"outputs": kept, "truncated": True}
+    if isinstance(stream, dict) and "usage" in stream:
+        next_stream["usage"] = stream["usage"]
+    return {"stream": next_stream}
+
+
 def _assemble_stream(events):
     outputs = {}
     usage = None
@@ -78,6 +137,7 @@ def _assemble_stream(events):
                 "content": "",
                 "refusal": "",
                 "tool_calls": {},
+                "parts": {},
                 "id": None,
                 "finish_reason": None,
             }
@@ -98,18 +158,25 @@ def _assemble_stream(events):
         if _record(record.get("usage")) is not None:
             usage = record["usage"]
         kind = record.get("type") if isinstance(record.get("type"), str) else ""
-        if kind.endswith(".delta") and isinstance(record.get("delta"), str):
-            index = record["output_index"] if isinstance(record.get("output_index"), int) else 0
-            row = ensure(index)
-            if "function_call" in kind or "tool_call" in kind:
-                call = tool(row, 0)
+        if (
+            kind.startswith("response.")
+            and kind.endswith(".delta")
+            and isinstance(record.get("delta"), str)
+        ):
+            row = ensure(_index(record.get("output_index")))
+            if kind in _RESPONSE_ARGUMENTS:
+                call = tool(row, _index(record.get("content_index")))
                 call["arguments"] += record["delta"]
                 if isinstance(record.get("item_id"), str) and not call["id"]:
                     call["id"] = record["item_id"]
-            elif "refusal" in kind:
-                row["refusal"] += record["delta"]
             else:
-                row["content"] += record["delta"]
+                field = _RESPONSE_TEXT.get(kind, "other")
+                content_index = _index(record.get("content_index"))
+                part = row["parts"].get(content_index)
+                if part is None:
+                    part = {"content": "", "refusal": "", "reasoning": "", "other": ""}
+                    row["parts"][content_index] = part
+                part[field] += record["delta"]
             continue
         response = _record(record.get("response"))
         if kind.startswith("response.") and response is not None:
@@ -124,7 +191,7 @@ def _assemble_stream(events):
             item = _record(choice)
             if item is None:
                 continue
-            index = item["index"] if isinstance(item.get("index"), int) else 0
+            index = _index(item.get("index"))
             row = ensure(index)
             if isinstance(record.get("id"), str):
                 row["id"] = record["id"]
@@ -150,9 +217,7 @@ def _assemble_stream(events):
                 call_record = _record(entry)
                 if call_record is None:
                     continue
-                call_index = (
-                    call_record["index"] if isinstance(call_record.get("index"), int) else 0
-                )
+                call_index = _index(call_record.get("index"))
                 call = tool(row, call_index)
                 if isinstance(call_record.get("id"), str) and not call["id"]:
                     call["id"] = call_record["id"]
@@ -171,9 +236,17 @@ def _assemble_stream(events):
             stored["id"] = row["id"]
         if row["finish_reason"]:
             stored["finishReason"] = row["finish_reason"]
-        stored["content"] = row["content"]
-        if row["refusal"]:
-            stored["refusal"] = row["refusal"]
+        content = _join_parts(row, "content")
+        refusal = _join_parts(row, "refusal")
+        reasoning = _join_parts(row, "reasoning")
+        other = _join_parts(row, "other")
+        stored["content"] = content
+        if refusal:
+            stored["refusal"] = refusal
+        if reasoning:
+            stored["reasoning"] = reasoning
+        if other:
+            stored["other"] = other
         calls = []
         for call_index in sorted(row["tool_calls"]):
             call = row["tool_calls"][call_index]
@@ -182,7 +255,7 @@ def _assemble_stream(events):
                 stored_call["id"] = call["id"]
             if call["name"]:
                 stored_call["name"] = call["name"]
-            stored_call["arguments"] = call["arguments"]
+            stored_call["arguments"] = _redact_arguments(call["arguments"])
             calls.append(stored_call)
         if calls:
             stored["toolCalls"] = calls
@@ -248,6 +321,8 @@ class _Capture:
             else:
                 if output is None and policy and policy.get("mode") == "redacted":
                     value = _assemble_stream(self.events)
+                    if status not in ("completed", "incomplete"):
+                        value = _omit_partial(value)
                 else:
                     value = {"events": self.events} if output is None else _json(output)
             if self.owner.strict_output_bytes and (
