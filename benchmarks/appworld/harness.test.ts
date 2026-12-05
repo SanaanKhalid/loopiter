@@ -718,6 +718,43 @@ test("missing prices are refused for a live run and for an estimate", () => {
   assert.equal(`${live.stdout}${live.stderr}`.includes(KEY), false);
 });
 
+test("a pre-existing ledger total does not spend this run's cap", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-ledger-"));
+  const path = join(directory, "ledger.json");
+  await writeFile(
+    path,
+    `${JSON.stringify({
+      schemaVersion: 1,
+      currency: "USD",
+      totalMicroUsd: 5_000_000,
+      calls: 2,
+      attempts: 2,
+      inputTokens: 10,
+      outputTokens: 4,
+      cachedInputTokens: 0,
+      warnCrossed: true,
+      updatedAt: "2020-01-01T00:00:00.000Z",
+    })}\n`,
+  );
+  const prices = { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 1 };
+  const ledger = await LiveLedger.open(
+    path,
+    { totalMicroUsd: 1_000, invocationMicroUsd: 1_000_000, warnMicroUsd: 1_000 },
+    prices,
+    { perRun: true },
+  );
+  assert.equal(ledger.totalMicroUsd, 5_000_000);
+  const small = { input: 100, output: 0, cached: 0 };
+  assert.equal(ledger.allow(small, true), true);
+  const held = await ledger.beginAttempt(small);
+  await ledger.finishAttempt(held, small, true);
+  assert.ok(ledger.totalMicroUsd > 5_000_000);
+  assert.equal(ledger.allow({ input: 2_000, output: 0, cached: 0 }, false), false);
+  assert.equal(ledger.stopReason, "total_cap");
+  const saved = JSON.parse(await readFile(path, "utf8")) as { totalMicroUsd: number };
+  assert.equal(saved.totalMicroUsd, ledger.totalMicroUsd);
+});
+
 test("a provider failure is an incomplete infra error and is left out of the success rate", async () => {
   const directory = await mkdtemp(join(tmpdir(), "appworld-infra-"));
   const model = new FakeChatModel((messages) => {

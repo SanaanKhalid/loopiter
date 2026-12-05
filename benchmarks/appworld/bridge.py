@@ -231,16 +231,40 @@ class SessionWorker:
             raise RuntimeError("Worker result was empty.")
         return result
 
-    def close(self) -> None:
-        if self._proc.poll() is not None:
-            return
-        if self._proc.stdin is not None:
-            self._proc.stdin.close()
-        self._proc.terminate()
+    def close(self) -> str | None:
+        """Stop the worker. A denied signal is reported and does not drop a score."""
+        proc = self._proc
+        if proc.poll() is not None:
+            return None
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
         try:
-            self._proc.wait(timeout=2)
+            proc.wait(timeout=5)
+            return None
         except subprocess.TimeoutExpired:
-            self._proc.kill()
+            pass
+        warning: str | None = None
+        for stop in (proc.terminate, proc.kill):
+            if proc.poll() is not None:
+                break
+            try:
+                stop()
+            except PermissionError as error:
+                text = " ".join(str(error).split()) or error.__class__.__name__
+                warning = warning or text[:500]
+            except OSError as error:
+                if getattr(error, "errno", None) != 1:
+                    raise
+                text = " ".join(str(error).split()) or error.__class__.__name__
+                warning = warning or text[:500]
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        return warning
 
 
 def open_world(task_id: str, experiment_name: str, source: object = "official") -> dict:
@@ -280,9 +304,16 @@ def close_world(session: str) -> dict:
     if not isinstance(worker, SessionWorker):
         raise RuntimeError("Unknown environment session.")
     try:
-        return worker.call({"op": "close"})
+        result = worker.call({"op": "close"})
     finally:
-        worker.close()
+        warning = worker.close()
+    if warning:
+        existing = result.get("close_warning")
+        if isinstance(existing, str) and existing:
+            result["close_warning"] = f"{existing} {warning}"[:500]
+        else:
+            result["close_warning"] = warning
+    return result
 
 
 def render_session(session: str, path: str) -> dict:
@@ -403,7 +434,7 @@ def task_base_copy_dir(task_id: str, experiment_name: str) -> str:
     root = os.environ.get("APPWORLD_ROOT") or os.getcwd()
     name = sanitize_experiment_name(experiment_name)
     output_dir = os.path.realpath(os.path.join(root, "experiments", "outputs", name))
-    dest = os.path.realpath(os.path.join(output_dir, "tasks", task_id, "base_dbs"))
+    dest = os.path.realpath(os.path.join(output_dir, "base_db_copies", task_id, "base_dbs"))
     if not dest.startswith(output_dir + os.sep):
         raise RuntimeError("Task id is not valid for a per-task copy.")
     return dest
@@ -437,8 +468,29 @@ def copy_base_dbs(task_id: str, experiment_name: str) -> str | None:
     return dest
 
 
+def appworld_db_module():
+    """The database lookup module. Older installs use model_lib; later releases use lib.models.db."""
+    model_lib = None
+    model_lib_error: Exception | None = None
+    try:
+        import appworld.apps.model_lib as model_lib
+    except ImportError as error:
+        model_lib_error = error
+    if model_lib is not None and hasattr(model_lib, "get_db_home_path"):
+        return model_lib
+    try:
+        from appworld.apps.lib.models import db as dbmod
+    except ImportError as error:
+        if model_lib_error is not None:
+            raise error from model_lib_error
+        raise
+    if not hasattr(dbmod, "get_db_home_path"):
+        raise ImportError("AppWorld database lookup was not found.")
+    return dbmod
+
+
 def use_task_base_dbs(dest: str) -> None:
-    from appworld.apps.lib.models import db as dbmod
+    dbmod = appworld_db_module()
 
     holder = getattr(dbmod, "_loopiter_base_dbs", None)
     if isinstance(holder, dict):

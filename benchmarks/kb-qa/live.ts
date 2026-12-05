@@ -466,6 +466,9 @@ export class LiveLedger {
   warnCrossed = false;
   rejectedAttempts = 0;
   stopReason: LiveStopReason | null = null;
+  /** When set, hard and warn caps apply to spend since this ledger was opened. */
+  private runCaps = false;
+  private runBaselineMicroUsd = 0;
 
   constructor(
     readonly caps: {
@@ -492,6 +495,7 @@ export class LiveLedger {
     path: string,
     caps: LiveLedger["caps"],
     prices: LivePrices,
+    options?: { perRun?: boolean },
   ): Promise<LiveLedger> {
     const ledger = new LiveLedger(caps, prices, path);
     const bound = boundAbort(REPORT_IO_MS);
@@ -499,7 +503,10 @@ export class LiveLedger {
       ledger.restore(await readFile(path, { encoding: "utf8", signal: bound.signal }));
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT") return ledger;
+      if (code === "ENOENT") {
+        if (options?.perRun) ledger.limitCapsToThisRun();
+        return ledger;
+      }
       if (bound.signal.aborted)
         throw new LiveGateError("Spend ledger read timed out. Refusing to start.");
       throw new LiveGateError(
@@ -508,7 +515,18 @@ export class LiveLedger {
     } finally {
       bound.done();
     }
+    if (options?.perRun) ledger.limitCapsToThisRun();
     return ledger;
+  }
+
+  /** Hard and warn caps apply to spend recorded after this call. The shared total stays. */
+  limitCapsToThisRun(): void {
+    this.runCaps = true;
+    this.runBaselineMicroUsd = this.totalMicroUsd;
+  }
+
+  private spendAgainstCap(): number {
+    return this.runCaps ? this.totalMicroUsd - this.runBaselineMicroUsd : this.totalMicroUsd;
   }
 
   worstMicro(tokens: TokenUse): number {
@@ -521,7 +539,8 @@ export class LiveLedger {
 
   allow(tokens: TokenUse, stopAtWarn: boolean): boolean {
     if (this.stopReason) return false;
-    if (stopAtWarn && this.totalMicroUsd >= this.caps.warnMicroUsd) {
+    const spent = this.spendAgainstCap();
+    if (stopAtWarn && spent >= this.caps.warnMicroUsd) {
       this.stopReason = "warn";
       return false;
     }
@@ -530,7 +549,7 @@ export class LiveLedger {
       this.stopReason = "invocation_cap";
       return false;
     }
-    if (this.totalMicroUsd + worst > this.caps.totalMicroUsd) {
+    if (spent + worst > this.caps.totalMicroUsd) {
       this.stopReason = "total_cap";
       return false;
     }
@@ -594,10 +613,11 @@ export class LiveLedger {
       this.calls += 1;
       this.invocationCalls += 1;
     }
-    if (this.totalMicroUsd > this.caps.totalMicroUsd) this.stopReason = "total_cap";
+    const spent = this.spendAgainstCap();
+    if (spent > this.caps.totalMicroUsd) this.stopReason = "total_cap";
     if (this.invocationMicroUsd > this.caps.invocationMicroUsd)
       this.stopReason = "invocation_cap";
-    if (this.totalMicroUsd >= this.caps.warnMicroUsd) this.warnCrossed = true;
+    if (spent >= this.caps.warnMicroUsd) this.warnCrossed = true;
     await this.persist(signal);
   }
 

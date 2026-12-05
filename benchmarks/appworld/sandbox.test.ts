@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -253,3 +254,162 @@ test(
     assert.match(stdout, /copy ok/);
   },
 );
+
+test(
+  "sandboxed execution opens and closes a task with the installed database lookup",
+  { skip: darwin && existsSync("/usr/bin/sandbox-exec") ? false : "sandboxed execution runs on macOS" },
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "appworld-worker-"));
+    const home = join(root, "home");
+    const appworld = join(root, "appworld");
+    const scratch = join(root, "scratch");
+    const py = join(appworld, "py");
+    const pkg = join(py, "appworld");
+    const outputDir = join(appworld, "experiments", "outputs", "loopiter-testrun-baseline");
+    await mkdir(join(appworld, "data", "base_dbs"), { recursive: true });
+    await mkdir(join(pkg, "apps"), { recursive: true });
+    await mkdir(outputDir, { recursive: true });
+    await mkdir(home, { recursive: true });
+    await mkdir(scratch, { recursive: true });
+    await writeFile(join(appworld, "data", "base_dbs", "api_docs.db"), "template");
+    await writeFile(join(pkg, "__init__.py"), FAKE_APPWORLD_INIT);
+    await writeFile(join(pkg, "task.py"), FAKE_APPWORLD_TASK);
+    await writeFile(join(pkg, "apps", "__init__.py"), "");
+    await writeFile(join(pkg, "apps", "model_lib.py"), FAKE_MODEL_LIB);
+    const python = process.env.APPWORLD_PYTHON || "python3";
+    const pythonRoots = resolvePythonRoots(python);
+    const binary = pythonRoots[0];
+    if (!binary) throw new Error("Python executable was not resolved.");
+    const bridge = join(repoRoot(import.meta.url), "benchmarks/appworld/bridge.py");
+    const profile = sandboxProfile({
+      appworldRoot: appworld,
+      pythonRoots,
+      bridgePath: bridge,
+      home,
+      tempDir: scratch,
+      writableRoots: [outputDir],
+    });
+    const profilePath = join(scratch, "profile.sb");
+    await writeFile(profilePath, profile);
+    const child = spawn("/usr/bin/sandbox-exec", ["-f", profilePath, "--", binary, bridge, "--worker"], {
+      cwd: scratch,
+      env: {
+        PATH: process.env.PATH ?? "",
+        HOME: home,
+        TMPDIR: scratch,
+        APPWORLD_ROOT: appworld,
+        PYTHONPATH: py,
+        LANG: process.env.LANG,
+        PYTHONUNBUFFERED: "1",
+        PYTHONDONTWRITEBYTECODE: "1",
+        PYTHONNOUSERSITE: "1",
+      },
+    });
+    const stderr = collect(child, "stderr");
+    const opened = JSON.parse(await request(child, { op: "open", task_id: "task_1", experiment_name: "loopiter-testrun-baseline" }, stderr));
+    assert.equal(opened.ok, true, stderr.text);
+    const copy = join(outputDir, "base_db_copies", "task_1", "base_dbs", "api_docs.db");
+    assert.equal(await readFile(copy, "utf8"), "template");
+    assert.equal(existsSync(join(outputDir, "tasks", "task_1", "base_dbs")), false);
+    const closed = JSON.parse(await request(child, { op: "close" }, stderr));
+    assert.equal(closed.ok, true, stderr.text);
+    assert.equal(closed.result.success, true);
+    assert.equal(closed.result.pass_count, 1);
+    assert.equal(existsSync(copy), false);
+    child.stdin?.end();
+    const status = await exited(child, stderr);
+    assert.equal(status, 0, stderr.text);
+  },
+);
+
+const FAKE_APPWORLD_INIT = `import os, shutil
+
+class AppWorld:
+    def __init__(self, task_id, experiment_name, **kwargs):
+        root = os.environ["APPWORLD_ROOT"]
+        task_dir = os.path.join(root, "experiments", "outputs", experiment_name, "tasks", task_id)
+        os.makedirs(task_dir, exist_ok=True)
+        shutil.rmtree(task_dir, ignore_errors=True)
+        os.makedirs(task_dir, exist_ok=True)
+        import appworld.apps.model_lib as db
+        path = db.get_db_home_path("disk", "base")
+        db_path = os.path.join(path, "api_docs.db")
+        fd = os.open(db_path, os.O_RDWR)
+        os.close(fd)
+        self.task = type("TaskView", (), {"instruction": "Do the task.", "supervisor": {}, "app_descriptions": {}})()
+
+    def evaluate(self):
+        return type("Tracker", (), {"success": True, "pass_count": 1, "fail_count": 0, "num_tests": 1, "difficulty": 1})()
+
+    def close(self):
+        return None
+
+def load_task_ids(name):
+    return ["task_1"]
+`;
+
+const FAKE_APPWORLD_TASK = `class Task:
+    pass
+
+def task_id_to_generator_id(task_id):
+    return "scenario"
+`;
+
+const FAKE_MODEL_LIB = `import os
+from functools import cache, lru_cache
+
+@cache
+def get_db_home_path(storage_type, type, task_id=None, experiment_name="default", only_users=False):
+    root = os.environ.get("APPWORLD_ROOT", ".")
+    if storage_type == "disk" and type == "base":
+        return os.path.join(root, "data", "base_dbs")
+    return os.path.join(root, "other")
+
+@lru_cache(maxsize=8)
+def get_direct_cached_sqlite3_connection(path):
+    return path
+`;
+
+function collect(child: ChildProcess, stream: "stderr"): { text: string } {
+  const bucket = { text: "" };
+  child[stream]?.setEncoding("utf8");
+  child[stream]?.on("data", (chunk: string) => {
+    bucket.text += chunk;
+  });
+  return bucket;
+}
+
+function request(child: ChildProcess, payload: unknown, stderr: { text: string }): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let buf = "";
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error(`worker timed out\n${buf}\n${stderr.text}`));
+    }, 20000);
+    const onData = (chunk: string) => {
+      buf += chunk;
+      const nl = buf.indexOf("\n");
+      if (nl < 0) return;
+      clearTimeout(timer);
+      child.stdout?.off("data", onData);
+      resolve(buf.slice(0, nl));
+    };
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", onData);
+    child.stdin?.write(`${JSON.stringify(payload)}\n`);
+  });
+}
+
+function exited(child: ChildProcess, stderr: { text: string }): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error(`worker did not exit\\n${stderr.text}`));
+    }, 20000);
+    child.on("error", reject);
+    child.on("close", (status) => {
+      clearTimeout(timer);
+      resolve(status ?? 1);
+    });
+  });
+}

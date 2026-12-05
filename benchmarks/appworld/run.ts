@@ -574,6 +574,17 @@ function positiveInt(raw: string, name: string, max?: number): number {
 export async function main(argv = process.argv, env = process.env): Promise<number> {
   const secrets = secretValues(env);
   try {
+    if (argv.includes("--help")) {
+      process.stdout.write(
+        [
+          "Run the AppWorld harness.",
+          "--hard-cap-usd and --warn-usd limit this run's spend.",
+          "The shared ledger still records the cumulative total.",
+          "",
+        ].join("\n"),
+      );
+      return 0;
+    }
     const arms = parseArms(option(argv, "--arms"));
     const seeds = positiveInt(option(argv, "--seeds") ?? "1", "--seeds", 1);
     if (seeds !== 1) throw new Error("This harness runs one seed. Pass --seeds 1.");
@@ -633,11 +644,16 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
     const prompt = resolveReactPrompt(root, option(argv, "--react-prompt"));
     const maxOutput = outputTokenCap(option(argv, "--max-output-tokens") ?? env.LOOPITER_BENCH_PREDICT_MAX_OUTPUT_TOKENS);
     const pace = paceFromEnv(env);
-    const ledger = await LiveLedger.open(join(ledgerDir, "ledger.json"), {
-      totalMicroUsd: usdToMicro(hardUsd),
-      invocationMicroUsd: usdToMicro(hardUsd),
-      warnMicroUsd: usdToMicro(warnUsd),
-    }, prices);
+    const ledger = await LiveLedger.open(
+      join(ledgerDir, "ledger.json"),
+      {
+        totalMicroUsd: usdToMicro(hardUsd),
+        invocationMicroUsd: usdToMicro(hardUsd),
+        warnMicroUsd: usdToMicro(warnUsd),
+      },
+      prices,
+      { perRun: true },
+    );
     const reasoningEffort = reasoningEffortOf(env);
     const azure = new AzureChatModel({
       endpoint,

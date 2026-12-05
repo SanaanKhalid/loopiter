@@ -8,6 +8,7 @@
 
 ### Minor
 
+- Sandboxed execution opens an AppWorld task with the installed database lookup and keeps each task's database copy outside the folder a task start clears. Per-task copy paths are validated. The copy is removed when the task closes. A score is kept when stopping the worker is denied after evaluation. `--hard-cap-usd` and `--warn-usd` limit this run's spend. The shared ledger still records the cumulative total.
 - Sandboxed execution keeps AppWorld task data read-only. Each task uses its own copy of the shared databases in that run's output directory, and the copy is removed when the task closes. Per-task copy paths are validated. A score is kept when closing the task reports an error after evaluation, and the report lists those tasks.
 - A challenge-source AppWorld run opens challenge tasks only. An official run still refuses them. In-context solutions stay on the official train split.
 - The AppWorld harness can draw every evaluation and optimization split from the challenge list. Scenarios stay inside one split. In-context demos always come from the official train split. The official source is unchanged, and `gepa` stays refused. `--estimate` accepts the challenge source.
