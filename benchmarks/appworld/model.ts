@@ -176,9 +176,11 @@ export class BudgetedModel implements ChatModel {
       });
       let sent = false;
       let settled = false;
+      let paceId: number | null = null;
       try {
         await this.requests.acquire(undefined, context?.signal);
-        await this.tokens.acquire(worst.input + worst.output, undefined, context?.signal);
+        const paced = await this.tokens.acquire(worst.input + worst.output, undefined, context?.signal);
+        paceId = paced.id;
         const run = async () => {
           sent = true;
           return this.inner.complete(messages, context);
@@ -195,19 +197,25 @@ export class BudgetedModel implements ChatModel {
           output: result.outputTokens,
           cached: Math.min(result.cachedInputTokens, result.inputTokens),
         };
+        this.tokens.settle(paced.id, actual.input + actual.output);
         await this.lock(() => this.ledger.finishAttempt(held, actual, true, context?.signal));
         settled = true;
         return result;
       } catch (error) {
         if (!settled) {
-          if (sent)
-            await this.lock(() => this.ledger.finishAttempt(held, worst, false, context?.signal));
-          else await this.lock(() => this.ledger.releaseAttempt(held, context?.signal));
+          const usage = sent ? usageFrom(error) : null;
+          if (paceId !== null) this.tokens.settle(paceId, usage ? usage.input + usage.output : 0);
+          if (!sent)
+            await this.lock(() => this.ledger.releaseAttempt(held, context?.signal));
+          else if (usage)
+            await this.lock(() => this.ledger.finishAttempt(held, usage, false, context?.signal));
+          else await this.lock(() => this.ledger.releaseUnbilled(held, context?.signal));
         }
         if (error instanceof CapStop || error instanceof AuthStop) throw error;
         const redacted = new Error(redactSecrets(errorText(error), this.secrets));
         if (error instanceof RetryableStatus && attempt < maxAttempts) {
           last = redacted;
+          console.error(retryLine(error, attempt, maxAttempts));
           const wait = rateLimitDelayMs({
             headers: error.headers,
             retryIndex: attempt,
@@ -313,6 +321,25 @@ export class AzureChatModel implements ChatModel {
       reasoningTokens: reasoning,
     };
   }
+}
+
+function usageFrom(error: unknown): TokenUse | null {
+  if (!error || typeof error !== "object" || !("usage" in error)) return null;
+  const usage = (error as { usage?: Partial<TokenUse> }).usage;
+  if (!usage) return null;
+  const input = usage.input;
+  const output = usage.output;
+  const cached = usage.cached ?? 0;
+  if (typeof input !== "number" || typeof output !== "number") return null;
+  if (!Number.isInteger(input) || !Number.isInteger(output) || !Number.isInteger(cached)) return null;
+  if (input < 0 || output < 0 || cached < 0 || cached > input) return null;
+  return { input, output, cached };
+}
+
+function retryLine(error: unknown, attempt: number, maxAttempts: number): string {
+  if (error instanceof RetryableStatus) return `retrying after HTTP ${error.status} ${attempt}/${maxAttempts}`;
+  const name = error instanceof Error && error.name ? error.name : "Error";
+  return `retrying after ${name} ${attempt}/${maxAttempts}`;
 }
 
 class RetryableStatus extends Error {

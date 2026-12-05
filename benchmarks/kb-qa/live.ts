@@ -601,6 +601,16 @@ export class LiveLedger {
     await this.persist(signal).catch(() => undefined);
   }
 
+  /** Drop a reservation that was not billed. The attempt stays counted. */
+  async releaseUnbilled(
+    held: { micro: number; tokens: TokenUse },
+    signal?: AbortSignal,
+  ): Promise<void> {
+    this.apply(held.micro, held.tokens, -1);
+    this.noteRejected();
+    await this.persist(signal).catch(() => undefined);
+  }
+
   async finishAttempt(
     held: { micro: number; tokens: TokenUse },
     actual: TokenUse,

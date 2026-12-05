@@ -8,6 +8,7 @@
 
 ### Minor
 
+- A failed AppWorld model attempt that reports no usage does not add to this run's spend. Retries are logged, and pacing uses the tokens the attempt actually used.
 - Sandboxed execution opens an AppWorld task with the installed database lookup and keeps each task's database copy outside the folder a task start clears. Per-task copy paths are validated. The copy is removed when the task closes. A score is kept when stopping the worker is denied after evaluation. `--hard-cap-usd` and `--warn-usd` limit this run's spend. The shared ledger still records the cumulative total.
 - Sandboxed execution keeps AppWorld task data read-only. Each task uses its own copy of the shared databases in that run's output directory, and the copy is removed when the task closes. Per-task copy paths are validated. A score is kept when closing the task reports an error after evaluation, and the report lists those tasks.
 - A challenge-source AppWorld run opens challenge tasks only. An official run still refuses them. In-context solutions stay on the official train split.

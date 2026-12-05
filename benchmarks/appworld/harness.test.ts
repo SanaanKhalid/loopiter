@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { validateChange } from "../../src/improvement-evidence.js";
-import { LiveLedger } from "../kb-qa/live.js";
+import { LiveLedger, liveCostMicroUsd } from "../kb-qa/live.js";
 import { PROMPT_CAP } from "../public/constants.js";
 import { repoRoot } from "../public/paths.js";
 import {
@@ -854,11 +854,24 @@ test("retries record every attempt and stop when the next attempt would exceed t
     secrets: [KEY],
     sleep: async () => undefined,
   });
-  await timeoutBudget.complete(messages);
+  const retryLogs: string[] = [];
+  const previousError = console.error;
+  console.error = (line?: unknown) => {
+    retryLogs.push(String(line));
+  };
+  try {
+    await timeoutBudget.complete(messages);
+  } finally {
+    console.error = previousError;
+  }
+  const actual = liveCostMicroUsd({ input: 2, output: 1, cached: 0 }, prices);
   assert.equal(timeoutCalls, 2);
   assert.equal(timeoutLedger.attempts, 2);
+  assert.equal(timeoutLedger.rejectedAttempts, 1);
   assert.equal(timeoutLedger.calls, 1);
-  assert.ok(timeoutLedger.totalMicroUsd >= timeoutLedger.worstMicro(worst));
+  assert.equal(timeoutLedger.totalMicroUsd, actual);
+  assert.ok(actual < timeoutLedger.worstMicro(worst));
+  assert.deepEqual(retryLogs, ["retrying after HTTP 408 1/4"]);
 
   let serverCalls = 0;
   const serverLedger = await ledgerFor(usdToMicro(10_000_000));
@@ -886,7 +899,9 @@ test("retries record every attempt and stop when the next attempt would exceed t
   await serverBudget.complete(messages);
   assert.equal(serverCalls, 2);
   assert.equal(serverLedger.attempts, 2);
-  assert.ok(serverLedger.totalMicroUsd >= serverLedger.worstMicro(worst));
+  assert.equal(serverLedger.rejectedAttempts, 1);
+  assert.equal(serverLedger.calls, 1);
+  assert.equal(serverLedger.totalMicroUsd, actual);
 
   let cappedCalls = 0;
   const cap = (await LiveLedger.open(join(await mkdtemp(join(tmpdir(), "appworld-cap2-")), "ledger.json"), {
@@ -919,10 +934,120 @@ test("retries record every attempt and stop when the next attempt would exceed t
     secrets: [KEY],
     sleep: async () => undefined,
   });
-  await assert.rejects(() => cappedBudget.complete(messages), (error: unknown) => error instanceof CapStop);
-  assert.equal(cappedCalls, 1);
-  assert.equal(cappedLedger.attempts, 1);
-  assert.ok(cappedLedger.totalMicroUsd > 0);
+  await assert.rejects(() => cappedBudget.complete(messages), /HTTP 502/);
+  assert.equal(cappedCalls, 4);
+  assert.equal(cappedLedger.attempts, 4);
+  assert.equal(cappedLedger.rejectedAttempts, 4);
+  assert.equal(cappedLedger.totalMicroUsd, 0);
+
+  const nearCap = await ledgerFor(timeoutLedger.worstMicro(worst));
+  let nearCalls = 0;
+  const nearModel = new AzureChatModel({
+    endpoint: "https://example.openai.azure.com/",
+    apiKey: KEY,
+    deployment: "deployment-under-test",
+    apiVersion: "v1",
+    maxOutputTokens: 8,
+    timeoutMs: 1_000,
+    fetch: async () => {
+      nearCalls += 1;
+      return new Response(JSON.stringify(okBody), { status: 200 });
+    },
+  });
+  const nearBudget = new BudgetedModel(nearModel, nearCap, {
+    maxOutputTokens: 8,
+    maxTokensPerMinute: 0,
+    maxRequestsPerMinute: 0,
+    stopAtWarn: false,
+    secrets: [KEY],
+    sleep: async () => undefined,
+  });
+  await nearBudget.complete(messages);
+  await assert.rejects(() => nearBudget.complete(messages), (error: unknown) => error instanceof CapStop);
+  assert.equal(nearCalls, 1);
+  assert.equal(nearCap.totalMicroUsd, actual);
+});
+
+test("an unbilled failure releases the reservation and pacing uses actual tokens", async () => {
+  const messages = [{ role: "user" as const, content: "hello" }];
+  const prices = { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 1 };
+  const usage = { input: 2, output: 1, cached: 0 };
+  const ledger = await LiveLedger.open(join(await mkdtemp(join(tmpdir(), "appworld-unbilled-")), "ledger.json"), {
+    totalMicroUsd: 5_000_000,
+    invocationMicroUsd: 5_000_000,
+    warnMicroUsd: 5_000_000,
+  }, prices);
+  let calls = 0;
+  const model = new AzureChatModel({
+    endpoint: "https://example.openai.azure.com/",
+    apiKey: KEY,
+    deployment: "deployment-under-test",
+    apiVersion: "v1",
+    maxOutputTokens: 8,
+    timeoutMs: 1_000,
+    fetch: async () => {
+      calls += 1;
+      throw Object.assign(new Error("socket hang up"), { name: "TypeError" });
+    },
+  });
+  const budget = new BudgetedModel(model, ledger, {
+    maxOutputTokens: 8,
+    maxTokensPerMinute: 0,
+    maxRequestsPerMinute: 0,
+    stopAtWarn: false,
+    secrets: [KEY],
+    sleep: async () => undefined,
+  });
+  await assert.rejects(() => budget.complete(messages), /socket hang up/);
+  assert.equal(calls, 1);
+  assert.equal(ledger.totalMicroUsd, 0);
+  assert.equal(ledger.attempts, 1);
+  assert.equal(ledger.rejectedAttempts, 1);
+
+  const billed = await LiveLedger.open(join(await mkdtemp(join(tmpdir(), "appworld-billed-")), "ledger.json"), {
+    totalMicroUsd: 5_000_000,
+    invocationMicroUsd: 5_000_000,
+    warnMicroUsd: 5_000_000,
+  }, prices);
+  const ok = new AzureChatModel({
+    endpoint: "https://example.openai.azure.com/",
+    apiKey: KEY,
+    deployment: "deployment-under-test",
+    apiVersion: "v1",
+    maxOutputTokens: 800,
+    timeoutMs: 1_000,
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          status: "completed",
+          output: [{ type: "message", content: [{ type: "output_text", text: "ok" }] }],
+          usage: { input_tokens: usage.input, output_tokens: usage.output, input_tokens_details: { cached_tokens: 0 } },
+        }),
+        { status: 200 },
+      ),
+  });
+  const reservation = worstCaseUse(messages, 800);
+  const needed = reservation.input + reservation.output + usage.input + usage.output;
+  const limit = Math.ceil(needed / 0.9) + 10;
+  const sleeps: number[] = [];
+  let now = 0;
+  const paced = new BudgetedModel(ok, billed, {
+    maxOutputTokens: 800,
+    maxTokensPerMinute: limit,
+    maxRequestsPerMinute: 0,
+    stopAtWarn: false,
+    secrets: [KEY],
+    now: () => now,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      now += ms;
+    },
+  });
+  await paced.complete(messages);
+  await paced.complete(messages);
+  assert.deepEqual(sleeps, []);
+  assert.equal(billed.totalMicroUsd, liveCostMicroUsd(usage, prices) * 2);
+  assert.ok(billed.totalMicroUsd < billed.worstMicro(reservation));
 });
 
 test("executed code cannot forge a protocol reply", async () => {
