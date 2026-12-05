@@ -226,6 +226,7 @@ function normalizeEpisode(row: Partial<EpisodeResult>): EpisodeResult {
     failCount: countOrNull(row.failCount),
     numTests: countOrNull(row.numTests),
     difficulty: countOrNull(row.difficulty),
+    ...(typeof row.closeWarning === "string" && row.closeWarning ? { closeWarning: row.closeWarning } : {}),
   };
 }
 

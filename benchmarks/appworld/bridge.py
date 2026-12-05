@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import traceback
@@ -388,11 +389,78 @@ def worker_reply(payload: dict) -> None:
     sys.stdout.flush()
 
 
+def task_base_copy_dir(task_id: str, experiment_name: str) -> str:
+    root = os.environ.get("APPWORLD_ROOT") or os.getcwd()
+    name = sanitize_experiment_name(experiment_name)
+    return os.path.join(root, "experiments", "outputs", name, "tasks", task_id, "base_dbs")
+
+
+def copy_base_dbs(task_id: str, experiment_name: str) -> str | None:
+    """Copy shared template databases into this task's writable output directory.
+
+    AppWorld opens those templates with sqlite3.connect, which asks for write
+    access even when the file is only read. The originals under data/base_dbs
+    stay read-only. get_db_home_path(..., type="base") is then pointed at the copy.
+    """
+    root = os.environ.get("APPWORLD_ROOT") or os.getcwd()
+    source = os.path.join(root, "data", "base_dbs")
+    if not os.path.isdir(source):
+        return None
+    dest = task_base_copy_dir(task_id, experiment_name)
+    os.makedirs(dest, exist_ok=True)
+    copied = False
+    for name in os.listdir(source):
+        src = os.path.join(source, name)
+        if name.startswith(".") or not os.path.isfile(src):
+            continue
+        shutil.copy2(src, os.path.join(dest, name))
+        if name.endswith(".db"):
+            copied = True
+    if not copied:
+        return None
+    use_task_base_dbs(dest)
+    return dest
+
+
+def use_task_base_dbs(dest: str) -> None:
+    from appworld.apps.lib.models import db as dbmod
+
+    holder = getattr(dbmod, "_loopiter_base_dbs", None)
+    if isinstance(holder, dict):
+        holder["path"] = dest
+        _clear_sqlite_connection_cache(dbmod)
+        return
+    original = dbmod.get_db_home_path
+    raw = getattr(original, "__wrapped__", original)
+    state = {"path": dest}
+
+    def get_db_home_path(*args, **kwargs):
+        storage = kwargs.get("storage_type", args[0] if args else None)
+        kind = kwargs.get("type", args[1] if len(args) > 1 else None)
+        only_users = kwargs.get("only_users", args[4] if len(args) > 4 else False)
+        temporary = kwargs.get("temporary", args[5] if len(args) > 5 else False)
+        if storage == "disk" and kind == "base" and state["path"] and not only_users and not temporary:
+            return state["path"]
+        return raw(*args, **kwargs)
+
+    dbmod.get_db_home_path = get_db_home_path
+    dbmod._loopiter_base_dbs = state
+    _clear_sqlite_connection_cache(dbmod)
+
+
+def _clear_sqlite_connection_cache(dbmod: object) -> None:
+    cached = getattr(dbmod, "get_direct_cached_sqlite3_connection", None)
+    if cached is not None and hasattr(cached, "cache_clear"):
+        cached.cache_clear()
+
+
 def worker_open(task_id: str, experiment_name: str) -> dict:
     AppWorld, _, _, task_id_to_generator_id = appworld_modules()
+    name = sanitize_experiment_name(experiment_name)
+    copy_base_dbs(task_id, name)
     world = AppWorld(
         task_id=task_id,
-        experiment_name=sanitize_experiment_name(experiment_name),
+        experiment_name=name,
         load_ground_truth=True,
         ground_truth_mode="minimal",
     )
@@ -416,21 +484,35 @@ def worker_exec(code: str) -> dict:
     return {"output": str(output), "completed": bool(world.task_completed())}  # type: ignore[attr-defined]
 
 
+def _close_world(world: object) -> str | None:
+    try:
+        world.close()  # type: ignore[attr-defined]
+    except Exception as error:  # noqa: BLE001
+        text = " ".join(str(error).split()) or error.__class__.__name__
+        return text[:500]
+    return None
+
+
 def worker_close() -> dict:
     world = worker_state.pop("world", None)
     if world is None:
         raise RuntimeError("Worker has no task.")
     try:
         tracker = world.evaluate()  # type: ignore[attr-defined]
-        return {
-            "success": bool(tracker.success),
-            "pass_count": int(tracker.pass_count),
-            "fail_count": int(tracker.fail_count),
-            "num_tests": int(tracker.num_tests),
-            "difficulty": tracker.difficulty if isinstance(tracker.difficulty, int) else None,
-        }
-    finally:
-        world.close()  # type: ignore[attr-defined]
+    except Exception:
+        _close_world(world)
+        raise
+    result = {
+        "success": bool(tracker.success),
+        "pass_count": int(tracker.pass_count),
+        "fail_count": int(tracker.fail_count),
+        "num_tests": int(tracker.num_tests),
+        "difficulty": tracker.difficulty if isinstance(tracker.difficulty, int) else None,
+    }
+    warning = _close_world(world)
+    if warning:
+        result["close_warning"] = warning
+    return result
 
 
 def worker_probe() -> dict:

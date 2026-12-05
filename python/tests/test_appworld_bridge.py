@@ -4,6 +4,10 @@ The fixture is synthetic. This test does not import AppWorld or commit task data
 """
 
 import importlib.util
+import os
+import sys
+import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -107,6 +111,141 @@ class BridgeTaskAdmissionTest(unittest.TestCase):
             self.bridge.solution_for("ch0_1")
         with self.assertRaisesRegex(RuntimeError, "train tasks only"):
             self.bridge.require_official_train("dev_000", {"train_000"})
+
+
+class Tracker:
+    success = True
+    pass_count = 2
+    fail_count = 1
+    num_tests = 3
+    difficulty = 1
+
+
+class FakeWorld:
+    def __init__(self, evaluate_error=None, close_error=None):
+        self.evaluate_error = evaluate_error
+        self.close_error = close_error
+        self.closed = False
+
+    def evaluate(self):
+        if self.evaluate_error is not None:
+            raise self.evaluate_error
+        return Tracker()
+
+    def close(self):
+        self.closed = True
+        if self.close_error is not None:
+            raise self.close_error
+
+
+class BridgeBaseDbAndCloseTest(unittest.TestCase):
+    def setUp(self):
+        self.bridge = load_bridge()
+        self.bridge.worker_state.clear()
+
+    def test_copy_base_dbs_lands_in_the_task_output(self):
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / "data" / "base_dbs"
+            source.mkdir(parents=True)
+            (source / "api_docs.db").write_bytes(b"template")
+            (source / "model_hashes.json").write_text("{}", encoding="utf-8")
+            (source / "notes").mkdir()
+            previous = os.environ.get("APPWORLD_ROOT")
+            os.environ["APPWORLD_ROOT"] = root
+            pointed = []
+            self.bridge.use_task_base_dbs = pointed.append
+            try:
+                dest = self.bridge.copy_base_dbs("task_1", "loopiter-run-baseline")
+            finally:
+                if previous is None:
+                    os.environ.pop("APPWORLD_ROOT", None)
+                else:
+                    os.environ["APPWORLD_ROOT"] = previous
+            self.assertEqual(
+                dest,
+                str(
+                    Path(root)
+                    / "experiments"
+                    / "outputs"
+                    / "loopiter-run-baseline"
+                    / "tasks"
+                    / "task_1"
+                    / "base_dbs"
+                ),
+            )
+            self.assertEqual((Path(dest) / "api_docs.db").read_bytes(), b"template")
+            self.assertEqual((Path(dest) / "model_hashes.json").read_text(encoding="utf-8"), "{}")
+            self.assertFalse((Path(dest) / "notes").exists())
+            self.assertEqual((source / "api_docs.db").read_bytes(), b"template")
+            self.assertEqual(pointed, [dest])
+
+    def test_base_path_redirect_leaves_other_lookups_alone(self):
+        module = types.ModuleType("appworld.apps.lib.models.db")
+        calls = []
+
+        def original(*args, **kwargs):
+            storage = kwargs.get("storage_type", args[0] if args else None)
+            kind = kwargs.get("type", args[1] if len(args) > 1 else None)
+            task_id = kwargs.get("task_id", args[2] if len(args) > 2 else None)
+            calls.append((storage, kind, task_id))
+            return f"original:{kind}"
+
+        module.get_db_home_path = original
+        cleared = []
+        module.get_direct_cached_sqlite3_connection = types.SimpleNamespace(
+            cache_clear=lambda: cleared.append(True)
+        )
+        parents = {
+            "appworld": types.ModuleType("appworld"),
+            "appworld.apps": types.ModuleType("appworld.apps"),
+            "appworld.apps.lib": types.ModuleType("appworld.apps.lib"),
+            "appworld.apps.lib.models": types.ModuleType("appworld.apps.lib.models"),
+            "appworld.apps.lib.models.db": module,
+        }
+        saved = {name: sys.modules.get(name) for name in parents}
+        sys.modules.update(parents)
+        try:
+            self.bridge.use_task_base_dbs("/tmp/task-copy")
+            home = sys.modules["appworld.apps.lib.models.db"].get_db_home_path
+            self.assertEqual(home("disk", "base"), "/tmp/task-copy")
+            self.assertEqual(home(storage_type="disk", type="base"), "/tmp/task-copy")
+            self.assertEqual(home("disk", "base", None, "exp", True), "original:base")
+            self.assertEqual(home("disk", "task_input", "task_1"), "original:task_input")
+            self.assertEqual(
+                calls,
+                [("disk", "base", None), ("disk", "task_input", "task_1")],
+            )
+            self.assertEqual(cleared, [True])
+            self.bridge.use_task_base_dbs("/tmp/other-task")
+            self.assertEqual(home("disk", "base"), "/tmp/other-task")
+            self.assertEqual(cleared, [True, True])
+        finally:
+            for name, previous in saved.items():
+                if previous is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = previous
+
+    def test_close_keeps_the_score_when_close_fails(self):
+        world = FakeWorld(close_error=PermissionError(1, "Operation not permitted"))
+        self.bridge.worker_state["world"] = world
+        result = self.bridge.worker_close()
+        self.assertTrue(world.closed)
+        self.assertTrue(result["success"])
+        self.assertEqual(result["pass_count"], 2)
+        self.assertEqual(result["fail_count"], 1)
+        self.assertIn("Operation not permitted", result["close_warning"])
+        self.assertNotIn("world", self.bridge.worker_state)
+
+    def test_evaluate_failure_stays_an_error(self):
+        world = FakeWorld(
+            evaluate_error=RuntimeError("evaluation failed"), close_error=PermissionError("close")
+        )
+        self.bridge.worker_state["world"] = world
+        with self.assertRaisesRegex(RuntimeError, "evaluation failed"):
+            self.bridge.worker_close()
+        self.assertTrue(world.closed)
+        self.assertNotIn("world", self.bridge.worker_state)
 
 
 if __name__ == "__main__":

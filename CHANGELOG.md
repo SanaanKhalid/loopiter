@@ -8,6 +8,7 @@
 
 ### Minor
 
+- Sandboxed execution keeps AppWorld task data read-only. Each task uses its own copy of the shared databases in that run's output directory. A score is kept when closing the task reports an error after evaluation.
 - A challenge-source AppWorld run opens challenge tasks only. An official run still refuses them. In-context solutions stay on the official train split.
 - The AppWorld harness can draw every evaluation and optimization split from the challenge list. Scenarios stay inside one split. In-context demos always come from the official train split. The official source is unchanged, and `gepa` stays refused. `--estimate` accepts the challenge source.
 - The AppWorld report directory keeps the playbook candidate and the gate decision beside `report.json`. Resume leaves those files in place.

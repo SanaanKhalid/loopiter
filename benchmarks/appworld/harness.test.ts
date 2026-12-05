@@ -1176,6 +1176,31 @@ test("older episode rows leave evaluator counts unknown", async () => {
   assert.equal(report.evaluation.passCount, null);
 });
 
+test("a close warning stays on the episode without changing the score", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-close-warning-"));
+  const path = join(directory, "episodes.jsonl");
+  await writeFile(
+    path,
+    `${JSON.stringify({
+      taskId: "alpha_001",
+      scenarioId: "alpha",
+      arm: "baseline",
+      split: "held-out",
+      success: true,
+      incomplete: false,
+      stopReason: "completed",
+      passCount: 2,
+      failCount: 1,
+      numTests: 3,
+      closeWarning: "Operation not permitted",
+    })}\n`,
+  );
+  const [row] = await readEpisodes(path);
+  assert.equal(row?.success, true);
+  assert.equal(row?.passCount, 2);
+  assert.equal(row?.closeWarning, "Operation not permitted");
+});
+
 test("concurrent bridge processes keep their own sessions and scenarios", async () => {
   const directory = await mkdtemp(join(tmpdir(), "appworld-sessions-"));
   const script = join(directory, "bridge.py");
