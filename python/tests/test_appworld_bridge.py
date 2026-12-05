@@ -163,18 +163,16 @@ class BridgeBaseDbAndCloseTest(unittest.TestCase):
                     os.environ.pop("APPWORLD_ROOT", None)
                 else:
                     os.environ["APPWORLD_ROOT"] = previous
-            self.assertEqual(
-                dest,
-                str(
-                    Path(root)
-                    / "experiments"
-                    / "outputs"
-                    / "loopiter-run-baseline"
-                    / "tasks"
-                    / "task_1"
-                    / "base_dbs"
-                ),
+            expected = os.path.realpath(
+                Path(root)
+                / "experiments"
+                / "outputs"
+                / "loopiter-run-baseline"
+                / "tasks"
+                / "task_1"
+                / "base_dbs"
             )
+            self.assertEqual(os.path.realpath(dest), expected)
             self.assertEqual((Path(dest) / "api_docs.db").read_bytes(), b"template")
             self.assertEqual((Path(dest) / "model_hashes.json").read_text(encoding="utf-8"), "{}")
             self.assertFalse((Path(dest) / "notes").exists())
