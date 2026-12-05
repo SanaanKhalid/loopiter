@@ -40,6 +40,11 @@ export interface ArmReport {
     numTests: number | null;
     knownTasks: number;
   };
+  /** Tasks whose evaluation finished and whose close still reported an error. */
+  closeWarnings: {
+    count: number;
+    taskIds: string[];
+  };
   pairedVsBaseline: PairedComparison | null;
 }
 
@@ -158,9 +163,27 @@ export function armReport(
     scenarios: scenarios.scenarios,
     scenariosExcluded: scenarios.excluded,
     evaluation: evaluationDetail(scored),
+    closeWarnings: closeWarningDetail(heldOut),
     pairedVsBaseline:
       arm === "baseline" || !baseline ? null : pairAgainst(baseline, scored),
   };
+}
+
+export function closeWarningSummary(arms: readonly Pick<ArmReport, "arm" | "closeWarnings">[]): string {
+  return arms
+    .map((arm) => {
+      const { count, taskIds } = arm.closeWarnings;
+      const listed = taskIds.length === 0 ? "" : ` (${taskIds.join(", ")})`;
+      return `${arm.arm} close warnings: ${count}${listed}`;
+    })
+    .join("\n");
+}
+
+function closeWarningDetail(episodes: readonly EpisodeResult[]): ArmReport["closeWarnings"] {
+  const taskIds = episodes
+    .filter((episode) => typeof episode.closeWarning === "string" && episode.closeWarning.length > 0)
+    .map((episode) => episode.taskId);
+  return { count: taskIds.length, taskIds };
 }
 
 export function pairAgainst(

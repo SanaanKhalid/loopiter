@@ -54,6 +54,7 @@ import {
 import { runPlaybookGate, type PlaybookGate } from "./playbook.js";
 import {
   armReport,
+  closeWarningSummary,
   episodeKey,
   queueEpisode,
   readEpisodes,
@@ -751,6 +752,8 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
         onProgress: (line) => process.stderr.write(`${redactSecrets(line, [apiKey])}\n`),
       });
       process.stdout.write(`${result.report.complete ? "complete" : "incomplete"} ${join(reportDir, "report.json")}\n`);
+      const warnings = closeWarningSummary(result.report.arms);
+      if (warnings) process.stdout.write(`${warnings}\n`);
       return result.stopped ? 1 : 0;
     } finally {
       process.off("SIGINT", stop);

@@ -114,23 +114,25 @@ class BridgeTaskAdmissionTest(unittest.TestCase):
 
 
 class Tracker:
-    success = True
-    pass_count = 2
-    fail_count = 1
-    num_tests = 3
-    difficulty = 1
+    def __init__(self, success=True):
+        self.success = success
+        self.pass_count = 2
+        self.fail_count = 1
+        self.num_tests = 3
+        self.difficulty = 1
 
 
 class FakeWorld:
-    def __init__(self, evaluate_error=None, close_error=None):
+    def __init__(self, evaluate_error=None, close_error=None, success=True):
         self.evaluate_error = evaluate_error
         self.close_error = close_error
+        self.success = success
         self.closed = False
 
     def evaluate(self):
         if self.evaluate_error is not None:
             raise self.evaluate_error
-        return Tracker()
+        return Tracker(self.success)
 
     def close(self):
         self.closed = True
@@ -236,6 +238,68 @@ class BridgeBaseDbAndCloseTest(unittest.TestCase):
         self.assertEqual(result["fail_count"], 1)
         self.assertIn("Operation not permitted", result["close_warning"])
         self.assertNotIn("world", self.bridge.worker_state)
+
+    def test_close_keeps_a_failed_score_when_close_fails(self):
+        world = FakeWorld(close_error=PermissionError(1, "Operation not permitted"), success=False)
+        self.bridge.worker_state["world"] = world
+        result = self.bridge.worker_close()
+        self.assertTrue(world.closed)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["pass_count"], 2)
+        self.assertEqual(result["fail_count"], 1)
+        self.assertIn("Operation not permitted", result["close_warning"])
+
+    def test_task_copy_paths_stay_in_the_output_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            previous = os.environ.get("APPWORLD_ROOT")
+            os.environ["APPWORLD_ROOT"] = root
+            try:
+                dest = self.bridge.task_base_copy_dir("task_1", "loopiter-run-baseline")
+                output_dir = os.path.realpath(
+                    os.path.join(root, "experiments", "outputs", "loopiter-run-baseline")
+                )
+                self.assertTrue(os.path.realpath(dest).startswith(output_dir + os.sep))
+                self.assertTrue(dest.endswith(os.path.join("tasks", "task_1", "base_dbs")))
+                for task_id in ("/tmp/outside", "a/b", "a\\b", "..", "../x", "foo/../../etc"):
+                    with self.assertRaisesRegex(RuntimeError, "per-task copy"):
+                        self.bridge.task_base_copy_dir(task_id, "loopiter-run-baseline")
+            finally:
+                if previous is None:
+                    os.environ.pop("APPWORLD_ROOT", None)
+                else:
+                    os.environ["APPWORLD_ROOT"] = previous
+
+    def test_base_copy_is_removed_after_close(self):
+        cases = (
+            {},
+            {"close_error": PermissionError(1, "Operation not permitted")},
+            {"evaluate_error": RuntimeError("evaluation failed")},
+        )
+        for kwargs in cases:
+            with self.subTest(**kwargs):
+                self.bridge.worker_state.clear()
+                with tempfile.TemporaryDirectory() as root:
+                    source = Path(root) / "data" / "base_dbs"
+                    source.mkdir(parents=True)
+                    (source / "api_docs.db").write_bytes(b"template")
+                    previous = os.environ.get("APPWORLD_ROOT")
+                    os.environ["APPWORLD_ROOT"] = root
+                    self.bridge.use_task_base_dbs = lambda _dest: None
+                    try:
+                        dest = self.bridge.copy_base_dbs("task_1", "loopiter-run-baseline")
+                        self.assertTrue(os.path.isdir(dest))
+                        self.bridge.worker_state["world"] = FakeWorld(**kwargs)
+                        if kwargs.get("evaluate_error") is not None:
+                            with self.assertRaisesRegex(RuntimeError, "evaluation failed"):
+                                self.bridge.worker_close()
+                        else:
+                            self.bridge.worker_close()
+                        self.assertFalse(os.path.exists(dest))
+                    finally:
+                        if previous is None:
+                            os.environ.pop("APPWORLD_ROOT", None)
+                        else:
+                            os.environ["APPWORLD_ROOT"] = previous
 
     def test_evaluate_failure_stays_an_error(self):
         world = FakeWorld(

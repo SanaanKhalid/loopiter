@@ -43,8 +43,7 @@ import {
 } from "./model.js";
 import { decodeBullets, encodeBullets, playbookPolicy } from "./playbook.js";
 import { runEpisode } from "./react.js";
-import { readEpisodes } from "./report.js";
-import { armReport } from "./report.js";
+import { armReport, closeWarningSummary, readEpisodes } from "./report.js";
 import { fingerprintOf, sha256Text } from "./resume.js";
 import { iclTrainIds, loadDemos, parseArms, runArms } from "./run.js";
 import { resolveSandbox, sandboxProfile, sbplRegex, sbplString } from "./sandbox.js";
@@ -1193,12 +1192,33 @@ test("a close warning stays on the episode without changing the score", async ()
       failCount: 1,
       numTests: 3,
       closeWarning: "Operation not permitted",
+    })}\n${JSON.stringify({
+      taskId: "beta_002",
+      scenarioId: "beta",
+      arm: "baseline",
+      split: "held-out",
+      success: false,
+      incomplete: false,
+      stopReason: "completed",
+      closeWarning: "Operation not permitted",
+    })}\n${JSON.stringify({
+      taskId: "train_003",
+      scenarioId: "train",
+      arm: "baseline",
+      split: "train",
+      success: true,
+      incomplete: false,
+      stopReason: "completed",
+      closeWarning: "Operation not permitted",
     })}\n`,
   );
-  const [row] = await readEpisodes(path);
-  assert.equal(row?.success, true);
-  assert.equal(row?.passCount, 2);
-  assert.equal(row?.closeWarning, "Operation not permitted");
+  const rows = await readEpisodes(path);
+  assert.equal(rows[0]?.success, true);
+  assert.equal(rows[0]?.passCount, 2);
+  assert.equal(rows[0]?.closeWarning, "Operation not permitted");
+  const report = armReport("baseline", rows, null, false);
+  assert.deepEqual(report.closeWarnings, { count: 2, taskIds: ["alpha_001", "beta_002"] });
+  assert.equal(closeWarningSummary([report]), "baseline close warnings: 2 (alpha_001, beta_002)");
 });
 
 test("concurrent bridge processes keep their own sessions and scenarios", async () => {

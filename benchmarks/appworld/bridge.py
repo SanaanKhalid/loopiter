@@ -390,9 +390,23 @@ def worker_reply(payload: dict) -> None:
 
 
 def task_base_copy_dir(task_id: str, experiment_name: str) -> str:
+    if (
+        not isinstance(task_id, str)
+        or task_id == ""
+        or task_id != task_id.strip()
+        or os.path.isabs(task_id)
+        or "/" in task_id
+        or "\\" in task_id
+        or ".." in task_id
+    ):
+        raise RuntimeError("Task id is not valid for a per-task copy.")
     root = os.environ.get("APPWORLD_ROOT") or os.getcwd()
     name = sanitize_experiment_name(experiment_name)
-    return os.path.join(root, "experiments", "outputs", name, "tasks", task_id, "base_dbs")
+    output_dir = os.path.realpath(os.path.join(root, "experiments", "outputs", name))
+    dest = os.path.realpath(os.path.join(output_dir, "tasks", task_id, "base_dbs"))
+    if not dest.startswith(output_dir + os.sep):
+        raise RuntimeError("Task id is not valid for a per-task copy.")
+    return dest
 
 
 def copy_base_dbs(task_id: str, experiment_name: str) -> str | None:
@@ -407,6 +421,7 @@ def copy_base_dbs(task_id: str, experiment_name: str) -> str | None:
     if not os.path.isdir(source):
         return None
     dest = task_base_copy_dir(task_id, experiment_name)
+    worker_state["base_dbs"] = dest
     os.makedirs(dest, exist_ok=True)
     copied = False
     for name in os.listdir(source):
@@ -454,16 +469,35 @@ def _clear_sqlite_connection_cache(dbmod: object) -> None:
         cached.cache_clear()
 
 
+def _remove_task_base_dbs(path: object) -> None:
+    if not isinstance(path, str) or path == "":
+        return
+    try:
+        resolved = os.path.realpath(path)
+    except OSError:
+        return
+    if os.path.basename(resolved) != "base_dbs":
+        return
+    marker = f"{os.sep}experiments{os.sep}outputs{os.sep}"
+    if marker not in resolved or os.path.islink(path) or not os.path.isdir(resolved):
+        return
+    shutil.rmtree(resolved, ignore_errors=True)
+
+
 def worker_open(task_id: str, experiment_name: str) -> dict:
     AppWorld, _, _, task_id_to_generator_id = appworld_modules()
     name = sanitize_experiment_name(experiment_name)
-    copy_base_dbs(task_id, name)
-    world = AppWorld(
-        task_id=task_id,
-        experiment_name=name,
-        load_ground_truth=True,
-        ground_truth_mode="minimal",
-    )
+    try:
+        copy_base_dbs(task_id, name)
+        world = AppWorld(
+            task_id=task_id,
+            experiment_name=name,
+            load_ground_truth=True,
+            ground_truth_mode="minimal",
+        )
+    except Exception:
+        _remove_task_base_dbs(worker_state.pop("base_dbs", None))
+        raise
     worker_state["world"] = world
     return {
         "task_id": task_id,
@@ -495,24 +529,29 @@ def _close_world(world: object) -> str | None:
 
 def worker_close() -> dict:
     world = worker_state.pop("world", None)
+    base_dbs = worker_state.pop("base_dbs", None)
     if world is None:
+        _remove_task_base_dbs(base_dbs)
         raise RuntimeError("Worker has no task.")
     try:
-        tracker = world.evaluate()  # type: ignore[attr-defined]
-    except Exception:
-        _close_world(world)
-        raise
-    result = {
-        "success": bool(tracker.success),
-        "pass_count": int(tracker.pass_count),
-        "fail_count": int(tracker.fail_count),
-        "num_tests": int(tracker.num_tests),
-        "difficulty": tracker.difficulty if isinstance(tracker.difficulty, int) else None,
-    }
-    warning = _close_world(world)
-    if warning:
-        result["close_warning"] = warning
-    return result
+        try:
+            tracker = world.evaluate()  # type: ignore[attr-defined]
+        except Exception:
+            _close_world(world)
+            raise
+        result = {
+            "success": bool(tracker.success),
+            "pass_count": int(tracker.pass_count),
+            "fail_count": int(tracker.fail_count),
+            "num_tests": int(tracker.num_tests),
+            "difficulty": tracker.difficulty if isinstance(tracker.difficulty, int) else None,
+        }
+        warning = _close_world(world)
+        if warning:
+            result["close_warning"] = warning
+        return result
+    finally:
+        _remove_task_base_dbs(base_dbs)
 
 
 def worker_probe() -> dict:
