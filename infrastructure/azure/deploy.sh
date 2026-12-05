@@ -478,6 +478,102 @@ apply_migration_then_rollout() {
   note "both revisions serve ${IMAGE}"
 }
 
+# Same release CI installs. The archive checksum is the linux x86_64 tarball.
+# The binary checksum is the extracted gitleaks file from that tarball.
+GITLEAKS_VERSION=8.30.1
+GITLEAKS_SHA256=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+GITLEAKS_BIN_SHA256=88f91962aa2f93ac6ab281d553b9e125f5197bbbce38f9f2437f7299c32e5509
+
+gitleaks_version_matches() {
+  local reported
+  reported=$("$1" version 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)
+  [[ "$reported" == "$GITLEAKS_VERSION" || "$reported" == "v${GITLEAKS_VERSION}" ]]
+}
+
+ensure_gitleaks() {
+  # Never use a gitleaks binary from PATH. Only the pinned download is trusted.
+  local arch
+  arch=$(uname -m)
+  if [[ "$arch" != "x86_64" ]]; then
+    echo "gitleaks ${GITLEAKS_VERSION} can be downloaded for linux x86_64 only (this machine is ${arch}). A gitleaks binary on PATH is not used. Set LOOPITER_SKIP_SECRET_SCAN=1 to bypass the scan." >&2
+    return 1
+  fi
+  if ! command -v curl >/dev/null 2>&1 || ! command -v sha256sum >/dev/null 2>&1; then
+    echo "curl or sha256sum is missing, so gitleaks ${GITLEAKS_VERSION} cannot be downloaded. A gitleaks binary on PATH is not used. Set LOOPITER_SKIP_SECRET_SCAN=1 to bypass the scan." >&2
+    return 1
+  fi
+  local cache="${XDG_CACHE_HOME:-$HOME/.cache}/loopiter/gitleaks-${GITLEAKS_VERSION}"
+  local bin="$cache/gitleaks" sum
+  if [[ -x "$bin" ]]; then
+    sum=$(sha256sum "$bin" | awk '{print $1}')
+    if [[ "$sum" == "$GITLEAKS_BIN_SHA256" ]] && gitleaks_version_matches "$bin"; then
+      printf '%s\n' "$sum" > "$cache/SHA256"
+      printf '%s\n' "$bin"
+      return 0
+    fi
+  fi
+  local tmp archive url
+  tmp=$(mktemp -d)
+  archive="$tmp/gitleaks.tar.gz"
+  url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+  if ! curl -fsSL -o "$archive" "$url"; then
+    echo "Failed to download gitleaks ${GITLEAKS_VERSION}. Install it manually and retry, or set LOOPITER_SKIP_SECRET_SCAN=1 to bypass the scan. Image was not built." >&2
+    rm -rf "$tmp"
+    return 1
+  fi
+  if ! echo "${GITLEAKS_SHA256}  ${archive}" | sha256sum -c --status -; then
+    echo "Checksum mismatch for the gitleaks ${GITLEAKS_VERSION} download. Refusing to install it. Image was not built." >&2
+    rm -rf "$tmp"
+    return 1
+  fi
+  mkdir -p "$cache"
+  if ! tar -xzf "$archive" -C "$cache" gitleaks; then
+    echo "Failed to unpack gitleaks ${GITLEAKS_VERSION}. Image was not built." >&2
+    rm -rf "$tmp"
+    return 1
+  fi
+  rm -rf "$tmp"
+  chmod 755 "$bin"
+  sum=$(sha256sum "$bin" | awk '{print $1}')
+  if [[ "$sum" != "$GITLEAKS_BIN_SHA256" ]]; then
+    echo "Checksum mismatch for the extracted gitleaks ${GITLEAKS_VERSION} binary. Refusing to install it. Image was not built." >&2
+    rm -f "$bin"
+    return 1
+  fi
+  if ! gitleaks_version_matches "$bin"; then
+    echo "The extracted gitleaks binary does not report version ${GITLEAKS_VERSION}. Refusing to use it. Image was not built." >&2
+    rm -f "$bin"
+    return 1
+  fi
+  printf '%s\n' "$sum" > "$cache/SHA256"
+  printf '%s\n' "$bin"
+}
+
+# Scan the archived tree. A finding stops the build. Dry-run skips the scan.
+# LOOPITER_SKIP_SECRET_SCAN=1 is the only bypass.
+scan_archived_tree() {
+  local bin log
+  if [[ "${LOOPITER_SKIP_SECRET_SCAN:-}" == "1" ]]; then
+    echo "WARNING: LOOPITER_SKIP_SECRET_SCAN=1 is set. The secret scan was skipped. The image was not scanned." >&2
+    return 0
+  fi
+  if [[ "$DRY" == "1" ]]; then
+    note "secret scan skipped in dry-run"
+    return 0
+  fi
+  if ! bin=$(ensure_gitleaks); then
+    exit 1
+  fi
+  log=$(mktemp)
+  if ! "$bin" dir "$BUILD_CONTEXT" --no-banner --redact --exit-code 1 >"$log" 2>&1; then
+    echo "Archive scan failed. Image was not built." >&2
+    cat "$log" >&2
+    rm -f "$log"
+    exit 1
+  fi
+  rm -f "$log"
+}
+
 # Refuse to package environment or key files from the platform checkout.
 refuse_packaged_env_files() {
   local platform=$1 list_file path base blocked=""
@@ -494,8 +590,8 @@ refuse_packaged_env_files() {
     case "$base" in
       *.example|*.sample) continue ;;
       .env|.env.*|.dev.vars|.npmrc|.pypirc|kubeconfig) blocked=$path; break ;;
-      *.pem|*.key|*.p12|*.pfx|id_rsa*|*.tfvars|*.tfstate*) blocked=$path; break ;;
-      credentials*.json|service-account*.json) blocked=$path; break ;;
+      *.pem|*.key|*.p12|*.pfx|id_rsa*|id_ed25519*|id_ecdsa*|id_dsa*|*.tfvars|*.tfstate*) blocked=$path; break ;;
+      credentials|credentials.*|credentials*.json|service-account*.json) blocked=$path; break ;;
     esac
   done < "$list_file"
   rm -f "$list_file"
@@ -596,6 +692,7 @@ build_platform_image() {
     echo "Dockerfile.azure is missing from HEAD in ${platform}. Image was not built." >&2
     exit 1
   fi
+  scan_archived_tree
   if [[ "$DRY" == "1" ]]; then
     echo "DRY-RUN ${ENVIRONMENT} ${IMAGE} build"
     echo "BUILD-ARGS commit=${commit} built_at=${built_at} checkout=${platform}"
