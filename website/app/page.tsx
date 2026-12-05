@@ -1,6 +1,7 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import { HomeFaq } from '../components/home-faq';
+import { LoopViz } from '../components/loop-viz';
 import { SdkExample } from '../components/sdk-example';
 import { SiteFrame } from '../components/site-chrome';
 import { StartWithAgent } from '../components/start-with-agent';
@@ -95,13 +96,7 @@ export default function Home() {
 
           <SdkExample pythonCode={pythonCode} nodeCode={code} />
 
-          <div className="signal-path" aria-hidden="true">
-            <span>EXECUTION</span><i />
-            <span>OUTCOME</span><i />
-            <span>FINDING</span><i />
-            <span>CANDIDATE</span><i />
-            <span>BETTER SYSTEM</span>
-          </div>
+          <LoopViz />
         </section>
 
         <section className="section" id="how-it-works">
