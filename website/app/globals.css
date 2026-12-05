@@ -484,7 +484,11 @@ section[id] { scroll-margin-top: 110px; }
   .site-footer > div:last-child { align-items: center; gap: 12px 24px; }
   .site-footer a { min-height: 44px; display: inline-flex; align-items: center; }
 }
-@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } * { transition: none !important; } }
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  * { transition: none !important; }
+  .loop-flow, .loop-hot { animation: none; }
+}
 
 /* Reading text stays on the dark canvas, above the dimmest decorative grays. */
 .step-card p, .safety-grid p, .mode-row, .mode-row > p, .hero-note, .console-result small, .trace-caption, .site-footer,
