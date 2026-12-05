@@ -43,8 +43,7 @@ import {
 } from "./model.js";
 import { decodeBullets, encodeBullets, playbookPolicy } from "./playbook.js";
 import { runEpisode } from "./react.js";
-import { readEpisodes } from "./report.js";
-import { armReport } from "./report.js";
+import { armReport, closeWarningSummary, readEpisodes } from "./report.js";
 import { fingerprintOf, sha256Text } from "./resume.js";
 import { iclTrainIds, loadDemos, parseArms, runArms } from "./run.js";
 import { resolveSandbox, sandboxProfile, sbplRegex, sbplString } from "./sandbox.js";
@@ -1174,6 +1173,52 @@ test("older episode rows leave evaluator counts unknown", async () => {
   const report = armReport("baseline", [row], null, false);
   assert.equal(report.evaluation.knownTasks, 0);
   assert.equal(report.evaluation.passCount, null);
+});
+
+test("a close warning stays on the episode without changing the score", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-close-warning-"));
+  const path = join(directory, "episodes.jsonl");
+  await writeFile(
+    path,
+    `${JSON.stringify({
+      taskId: "alpha_001",
+      scenarioId: "alpha",
+      arm: "baseline",
+      split: "held-out",
+      success: true,
+      incomplete: false,
+      stopReason: "completed",
+      passCount: 2,
+      failCount: 1,
+      numTests: 3,
+      closeWarning: "Operation not permitted",
+    })}\n${JSON.stringify({
+      taskId: "beta_002",
+      scenarioId: "beta",
+      arm: "baseline",
+      split: "held-out",
+      success: false,
+      incomplete: false,
+      stopReason: "completed",
+      closeWarning: "Operation not permitted",
+    })}\n${JSON.stringify({
+      taskId: "train_003",
+      scenarioId: "train",
+      arm: "baseline",
+      split: "train",
+      success: true,
+      incomplete: false,
+      stopReason: "completed",
+      closeWarning: "Operation not permitted",
+    })}\n`,
+  );
+  const rows = await readEpisodes(path);
+  assert.equal(rows[0]?.success, true);
+  assert.equal(rows[0]?.passCount, 2);
+  assert.equal(rows[0]?.closeWarning, "Operation not permitted");
+  const report = armReport("baseline", rows, null, false);
+  assert.deepEqual(report.closeWarnings, { count: 2, taskIds: ["alpha_001", "beta_002"] });
+  assert.equal(closeWarningSummary([report]), "baseline close warnings: 2 (alpha_001, beta_002)");
 });
 
 test("concurrent bridge processes keep their own sessions and scenarios", async () => {

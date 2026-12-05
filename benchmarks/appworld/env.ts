@@ -17,6 +17,8 @@ export interface TaskScore {
   numTests: number;
   difficulty: number | null;
   scenarioId: string;
+  /** Set when evaluation finished and closing the task still reported an error. */
+  closeWarning?: string;
 }
 
 export interface EnvClient {
@@ -282,6 +284,7 @@ export class PythonEnv implements EnvClient {
         await session.process.request({ op: "close", session: session.bridgeSession }),
         "close",
       );
+      const closeWarning = typeof result.close_warning === "string" ? result.close_warning : "";
       return {
         success: result.success === true,
         passCount: numberField(result.pass_count),
@@ -289,6 +292,7 @@ export class PythonEnv implements EnvClient {
         numTests: numberField(result.num_tests),
         difficulty: typeof result.difficulty === "number" ? result.difficulty : null,
         scenarioId: session.scenarioId,
+        ...(closeWarning ? { closeWarning } : {}),
       };
     } finally {
       this.sessions.delete(sessionId);

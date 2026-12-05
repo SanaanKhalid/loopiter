@@ -157,3 +157,99 @@ test(
     assert.equal(stdout.includes("parent-canary"), false);
   },
 );
+
+test(
+  "sandboxed execution keeps template databases read-only and the task copy writable",
+  { skip: darwin ? false : "sandboxed execution runs on macOS" },
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "appworld-base-dbs-"));
+    const home = join(root, "home");
+    const appworld = join(root, "appworld");
+    const scratch = join(root, "scratch");
+    const template = join(appworld, "data", "base_dbs", "api_docs.db");
+    const outputDir = join(appworld, "experiments", "outputs", "loopiter-testrun-baseline");
+    await mkdir(join(appworld, "data", "base_dbs"), { recursive: true });
+    await mkdir(outputDir, { recursive: true });
+    await mkdir(home, { recursive: true });
+    await mkdir(scratch, { recursive: true });
+    await writeFile(template, "template");
+    const python = process.env.APPWORLD_PYTHON || "python3";
+    const pythonRoots = resolvePythonRoots(python);
+    const binary = pythonRoots[0];
+    if (!binary) throw new Error("Python executable was not resolved.");
+    const profile = sandboxProfile({
+      appworldRoot: appworld,
+      pythonRoots,
+      bridgePath: join(repoRoot(import.meta.url), "benchmarks/appworld/bridge.py"),
+      home,
+      tempDir: scratch,
+      writableRoots: [outputDir],
+    });
+    const profilePath = join(scratch, "profile.sb");
+    const scriptPath = join(scratch, "probe.py");
+    await writeFile(profilePath, profile);
+    await writeFile(
+      scriptPath,
+      [
+        "import os, shutil, sys",
+        "template, output = sys.argv[1], sys.argv[2]",
+        "try:",
+        "    fd = os.open(template, os.O_RDWR)",
+        "except OSError as error:",
+        "    print(f'template {error.errno}')",
+        "else:",
+        "    os.close(fd)",
+        "    print('template 0')",
+        "dest = os.path.join(output, 'base_dbs', 'api_docs.db')",
+        "os.makedirs(os.path.dirname(dest), exist_ok=True)",
+        "shutil.copyfile(template, dest)",
+        "fd = os.open(dest, os.O_RDWR)",
+        "os.write(fd, b'ok')",
+        "os.close(fd)",
+        "print('copy ok')",
+        "",
+      ].join("\n"),
+    );
+    const child = spawn(
+      "/usr/bin/sandbox-exec",
+      ["-f", profilePath, "--", binary, scriptPath, template, outputDir],
+      {
+        cwd: scratch,
+        env: {
+          PATH: process.env.PATH ?? "",
+          HOME: home,
+          TMPDIR: scratch,
+          APPWORLD_ROOT: appworld,
+          LANG: process.env.LANG,
+          PYTHONUNBUFFERED: "1",
+          PYTHONDONTWRITEBYTECODE: "1",
+          PYTHONNOUSERSITE: "1",
+        },
+      },
+    );
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr?.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    const code = await new Promise<number>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error(`sandbox probe timed out\n${stderr}`));
+      }, 20000);
+      child.on("error", reject);
+      child.on("close", (status) => {
+        clearTimeout(timer);
+        resolve(status ?? 1);
+      });
+    });
+    assert.equal(code, 0, stderr || stdout);
+    assert.match(stdout, /template 1/);
+    assert.match(stdout, /copy ok/);
+  },
+);

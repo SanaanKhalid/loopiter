@@ -37,6 +37,8 @@ export interface EpisodeResult {
   failCount: number | null;
   numTests: number | null;
   difficulty: number | null;
+  /** Present when evaluation finished and closing the task still reported an error. */
+  closeWarning?: string;
 }
 
 export async function runEpisode(input: {
@@ -121,6 +123,7 @@ export async function runEpisode(input: {
       difficulty: score.difficulty,
       incomplete: false,
       stopReason: completed ? "completed" : "step_cap",
+      ...(score.closeWarning ? { closeWarning: score.closeWarning } : {}),
     };
   } catch (error) {
     await input.env.close(opened.sessionId).catch(() => undefined);
