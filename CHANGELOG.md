@@ -8,6 +8,7 @@
 
 ### Minor
 
+- A challenge-source AppWorld run opens challenge tasks only. An official run still refuses them. In-context solutions stay on the official train split.
 - The AppWorld harness can draw every evaluation and optimization split from the challenge list. Scenarios stay inside one split. In-context demos always come from the official train split. The official source is unchanged, and `gepa` stays refused. `--estimate` accepts the challenge source.
 - The AppWorld report directory keeps the playbook candidate and the gate decision beside `report.json`. Resume leaves those files in place.
 - AppWorld sessions stay distinct when more than one bridge process is running, and each episode keeps the scenario of the task it ran.

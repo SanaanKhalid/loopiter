@@ -3,8 +3,9 @@
 
 Requests are JSON lines on stdin. Responses go to fd 3, not stdout, and each
 line must carry the nonce from the auth message. Prints from executed code
-stay on stdout and are not protocol messages. The challenge split is refused.
-This process does not receive model credentials.
+stay on stdout and are not protocol messages. A challenge task id is accepted
+only when the run source is test_challenge. This process does not receive
+model credentials.
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ def sanitize_experiment_name(raw: str) -> str:
     return (cleaned or EXPERIMENT_NAME)[:120]
 
 SESSIONS: dict[str, object] = {}
-ALLOWED_IDS: set[str] | None = None
+ALLOWED_IDS: dict[str, set[str]] = {}
 NEXT_SESSION = 0
 SESSION_PREFIX = os.urandom(8).hex()
 NONCE: str | None = None
@@ -66,21 +67,30 @@ def appworld_modules():
     return AppWorld, load_task_ids, Task, task_id_to_generator_id
 
 
-def allowed_ids() -> set[str]:
-    global ALLOWED_IDS
-    if ALLOWED_IDS is None:
+def task_source(source: object) -> str:
+    return "test_challenge" if source == "test_challenge" else "official"
+
+
+def allowed_ids(source: object = "official") -> set[str]:
+    mode = task_source(source)
+    cached = ALLOWED_IDS.get(mode)
+    if cached is None:
         _, load_task_ids, _, _ = appworld_modules()
+        names = [FORBIDDEN_SPLIT] if mode == "test_challenge" else list(ALLOWED_SPLITS)
         found: set[str] = set()
-        for name in ALLOWED_SPLITS:
+        for name in names:
             found.update(load_task_ids(name))
-        ALLOWED_IDS = found
-    return ALLOWED_IDS
+        cached = found
+        ALLOWED_IDS[mode] = cached
+    return cached
 
 
-def require_task(task_id: str) -> None:
+def require_task(task_id: str, source: object = "official") -> None:
     if not isinstance(task_id, str) or not task_id.strip():
         raise RuntimeError("Missing task id.")
-    if task_id not in allowed_ids():
+    if task_id not in allowed_ids(source):
+        if task_source(source) == "test_challenge":
+            raise RuntimeError("Task is not in test_challenge.")
         raise RuntimeError("Task is not in train, dev, or test_normal.")
 
 
@@ -232,9 +242,9 @@ class SessionWorker:
             self._proc.kill()
 
 
-def open_world(task_id: str, experiment_name: str) -> dict:
+def open_world(task_id: str, experiment_name: str, source: object = "official") -> dict:
     global NEXT_SESSION
-    require_task(task_id)
+    require_task(task_id, source)
     worker = SessionWorker()
     try:
         result = worker.call(
@@ -254,6 +264,8 @@ def open_world(task_id: str, experiment_name: str) -> dict:
 
 
 def exec_code(session: str, code: str) -> dict:
+    # exec, close, and render continue the session that open already admitted.
+    # They do not take a task id. solution_for stays on the official train split.
     worker = SESSIONS.get(session)
     if not isinstance(worker, SessionWorker):
         raise RuntimeError("Unknown environment session.")
@@ -344,6 +356,7 @@ def handle(request: dict) -> None:
                 "result": open_world(
                     str(request.get("task_id", "")),
                     str(request.get("experiment_name", "")),
+                    request.get("source", "official"),
                 ),
             }
         )
