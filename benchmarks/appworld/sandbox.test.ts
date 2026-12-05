@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, writeFile } from "node:fs/promises";
+import { createInterface } from "node:readline";
+import type { Readable } from "node:stream";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -322,6 +324,87 @@ test(
   },
 );
 
+test(
+  "sandboxed execution keeps the score when the bridge stops the worker",
+  { skip: darwin && existsSync("/usr/bin/sandbox-exec") ? false : "sandboxed execution runs on macOS" },
+  async () => {
+    const root = await mkdtemp(join(tmpdir(), "appworld-parent-"));
+    const home = join(root, "home");
+    const appworld = join(root, "appworld");
+    const scratch = join(root, "scratch");
+    const py = join(appworld, "py");
+    const pkg = join(py, "appworld");
+    const outputDir = join(appworld, "experiments", "outputs", "loopiter-testrun-baseline");
+    await mkdir(join(appworld, "data", "base_dbs"), { recursive: true });
+    await mkdir(join(pkg, "apps"), { recursive: true });
+    await mkdir(outputDir, { recursive: true });
+    await mkdir(home, { recursive: true });
+    await mkdir(scratch, { recursive: true });
+    await writeFile(join(appworld, "data", "base_dbs", "api_docs.db"), "template");
+    await writeFile(join(pkg, "__init__.py"), FAKE_APPWORLD_INIT);
+    await writeFile(join(pkg, "task.py"), FAKE_APPWORLD_TASK);
+    await writeFile(join(pkg, "apps", "__init__.py"), "");
+    await writeFile(join(pkg, "apps", "model_lib.py"), FAKE_MODEL_LIB);
+    const python = process.env.APPWORLD_PYTHON || "python3";
+    const pythonRoots = resolvePythonRoots(python);
+    const binary = pythonRoots[0];
+    if (!binary) throw new Error("Python executable was not resolved.");
+    const bridge = join(repoRoot(import.meta.url), "benchmarks/appworld/bridge.py");
+    const profile = sandboxProfile({
+      appworldRoot: appworld,
+      pythonRoots,
+      bridgePath: bridge,
+      home,
+      tempDir: scratch,
+      writableRoots: [outputDir],
+    });
+    const profilePath = join(scratch, "profile.sb");
+    await writeFile(profilePath, profile);
+    const nonce = "sandbox-nonce";
+    const child = spawn("/usr/bin/sandbox-exec", ["-f", profilePath, "--", binary, bridge], {
+      cwd: scratch,
+      stdio: ["pipe", "pipe", "pipe", "pipe"],
+      env: {
+        PATH: process.env.PATH ?? "",
+        HOME: home,
+        TMPDIR: scratch,
+        APPWORLD_ROOT: appworld,
+        PYTHONPATH: py,
+        LANG: process.env.LANG,
+        PYTHONUNBUFFERED: "1",
+        PYTHONDONTWRITEBYTECODE: "1",
+        PYTHONNOUSERSITE: "1",
+      },
+    });
+    const stderr = collect(child, "stderr");
+    const proto = child.stdio[3];
+    if (!proto || !isReadable(proto)) throw new Error("Protocol pipe was not created.");
+    const lines = createInterface({ input: proto });
+    const auth = await protocol(child, lines, nonce, { id: 1, op: "auth", nonce }, stderr);
+    assert.equal(auth.ok, true, stderr.text);
+    const opened = await protocol(
+      child,
+      lines,
+      nonce,
+      { id: 2, op: "open", task_id: "task_1", experiment_name: "loopiter-testrun-baseline" },
+      stderr,
+    );
+    assert.equal(opened.ok, true, stderr.text);
+    const session = opened.result.session;
+    if (!session) throw new Error("Open did not return a session.");
+    const closed = await protocol(child, lines, nonce, { id: 3, op: "close", session }, stderr);
+    assert.equal(closed.ok, true, stderr.text);
+    assert.equal(closed.result.success, true);
+    assert.equal(closed.result.pass_count, 1);
+    if (closed.result.close_warning !== undefined) assert.equal(typeof closed.result.close_warning, "string");
+    assert.equal(workerChildren(child.pid), "");
+    child.stdin?.end();
+    lines.close();
+    const status = await exited(child, stderr);
+    assert.equal(status, 0, stderr.text);
+  },
+);
+
 const FAKE_APPWORLD_INIT = `import os, shutil
 
 class AppWorld:
@@ -400,11 +483,52 @@ function request(child: ChildProcess, payload: unknown, stderr: { text: string }
   });
 }
 
+function isReadable(value: unknown): value is Readable {
+  return Boolean(value) && typeof value === "object" && "read" in (value as object);
+}
+
+function workerChildren(pid: number | undefined): string {
+  if (!pid) return "missing";
+  try {
+    return execFileSync("pgrep", ["-P", String(pid)], { encoding: "utf8" }).trim();
+  } catch {
+    return "";
+  }
+}
+
+function protocol(
+  child: ChildProcess,
+  lines: ReturnType<typeof createInterface>,
+  nonce: string,
+  payload: { id: number; op: string; session?: string; task_id?: string; experiment_name?: string; nonce?: string },
+  stderr: { text: string },
+): Promise<{ ok: boolean; result: { success?: boolean; pass_count?: number; close_warning?: string; session?: string }; error?: string }> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error(`protocol timed out\n${stderr.text}`));
+    }, 20000);
+    const onLine = (line: string) => {
+      const prefix = `LOOPITER ${nonce} `;
+      if (!line.startsWith(prefix)) return;
+      clearTimeout(timer);
+      lines.off("line", onLine);
+      resolve(JSON.parse(line.slice(prefix.length)) as {
+        ok: boolean;
+        result: { success?: boolean; pass_count?: number; close_warning?: string; session?: string };
+        error?: string;
+      });
+    };
+    lines.on("line", onLine);
+    child.stdin?.write(`${JSON.stringify(payload)}\n`);
+  });
+}
+
 function exited(child: ChildProcess, stderr: { text: string }): Promise<number> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
-      reject(new Error(`worker did not exit\\n${stderr.text}`));
+      reject(new Error(`worker did not exit\n${stderr.text}`));
     }, 20000);
     child.on("error", reject);
     child.on("close", (status) => {

@@ -448,10 +448,29 @@ interface LedgerFile {
   cachedInputTokens: number;
   warnCrossed: boolean;
   rejectedAttempts?: number;
+  /** Spend attributed to a run, keyed by report directory and invocation hash. */
+  runs?: Record<string, number>;
   updatedAt: string;
 }
 
 export type LiveStopReason = "total_cap" | "invocation_cap" | "warn";
+
+function readRunSpend(value: unknown): Record<string, number> {
+  if (value === undefined) return {};
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new LiveGateError(
+      "Spend ledger is unreadable. Refusing to start so cumulative spend is not reset.",
+    );
+  const runs: Record<string, number> = {};
+  for (const [key, spend] of Object.entries(value)) {
+    if (!key || typeof spend !== "number" || !Number.isInteger(spend) || spend < 0)
+      throw new LiveGateError(
+        "Spend ledger is unreadable. Refusing to start so cumulative spend is not reset.",
+      );
+    runs[key] = spend;
+  }
+  return runs;
+}
 
 export class LiveLedger {
   totalMicroUsd = 0;
@@ -466,9 +485,11 @@ export class LiveLedger {
   warnCrossed = false;
   rejectedAttempts = 0;
   stopReason: LiveStopReason | null = null;
-  /** When set, hard and warn caps apply to spend since this ledger was opened. */
+  /** When set, hard and warn caps apply to this run's stored spend. */
   private runCaps = false;
-  private runBaselineMicroUsd = 0;
+  private runKey: string | null = null;
+  private runSpendMicroUsd = 0;
+  private runs: Record<string, number> = {};
 
   constructor(
     readonly caps: {
@@ -495,7 +516,6 @@ export class LiveLedger {
     path: string,
     caps: LiveLedger["caps"],
     prices: LivePrices,
-    options?: { perRun?: boolean },
   ): Promise<LiveLedger> {
     const ledger = new LiveLedger(caps, prices, path);
     const bound = boundAbort(REPORT_IO_MS);
@@ -503,10 +523,7 @@ export class LiveLedger {
       ledger.restore(await readFile(path, { encoding: "utf8", signal: bound.signal }));
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT") {
-        if (options?.perRun) ledger.limitCapsToThisRun();
-        return ledger;
-      }
+      if (code === "ENOENT") return ledger;
       if (bound.signal.aborted)
         throw new LiveGateError("Spend ledger read timed out. Refusing to start.");
       throw new LiveGateError(
@@ -515,18 +532,26 @@ export class LiveLedger {
     } finally {
       bound.done();
     }
-    if (options?.perRun) ledger.limitCapsToThisRun();
     return ledger;
   }
 
-  /** Hard and warn caps apply to spend recorded after this call. The shared total stays. */
-  limitCapsToThisRun(): void {
+  /**
+   * Hard and warn caps apply to this run. A resumed run keeps the spend already
+   * stored for `runKey`. A fresh run starts at zero. The invocation cap still
+   * limits this process, and the shared total stays recorded.
+   */
+  async limitCapsToThisRun(runKey: string, resume: boolean): Promise<void> {
+    if (!runKey) throw new Error("Run identity is missing.");
     this.runCaps = true;
-    this.runBaselineMicroUsd = this.totalMicroUsd;
+    this.runKey = runKey;
+    const prior = this.runs[runKey] ?? 0;
+    this.runSpendMicroUsd = resume ? prior : 0;
+    this.runs[runKey] = this.runSpendMicroUsd;
+    await this.persist();
   }
 
   private spendAgainstCap(): number {
-    return this.runCaps ? this.totalMicroUsd - this.runBaselineMicroUsd : this.totalMicroUsd;
+    return this.runCaps ? this.runSpendMicroUsd : this.totalMicroUsd;
   }
 
   worstMicro(tokens: TokenUse): number {
@@ -680,15 +705,20 @@ export class LiveLedger {
       file.rejectedAttempts >= 0
         ? file.rejectedAttempts
         : 0;
+    this.runs = readRunSpend(file.runs);
   }
 
   private apply(micro: number, tokens: TokenUse, direction: 1 | -1): void {
     this.totalMicroUsd += direction * micro;
     this.invocationMicroUsd += direction * micro;
+    if (this.runCaps && this.runKey) {
+      this.runSpendMicroUsd += direction * micro;
+      this.runs[this.runKey] = this.runSpendMicroUsd;
+    }
     this.inputTokens += direction * tokens.input;
     this.outputTokens += direction * tokens.output;
     this.cachedInputTokens += direction * tokens.cached;
-    if (this.totalMicroUsd < 0 || this.invocationMicroUsd < 0)
+    if (this.totalMicroUsd < 0 || this.invocationMicroUsd < 0 || this.runSpendMicroUsd < 0)
       throw new Error("Spend ledger underflow.");
   }
 
@@ -709,6 +739,7 @@ export class LiveLedger {
       cachedInputTokens: this.cachedInputTokens,
       warnCrossed: this.warnCrossed,
       rejectedAttempts: this.rejectedAttempts,
+      runs: this.runs,
       updatedAt: new Date().toISOString(),
     };
     const json = `${JSON.stringify(file)}\n`;

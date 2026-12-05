@@ -255,11 +255,6 @@ class SessionWorker:
             except PermissionError as error:
                 text = " ".join(str(error).split()) or error.__class__.__name__
                 warning = warning or text[:500]
-            except OSError as error:
-                if getattr(error, "errno", None) != 1:
-                    raise
-                text = " ".join(str(error).split()) or error.__class__.__name__
-                warning = warning or text[:500]
         try:
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:

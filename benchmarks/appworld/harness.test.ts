@@ -741,18 +741,34 @@ test("a pre-existing ledger total does not spend this run's cap", async () => {
     path,
     { totalMicroUsd: 1_000, invocationMicroUsd: 1_000_000, warnMicroUsd: 1_000 },
     prices,
-    { perRun: true },
   );
+  const runKey = "report-dir\ninvocation";
+  await ledger.limitCapsToThisRun(runKey, false);
   assert.equal(ledger.totalMicroUsd, 5_000_000);
   const small = { input: 100, output: 0, cached: 0 };
   assert.equal(ledger.allow(small, true), true);
   const held = await ledger.beginAttempt(small);
   await ledger.finishAttempt(held, small, true);
-  assert.ok(ledger.totalMicroUsd > 5_000_000);
-  assert.equal(ledger.allow({ input: 2_000, output: 0, cached: 0 }, false), false);
-  assert.equal(ledger.stopReason, "total_cap");
-  const saved = JSON.parse(await readFile(path, "utf8")) as { totalMicroUsd: number };
-  assert.equal(saved.totalMicroUsd, ledger.totalMicroUsd);
+  assert.equal(ledger.totalMicroUsd, 5_000_100);
+  await ledger.flush();
+  const resumed = await LiveLedger.open(
+    path,
+    { totalMicroUsd: 1_000, invocationMicroUsd: 1_000_000, warnMicroUsd: 1_000 },
+    prices,
+  );
+  await resumed.limitCapsToThisRun(runKey, true);
+  assert.equal(resumed.totalMicroUsd, 5_000_100);
+  assert.equal(resumed.allow({ input: 900, output: 0, cached: 0 }, false), true);
+  assert.equal(resumed.allow({ input: 901, output: 0, cached: 0 }, false), false);
+  assert.equal(resumed.stopReason, "total_cap");
+  const fresh = await LiveLedger.open(
+    path,
+    { totalMicroUsd: 1_000, invocationMicroUsd: 1_000_000, warnMicroUsd: 1_000 },
+    prices,
+  );
+  await fresh.limitCapsToThisRun("other-run", false);
+  assert.equal(fresh.allow({ input: 1_000, output: 0, cached: 0 }, false), true);
+  assert.equal(fresh.totalMicroUsd, 5_000_100);
 });
 
 test("a provider failure is an incomplete infra error and is left out of the success rate", async () => {
@@ -864,13 +880,10 @@ test("retries record every attempt and stop when the next attempt would exceed t
   } finally {
     console.error = previousError;
   }
-  const actual = liveCostMicroUsd({ input: 2, output: 1, cached: 0 }, prices);
   assert.equal(timeoutCalls, 2);
   assert.equal(timeoutLedger.attempts, 2);
-  assert.equal(timeoutLedger.rejectedAttempts, 1);
   assert.equal(timeoutLedger.calls, 1);
-  assert.equal(timeoutLedger.totalMicroUsd, actual);
-  assert.ok(actual < timeoutLedger.worstMicro(worst));
+  assert.ok(timeoutLedger.totalMicroUsd >= timeoutLedger.worstMicro(worst));
   assert.deepEqual(retryLogs, ["retrying after HTTP 408 1/4"]);
 
   let serverCalls = 0;
@@ -899,9 +912,8 @@ test("retries record every attempt and stop when the next attempt would exceed t
   await serverBudget.complete(messages);
   assert.equal(serverCalls, 2);
   assert.equal(serverLedger.attempts, 2);
-  assert.equal(serverLedger.rejectedAttempts, 1);
   assert.equal(serverLedger.calls, 1);
-  assert.equal(serverLedger.totalMicroUsd, actual);
+  assert.ok(serverLedger.totalMicroUsd >= serverLedger.worstMicro(worst));
 
   let cappedCalls = 0;
   const cap = (await LiveLedger.open(join(await mkdtemp(join(tmpdir(), "appworld-cap2-")), "ledger.json"), {
@@ -934,41 +946,13 @@ test("retries record every attempt and stop when the next attempt would exceed t
     secrets: [KEY],
     sleep: async () => undefined,
   });
-  await assert.rejects(() => cappedBudget.complete(messages), /HTTP 502/);
-  assert.equal(cappedCalls, 4);
-  assert.equal(cappedLedger.attempts, 4);
-  assert.equal(cappedLedger.rejectedAttempts, 4);
-  assert.equal(cappedLedger.totalMicroUsd, 0);
-
-  const nearCap = await ledgerFor(timeoutLedger.worstMicro(worst));
-  let nearCalls = 0;
-  const nearModel = new AzureChatModel({
-    endpoint: "https://example.openai.azure.com/",
-    apiKey: KEY,
-    deployment: "deployment-under-test",
-    apiVersion: "v1",
-    maxOutputTokens: 8,
-    timeoutMs: 1_000,
-    fetch: async () => {
-      nearCalls += 1;
-      return new Response(JSON.stringify(okBody), { status: 200 });
-    },
-  });
-  const nearBudget = new BudgetedModel(nearModel, nearCap, {
-    maxOutputTokens: 8,
-    maxTokensPerMinute: 0,
-    maxRequestsPerMinute: 0,
-    stopAtWarn: false,
-    secrets: [KEY],
-    sleep: async () => undefined,
-  });
-  await nearBudget.complete(messages);
-  await assert.rejects(() => nearBudget.complete(messages), (error: unknown) => error instanceof CapStop);
-  assert.equal(nearCalls, 1);
-  assert.equal(nearCap.totalMicroUsd, actual);
+  await assert.rejects(() => cappedBudget.complete(messages), (error: unknown) => error instanceof CapStop);
+  assert.equal(cappedCalls, 1);
+  assert.equal(cappedLedger.attempts, 1);
+  assert.ok(cappedLedger.totalMicroUsd > 0);
 });
 
-test("an unbilled failure releases the reservation and pacing uses actual tokens", async () => {
+test("an unbilled rejection releases the reservation and a response with usage is charged", async () => {
   const messages = [{ role: "user" as const, content: "hello" }];
   const prices = { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 1 };
   const usage = { input: 2, output: 1, cached: 0 };
@@ -987,7 +971,7 @@ test("an unbilled failure releases the reservation and pacing uses actual tokens
     timeoutMs: 1_000,
     fetch: async () => {
       calls += 1;
-      throw Object.assign(new Error("socket hang up"), { name: "TypeError" });
+      return new Response("slow down", { status: 429, headers: { "retry-after": "0" } });
     },
   });
   const budget = new BudgetedModel(model, ledger, {
@@ -998,11 +982,75 @@ test("an unbilled failure releases the reservation and pacing uses actual tokens
     secrets: [KEY],
     sleep: async () => undefined,
   });
-  await assert.rejects(() => budget.complete(messages), /socket hang up/);
-  assert.equal(calls, 1);
+  await assert.rejects(() => budget.complete(messages), /HTTP 429/);
+  assert.equal(calls, 4);
   assert.equal(ledger.totalMicroUsd, 0);
-  assert.equal(ledger.attempts, 1);
-  assert.equal(ledger.rejectedAttempts, 1);
+  assert.equal(ledger.attempts, 4);
+  assert.equal(ledger.rejectedAttempts, 4);
+
+  const dropped = await LiveLedger.open(join(await mkdtemp(join(tmpdir(), "appworld-drop-")), "ledger.json"), {
+    totalMicroUsd: 50_000_000,
+    invocationMicroUsd: 50_000_000,
+    warnMicroUsd: 50_000_000,
+  }, prices);
+  const dropModel = new AzureChatModel({
+    endpoint: "https://example.openai.azure.com/",
+    apiKey: KEY,
+    deployment: "deployment-under-test",
+    apiVersion: "v1",
+    maxOutputTokens: 8,
+    timeoutMs: 1_000,
+    fetch: async () => {
+      throw Object.assign(new Error("socket hang up"), { name: "TypeError" });
+    },
+  });
+  const dropBudget = new BudgetedModel(dropModel, dropped, {
+    maxOutputTokens: 8,
+    maxTokensPerMinute: 0,
+    maxRequestsPerMinute: 0,
+    stopAtWarn: false,
+    secrets: [KEY],
+    sleep: async () => undefined,
+  });
+  await assert.rejects(() => dropBudget.complete(messages), /socket hang up/);
+  assert.equal(dropped.attempts, 1);
+  assert.ok(dropped.totalMicroUsd >= dropped.worstMicro(worstCaseUse(messages, 8)));
+
+  const bare = await LiveLedger.open(join(await mkdtemp(join(tmpdir(), "appworld-notext-")), "ledger.json"), {
+    totalMicroUsd: 5_000_000,
+    invocationMicroUsd: 5_000_000,
+    warnMicroUsd: 5_000_000,
+  }, prices);
+  const bareModel = new AzureChatModel({
+    endpoint: "https://example.openai.azure.com/",
+    apiKey: KEY,
+    deployment: "deployment-under-test",
+    apiVersion: "v1",
+    maxOutputTokens: 8,
+    timeoutMs: 1_000,
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          status: "completed",
+          output: [],
+          usage: { input_tokens: usage.input, output_tokens: usage.output, input_tokens_details: { cached_tokens: 0 } },
+        }),
+        { status: 200 },
+      ),
+  });
+  const bareBudget = new BudgetedModel(bareModel, bare, {
+    maxOutputTokens: 8,
+    maxTokensPerMinute: 0,
+    maxRequestsPerMinute: 0,
+    stopAtWarn: false,
+    secrets: [KEY],
+    sleep: async () => undefined,
+  });
+  await assert.rejects(() => bareBudget.complete(messages), /did not contain text/);
+  assert.equal(bare.attempts, 1);
+  assert.equal(bare.calls, 0);
+  assert.equal(bare.totalMicroUsd, liveCostMicroUsd(usage, prices));
+  assert.ok(bare.totalMicroUsd < bare.worstMicro(worstCaseUse(messages, 8)));
 
   const billed = await LiveLedger.open(join(await mkdtemp(join(tmpdir(), "appworld-billed-")), "ledger.json"), {
     totalMicroUsd: 5_000_000,

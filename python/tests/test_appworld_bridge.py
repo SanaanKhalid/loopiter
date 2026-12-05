@@ -301,6 +301,29 @@ class BridgeBaseDbAndCloseTest(unittest.TestCase):
                         else:
                             os.environ["APPWORLD_ROOT"] = previous
 
+    def test_database_lookup_falls_back_when_model_lib_is_missing(self):
+        db = types.ModuleType("appworld.apps.lib.models.db")
+        db.get_db_home_path = lambda *args, **kwargs: "fallback"
+        parents = {
+            "appworld": types.ModuleType("appworld"),
+            "appworld.apps": types.ModuleType("appworld.apps"),
+            "appworld.apps.model_lib": None,
+            "appworld.apps.lib": types.ModuleType("appworld.apps.lib"),
+            "appworld.apps.lib.models": types.ModuleType("appworld.apps.lib.models"),
+            "appworld.apps.lib.models.db": db,
+        }
+        saved = {name: sys.modules.get(name) for name in parents}
+        sys.modules.update(parents)
+        try:
+            self.bridge.use_task_base_dbs("/tmp/fallback-copy")
+            self.assertEqual(db.get_db_home_path("disk", "base"), "/tmp/fallback-copy")
+        finally:
+            for name, previous in saved.items():
+                if previous is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = previous
+
     def test_database_lookup_prefers_model_lib(self):
         model_lib = types.ModuleType("appworld.apps.model_lib")
         model_lib.get_db_home_path = lambda *args, **kwargs: "model-lib"

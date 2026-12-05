@@ -156,6 +156,11 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
       source,
     });
   await ensureRunConfig(join(options.reportDir, "run-config.json"), fingerprint);
+  if (options.model instanceof BudgetedModel)
+    await options.model.ledger.limitCapsToThisRun(
+      sha256Text(`${options.reportDir}\n${fingerprint}`),
+      options.resume === true,
+    );
   const savedGate = options.resume ? await readSavedGate(join(options.reportDir, "playbook-gate.json")) : null;
   const done = new Map<string, EpisodeResult>();
   for (const row of prior) {
@@ -578,8 +583,8 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
       process.stdout.write(
         [
           "Run the AppWorld harness.",
-          "--hard-cap-usd and --warn-usd limit this run's spend.",
-          "The shared ledger still records the cumulative total.",
+          "--hard-cap-usd and --warn-usd limit this run and carry over when it is resumed.",
+          "A new run starts at zero. The shared ledger still records the cumulative total.",
           "",
         ].join("\n"),
       );
@@ -652,7 +657,6 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
         warnMicroUsd: usdToMicro(warnUsd),
       },
       prices,
-      { perRun: true },
     );
     const reasoningEffort = reasoningEffortOf(env);
     const azure = new AzureChatModel({
@@ -722,6 +726,10 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
     try {
       if (argv.includes("--calibrate")) {
         const count = positiveInt(option(argv, "--calibrate") ?? "1", "--calibrate");
+        await ledger.limitCapsToThisRun(
+          sha256Text(`${reportDir}\ncalibrate\n${seed}\n${hardCap}\n${warn}`),
+          false,
+        );
         const capped = await calibrate({
           world,
           model,
