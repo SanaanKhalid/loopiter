@@ -1155,8 +1155,8 @@ test("an unbilled rejection releases the reservation and a response with usage i
     sleep: async () => undefined,
   });
   await assert.rejects(() => dropBudget.complete(messages), /socket hang up/);
-  assert.equal(dropped.attempts, 1);
-  assert.ok(dropped.totalMicroUsd >= dropped.worstMicro(worstCaseUse(messages, 8)));
+  assert.equal(dropped.attempts, 4);
+  assert.ok(dropped.totalMicroUsd >= dropped.worstMicro(worstCaseUse(messages, 8)) * 4);
 
   const bare = await LiveLedger.open(join(await mkdtemp(join(tmpdir(), "appworld-notext-")), "ledger.json"), {
     totalMicroUsd: 5_000_000,
