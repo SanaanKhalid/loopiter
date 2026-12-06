@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import type { Readable } from "node:stream";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { validateChange } from "../../src/improvement-evidence.js";
-import { LiveLedger } from "../kb-qa/live.js";
+import { LiveLedger, liveCostMicroUsd } from "../kb-qa/live.js";
 import { PROMPT_CAP } from "../public/constants.js";
 import { repoRoot } from "../public/paths.js";
 import {
@@ -45,7 +45,7 @@ import { decodeBullets, encodeBullets, playbookPolicy } from "./playbook.js";
 import { runEpisode } from "./react.js";
 import { armReport, closeWarningSummary, readEpisodes } from "./report.js";
 import { fingerprintOf, sha256Text } from "./resume.js";
-import { iclTrainIds, loadDemos, parseArms, runArms } from "./run.js";
+import { bindRunCap, iclTrainIds, loadDemos, parseArms, runArms } from "./run.js";
 import { resolveSandbox, sandboxProfile, sbplRegex, sbplString } from "./sandbox.js";
 import {
   ensureHeldOutLock,
@@ -718,6 +718,93 @@ test("missing prices are refused for a live run and for an estimate", () => {
   assert.equal(`${live.stdout}${live.stderr}`.includes(KEY), false);
 });
 
+test("a pre-existing ledger total does not spend this run's cap", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-ledger-"));
+  const path = join(directory, "ledger.json");
+  await writeFile(
+    path,
+    `${JSON.stringify({
+      schemaVersion: 1,
+      currency: "USD",
+      totalMicroUsd: 5_000_000,
+      calls: 2,
+      attempts: 2,
+      inputTokens: 10,
+      outputTokens: 4,
+      cachedInputTokens: 0,
+      warnCrossed: true,
+      updatedAt: "2020-01-01T00:00:00.000Z",
+    })}\n`,
+  );
+  const prices = { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 1 };
+  const ledger = await LiveLedger.open(
+    path,
+    { totalMicroUsd: 1_000, invocationMicroUsd: 1_000_000, warnMicroUsd: 1_000 },
+    prices,
+  );
+  const runKey = "report-dir\ninvocation";
+  await ledger.limitCapsToThisRun(runKey, false);
+  assert.equal(ledger.totalMicroUsd, 5_000_000);
+  const small = { input: 100, output: 0, cached: 0 };
+  assert.equal(ledger.allow(small, true), true);
+  const held = await ledger.beginAttempt(small);
+  await ledger.finishAttempt(held, small, true);
+  assert.equal(ledger.totalMicroUsd, 5_000_100);
+  await ledger.flush();
+  const resumed = await LiveLedger.open(
+    path,
+    { totalMicroUsd: 1_000, invocationMicroUsd: 1_000_000, warnMicroUsd: 1_000 },
+    prices,
+  );
+  await resumed.limitCapsToThisRun(runKey, true);
+  assert.equal(resumed.totalMicroUsd, 5_000_100);
+  assert.equal(resumed.allow({ input: 900, output: 0, cached: 0 }, false), true);
+  assert.equal(resumed.allow({ input: 901, output: 0, cached: 0 }, false), false);
+  assert.equal(resumed.stopReason, "total_cap");
+  const fresh = await LiveLedger.open(
+    path,
+    { totalMicroUsd: 1_000, invocationMicroUsd: 1_000_000, warnMicroUsd: 1_000 },
+    prices,
+  );
+  await fresh.limitCapsToThisRun("other-run", false);
+  assert.equal(fresh.allow({ input: 1_000, output: 0, cached: 0 }, false), true);
+  assert.equal(fresh.totalMicroUsd, 5_000_100);
+});
+
+test("a resumed run fails closed and report-dir spellings share its spend", async () => {
+  const root = await mkdtemp(join(tmpdir(), "appworld-run-cap-"));
+  const report = join(root, "out");
+  await mkdir(report, { recursive: true });
+  await writeFile(join(report, "episodes.jsonl"), "");
+  const path = join(root, "ledger.json");
+  const prices = { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 1 };
+  const caps = { totalMicroUsd: 1_000, invocationMicroUsd: 1_000_000, warnMicroUsd: 1_000 };
+  const missing = await LiveLedger.open(path, caps, prices);
+  await assert.rejects(() => bindRunCap(missing, report, "same-invocation", true), /Refusing to start/);
+  await writeFile(join(report, "run-config.json"), "{}\n");
+  const missingConfig = await LiveLedger.open(join(root, "other-ledger.json"), caps, prices);
+  await assert.rejects(
+    () => bindRunCap(missingConfig, join(root, "out", "..", "out"), "same-invocation", true),
+    /Refusing to start/,
+  );
+
+  const first = await LiveLedger.open(path, caps, prices);
+  await bindRunCap(first, join(root, "out"), "spent-invocation", false);
+  const spent = { input: 100, output: 0, cached: 0 };
+  const held = await first.beginAttempt(spent);
+  await first.finishAttempt(held, spent, true);
+  const resumed = await LiveLedger.open(path, caps, prices);
+  await bindRunCap(resumed, join(root, "out", "..", "out"), "spent-invocation", true);
+  assert.equal(resumed.allow({ input: 900, output: 0, cached: 0 }, false), true);
+  assert.equal(resumed.allow({ input: 901, output: 0, cached: 0 }, false), false);
+  const saved = JSON.parse(await readFile(path, "utf8")) as { runs: Record<string, number> };
+  const before = { ...saved.runs };
+  const again = await LiveLedger.open(path, caps, prices);
+  await assert.rejects(() => bindRunCap(again, report, "spent-invocation", false), /Refusing to start/);
+  const after = JSON.parse(await readFile(path, "utf8")) as { runs: Record<string, number> };
+  assert.deepEqual(after.runs, before);
+});
+
 test("a provider failure is an incomplete infra error and is left out of the success rate", async () => {
   const directory = await mkdtemp(join(tmpdir(), "appworld-infra-"));
   const model = new FakeChatModel((messages) => {
@@ -817,11 +904,21 @@ test("retries record every attempt and stop when the next attempt would exceed t
     secrets: [KEY],
     sleep: async () => undefined,
   });
-  await timeoutBudget.complete(messages);
+  const retryLogs: string[] = [];
+  const previousError = console.error;
+  console.error = (line?: unknown) => {
+    retryLogs.push(String(line));
+  };
+  try {
+    await timeoutBudget.complete(messages);
+  } finally {
+    console.error = previousError;
+  }
   assert.equal(timeoutCalls, 2);
   assert.equal(timeoutLedger.attempts, 2);
   assert.equal(timeoutLedger.calls, 1);
   assert.ok(timeoutLedger.totalMicroUsd >= timeoutLedger.worstMicro(worst));
+  assert.deepEqual(retryLogs, ["retrying after HTTP 408 1/4"]);
 
   let serverCalls = 0;
   const serverLedger = await ledgerFor(usdToMicro(10_000_000));
@@ -849,6 +946,7 @@ test("retries record every attempt and stop when the next attempt would exceed t
   await serverBudget.complete(messages);
   assert.equal(serverCalls, 2);
   assert.equal(serverLedger.attempts, 2);
+  assert.equal(serverLedger.calls, 1);
   assert.ok(serverLedger.totalMicroUsd >= serverLedger.worstMicro(worst));
 
   let cappedCalls = 0;
@@ -886,6 +984,152 @@ test("retries record every attempt and stop when the next attempt would exceed t
   assert.equal(cappedCalls, 1);
   assert.equal(cappedLedger.attempts, 1);
   assert.ok(cappedLedger.totalMicroUsd > 0);
+});
+
+test("an unbilled rejection releases the reservation and a response with usage is charged", async () => {
+  const messages = [{ role: "user" as const, content: "hello" }];
+  const prices = { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 1 };
+  const usage = { input: 2, output: 1, cached: 0 };
+  const ledger = await LiveLedger.open(join(await mkdtemp(join(tmpdir(), "appworld-unbilled-")), "ledger.json"), {
+    totalMicroUsd: 5_000_000,
+    invocationMicroUsd: 5_000_000,
+    warnMicroUsd: 5_000_000,
+  }, prices);
+  let calls = 0;
+  const model = new AzureChatModel({
+    endpoint: "https://example.openai.azure.com/",
+    apiKey: KEY,
+    deployment: "deployment-under-test",
+    apiVersion: "v1",
+    maxOutputTokens: 8,
+    timeoutMs: 1_000,
+    fetch: async () => {
+      calls += 1;
+      return new Response("slow down", { status: 429, headers: { "retry-after": "0" } });
+    },
+  });
+  const budget = new BudgetedModel(model, ledger, {
+    maxOutputTokens: 8,
+    maxTokensPerMinute: 0,
+    maxRequestsPerMinute: 0,
+    stopAtWarn: false,
+    secrets: [KEY],
+    sleep: async () => undefined,
+  });
+  await assert.rejects(() => budget.complete(messages), /HTTP 429/);
+  assert.equal(calls, 4);
+  assert.equal(ledger.totalMicroUsd, 0);
+  assert.equal(ledger.attempts, 4);
+  assert.equal(ledger.rejectedAttempts, 4);
+
+  const dropped = await LiveLedger.open(join(await mkdtemp(join(tmpdir(), "appworld-drop-")), "ledger.json"), {
+    totalMicroUsd: 50_000_000,
+    invocationMicroUsd: 50_000_000,
+    warnMicroUsd: 50_000_000,
+  }, prices);
+  const dropModel = new AzureChatModel({
+    endpoint: "https://example.openai.azure.com/",
+    apiKey: KEY,
+    deployment: "deployment-under-test",
+    apiVersion: "v1",
+    maxOutputTokens: 8,
+    timeoutMs: 1_000,
+    fetch: async () => {
+      throw Object.assign(new Error("socket hang up"), { name: "TypeError" });
+    },
+  });
+  const dropBudget = new BudgetedModel(dropModel, dropped, {
+    maxOutputTokens: 8,
+    maxTokensPerMinute: 0,
+    maxRequestsPerMinute: 0,
+    stopAtWarn: false,
+    secrets: [KEY],
+    sleep: async () => undefined,
+  });
+  await assert.rejects(() => dropBudget.complete(messages), /socket hang up/);
+  assert.equal(dropped.attempts, 1);
+  assert.ok(dropped.totalMicroUsd >= dropped.worstMicro(worstCaseUse(messages, 8)));
+
+  const bare = await LiveLedger.open(join(await mkdtemp(join(tmpdir(), "appworld-notext-")), "ledger.json"), {
+    totalMicroUsd: 5_000_000,
+    invocationMicroUsd: 5_000_000,
+    warnMicroUsd: 5_000_000,
+  }, prices);
+  const bareModel = new AzureChatModel({
+    endpoint: "https://example.openai.azure.com/",
+    apiKey: KEY,
+    deployment: "deployment-under-test",
+    apiVersion: "v1",
+    maxOutputTokens: 8,
+    timeoutMs: 1_000,
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          status: "completed",
+          output: [],
+          usage: { input_tokens: usage.input, output_tokens: usage.output, input_tokens_details: { cached_tokens: 0 } },
+        }),
+        { status: 200 },
+      ),
+  });
+  const bareBudget = new BudgetedModel(bareModel, bare, {
+    maxOutputTokens: 8,
+    maxTokensPerMinute: 0,
+    maxRequestsPerMinute: 0,
+    stopAtWarn: false,
+    secrets: [KEY],
+    sleep: async () => undefined,
+  });
+  await assert.rejects(() => bareBudget.complete(messages), /did not contain text/);
+  assert.equal(bare.attempts, 1);
+  assert.equal(bare.calls, 0);
+  assert.equal(bare.totalMicroUsd, liveCostMicroUsd(usage, prices));
+  assert.ok(bare.totalMicroUsd < bare.worstMicro(worstCaseUse(messages, 8)));
+
+  const billed = await LiveLedger.open(join(await mkdtemp(join(tmpdir(), "appworld-billed-")), "ledger.json"), {
+    totalMicroUsd: 5_000_000,
+    invocationMicroUsd: 5_000_000,
+    warnMicroUsd: 5_000_000,
+  }, prices);
+  const ok = new AzureChatModel({
+    endpoint: "https://example.openai.azure.com/",
+    apiKey: KEY,
+    deployment: "deployment-under-test",
+    apiVersion: "v1",
+    maxOutputTokens: 800,
+    timeoutMs: 1_000,
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          status: "completed",
+          output: [{ type: "message", content: [{ type: "output_text", text: "ok" }] }],
+          usage: { input_tokens: usage.input, output_tokens: usage.output, input_tokens_details: { cached_tokens: 0 } },
+        }),
+        { status: 200 },
+      ),
+  });
+  const reservation = worstCaseUse(messages, 800);
+  const needed = reservation.input + reservation.output + usage.input + usage.output;
+  const limit = Math.ceil(needed / 0.9) + 10;
+  const sleeps: number[] = [];
+  let now = 0;
+  const paced = new BudgetedModel(ok, billed, {
+    maxOutputTokens: 800,
+    maxTokensPerMinute: limit,
+    maxRequestsPerMinute: 0,
+    stopAtWarn: false,
+    secrets: [KEY],
+    now: () => now,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      now += ms;
+    },
+  });
+  await paced.complete(messages);
+  await paced.complete(messages);
+  assert.deepEqual(sleeps, []);
+  assert.equal(billed.totalMicroUsd, liveCostMicroUsd(usage, prices) * 2);
+  assert.ok(billed.totalMicroUsd < billed.worstMicro(reservation));
 });
 
 test("executed code cannot forge a protocol reply", async () => {

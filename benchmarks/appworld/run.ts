@@ -1,10 +1,10 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { repoRoot } from "../public/paths.js";
-import { LiveLedger, liveCostMicroUsd, redactSecrets, type LivePrices } from "../kb-qa/live.js";
+import { LiveGateError, LiveLedger, liveCostMicroUsd, redactSecrets, type LivePrices } from "../kb-qa/live.js";
 import { formatUsd } from "../kb-qa/money.js";
 import { mulberry32, shuffle } from "../kb-qa/stats.js";
 import {
@@ -121,6 +121,23 @@ export interface RunResult {
   stopped: boolean;
 }
 
+/** Cap identity for one report directory. Spellings of the same folder share a key. */
+export async function bindRunCap(
+  ledger: LiveLedger,
+  reportDir: string,
+  identity: string,
+  resume: boolean,
+): Promise<void> {
+  mkdirSync(reportDir, { recursive: true });
+  const resolved = realpathSync(reportDir);
+  const key = sha256Text(`${resolved}\n${identity}`);
+  const hadHistory =
+    existsSync(join(resolved, "run-config.json")) || existsSync(join(resolved, "episodes.jsonl"));
+  if (resume && hadHistory && !ledger.hasRun(key))
+    throw new LiveGateError("Recorded spend for this run is missing. Refusing to start.");
+  await ledger.limitCapsToThisRun(key, resume);
+}
+
 export async function runArms(options: RunOptions): Promise<RunResult> {
   if (!options.arms.includes("baseline"))
     throw new Error("The baseline arm is required.");
@@ -155,6 +172,8 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
       sandbox: options.sandbox ?? false,
       source,
     });
+  if (options.model instanceof BudgetedModel)
+    await bindRunCap(options.model.ledger, options.reportDir, fingerprint, options.resume === true);
   await ensureRunConfig(join(options.reportDir, "run-config.json"), fingerprint);
   const savedGate = options.resume ? await readSavedGate(join(options.reportDir, "playbook-gate.json")) : null;
   const done = new Map<string, EpisodeResult>();
@@ -574,6 +593,20 @@ function positiveInt(raw: string, name: string, max?: number): number {
 export async function main(argv = process.argv, env = process.env): Promise<number> {
   const secrets = secretValues(env);
   try {
+    if (argv.includes("--help")) {
+      process.stdout.write(
+        [
+          "Run the AppWorld harness.",
+          "--hard-cap-usd and --warn-usd limit this run.",
+          "Resume continues spend already recorded for it.",
+          "Resume is refused when the report exists and that spend is missing.",
+          "Starting again without resume is refused when spend for this run is already recorded.",
+          "The shared ledger still records the cumulative total.",
+          "",
+        ].join("\n"),
+      );
+      return 0;
+    }
     const arms = parseArms(option(argv, "--arms"));
     const seeds = positiveInt(option(argv, "--seeds") ?? "1", "--seeds", 1);
     if (seeds !== 1) throw new Error("This harness runs one seed. Pass --seeds 1.");
@@ -633,11 +666,15 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
     const prompt = resolveReactPrompt(root, option(argv, "--react-prompt"));
     const maxOutput = outputTokenCap(option(argv, "--max-output-tokens") ?? env.LOOPITER_BENCH_PREDICT_MAX_OUTPUT_TOKENS);
     const pace = paceFromEnv(env);
-    const ledger = await LiveLedger.open(join(ledgerDir, "ledger.json"), {
-      totalMicroUsd: usdToMicro(hardUsd),
-      invocationMicroUsd: usdToMicro(hardUsd),
-      warnMicroUsd: usdToMicro(warnUsd),
-    }, prices);
+    const ledger = await LiveLedger.open(
+      join(ledgerDir, "ledger.json"),
+      {
+        totalMicroUsd: usdToMicro(hardUsd),
+        invocationMicroUsd: usdToMicro(hardUsd),
+        warnMicroUsd: usdToMicro(warnUsd),
+      },
+      prices,
+    );
     const reasoningEffort = reasoningEffortOf(env);
     const azure = new AzureChatModel({
       endpoint,
@@ -706,6 +743,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
     try {
       if (argv.includes("--calibrate")) {
         const count = positiveInt(option(argv, "--calibrate") ?? "1", "--calibrate");
+        await bindRunCap(ledger, reportDir, `calibrate\n${seed}\n${hardCap}\n${warn}`, false);
         const capped = await calibrate({
           world,
           model,

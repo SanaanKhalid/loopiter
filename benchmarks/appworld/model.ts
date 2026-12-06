@@ -176,9 +176,11 @@ export class BudgetedModel implements ChatModel {
       });
       let sent = false;
       let settled = false;
+      let paceId: number | null = null;
       try {
         await this.requests.acquire(undefined, context?.signal);
-        await this.tokens.acquire(worst.input + worst.output, undefined, context?.signal);
+        const paced = await this.tokens.acquire(worst.input + worst.output, undefined, context?.signal);
+        paceId = paced.id;
         const run = async () => {
           sent = true;
           return this.inner.complete(messages, context);
@@ -195,19 +197,34 @@ export class BudgetedModel implements ChatModel {
           output: result.outputTokens,
           cached: Math.min(result.cachedInputTokens, result.inputTokens),
         };
+        this.tokens.settle(paced.id, actual.input + actual.output);
         await this.lock(() => this.ledger.finishAttempt(held, actual, true, context?.signal));
         settled = true;
         return result;
       } catch (error) {
         if (!settled) {
-          if (sent)
-            await this.lock(() => this.ledger.finishAttempt(held, worst, false, context?.signal));
-          else await this.lock(() => this.ledger.releaseAttempt(held, context?.signal));
+          const usage = sent ? usageFrom(error) : null;
+          const unbilled = sent && usage === null && unbilledProviderRejection(error);
+          const pacedTokens = !sent || unbilled
+            ? 0
+            : usage
+              ? usage.input + usage.output
+              : worst.input + worst.output;
+          if (paceId !== null) this.tokens.settle(paceId, pacedTokens);
+          if (!sent)
+            await this.lock(() => this.ledger.releaseAttempt(held, context?.signal));
+          else if (unbilled)
+            await this.lock(() => this.ledger.releaseUnbilled(held, context?.signal));
+          else
+            await this.lock(() =>
+              this.ledger.finishAttempt(held, usage ?? worst, false, context?.signal),
+            );
         }
         if (error instanceof CapStop || error instanceof AuthStop) throw error;
         const redacted = new Error(redactSecrets(errorText(error), this.secrets));
         if (error instanceof RetryableStatus && attempt < maxAttempts) {
           last = redacted;
+          console.error(retryLine(error, attempt, maxAttempts));
           const wait = rateLimitDelayMs({
             headers: error.headers,
             retryIndex: attempt,
@@ -298,21 +315,75 @@ export class AzureChatModel implements ChatModel {
       throw new Error(`Model request failed (HTTP ${status}).`);
     }
     const body = (await response.json()) as unknown;
-    const text = outputText(body);
-    const usage = readUsage(body);
-    const reasoning = reasoningTokens(body);
-    if (usage.inputTokens === null || usage.outputTokens === null)
-      throw new Error("Model response did not report token usage.");
-    const cached = usage.cachedInputTokens ?? 0;
-    if (cached > usage.inputTokens) throw new Error("Cached tokens exceed input tokens.");
+    const parsed = tokenUse(readUsage(body));
+    let text = "";
+    try {
+      text = outputText(body);
+    } catch (error) {
+      throw responseUsageError(errorText(error), parsed);
+    }
+    if (!parsed) throw responseUsageError("Model response did not report token usage.", null);
     return {
       text,
-      inputTokens: usage.inputTokens,
-      outputTokens: usage.outputTokens,
-      cachedInputTokens: cached,
-      reasoningTokens: reasoning,
+      inputTokens: parsed.input,
+      outputTokens: parsed.output,
+      cachedInputTokens: parsed.cached,
+      reasoningTokens: reasoningTokens(body),
     };
   }
+}
+
+function tokenUse(usage: {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cachedInputTokens: number | null;
+}): TokenUse | null {
+  const input = usage.inputTokens;
+  const output = usage.outputTokens;
+  if (input === null || output === null) return null;
+  if (!Number.isInteger(input) || !Number.isInteger(output) || input < 0 || output < 0) return null;
+  let cached = usage.cachedInputTokens ?? 0;
+  if (!Number.isInteger(cached) || cached < 0) return null;
+  if (cached > input) cached = input;
+  return { input, output, cached };
+}
+
+function responseUsageError(message: string, usage: TokenUse | null): Error {
+  const error = new Error(message);
+  if (usage) (error as Error & { usage: TokenUse }).usage = usage;
+  return error;
+}
+
+/** A provider 4xx other than this client's timeout mapping. Those rejections are not billed. */
+function unbilledProviderRejection(error: unknown): boolean {
+  const status = httpStatus(error);
+  return status !== null && status >= 400 && status < 500 && status !== 408;
+}
+
+function httpStatus(error: unknown): number | null {
+  if (error instanceof RetryableStatus) return error.status;
+  const message = error instanceof Error ? error.message : "";
+  const match = /HTTP (\d{3})/.exec(message);
+  return match ? Number(match[1]) : null;
+}
+
+function usageFrom(error: unknown): TokenUse | null {
+  if (!error || typeof error !== "object" || !("usage" in error)) return null;
+  const usage = (error as { usage?: Partial<TokenUse> }).usage;
+  if (!usage) return null;
+  const input = usage.input;
+  const output = usage.output;
+  const cached = usage.cached ?? 0;
+  if (typeof input !== "number" || typeof output !== "number") return null;
+  if (!Number.isInteger(input) || !Number.isInteger(output) || !Number.isInteger(cached)) return null;
+  if (input < 0 || output < 0 || cached < 0 || cached > input) return null;
+  return { input, output, cached };
+}
+
+function retryLine(error: unknown, attempt: number, maxAttempts: number): string {
+  if (error instanceof RetryableStatus) return `retrying after HTTP ${error.status} ${attempt}/${maxAttempts}`;
+  const name = error instanceof Error && error.name ? error.name : "Error";
+  return `retrying after ${name} ${attempt}/${maxAttempts}`;
 }
 
 class RetryableStatus extends Error {

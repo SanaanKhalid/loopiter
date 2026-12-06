@@ -448,10 +448,29 @@ interface LedgerFile {
   cachedInputTokens: number;
   warnCrossed: boolean;
   rejectedAttempts?: number;
+  /** Spend attributed to a run, keyed by report directory and invocation hash. */
+  runs?: Record<string, number>;
   updatedAt: string;
 }
 
 export type LiveStopReason = "total_cap" | "invocation_cap" | "warn";
+
+function readRunSpend(value: unknown): Record<string, number> {
+  if (value === undefined) return {};
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new LiveGateError(
+      "Spend ledger is unreadable. Refusing to start so cumulative spend is not reset.",
+    );
+  const runs: Record<string, number> = {};
+  for (const [key, spend] of Object.entries(value)) {
+    if (!key || typeof spend !== "number" || !Number.isInteger(spend) || spend < 0)
+      throw new LiveGateError(
+        "Spend ledger is unreadable. Refusing to start so cumulative spend is not reset.",
+      );
+    runs[key] = spend;
+  }
+  return runs;
+}
 
 export class LiveLedger {
   totalMicroUsd = 0;
@@ -466,6 +485,11 @@ export class LiveLedger {
   warnCrossed = false;
   rejectedAttempts = 0;
   stopReason: LiveStopReason | null = null;
+  /** When set, hard and warn caps apply to this run's stored spend. */
+  private runCaps = false;
+  private runKey: string | null = null;
+  private runSpendMicroUsd = 0;
+  private runs: Record<string, number> = {};
 
   constructor(
     readonly caps: {
@@ -511,6 +535,30 @@ export class LiveLedger {
     return ledger;
   }
 
+  /**
+   * Hard and warn caps apply to this run. A resumed run keeps the spend already
+   * stored for `runKey`. A fresh run starts at zero. The invocation cap still
+   * limits this process, and the shared total stays recorded.
+   */
+  hasRun(runKey: string): boolean {
+    return Object.prototype.hasOwnProperty.call(this.runs, runKey);
+  }
+
+  async limitCapsToThisRun(runKey: string, resume: boolean): Promise<void> {
+    if (!runKey) throw new LiveGateError("Run identity is missing. Refusing to start.");
+    if (!resume && this.hasRun(runKey))
+      throw new LiveGateError("This run already has recorded spend. Refusing to start.");
+    this.runCaps = true;
+    this.runKey = runKey;
+    this.runSpendMicroUsd = this.hasRun(runKey) ? (this.runs[runKey] ?? 0) : 0;
+    this.runs[runKey] = this.runSpendMicroUsd;
+    await this.persist();
+  }
+
+  private spendAgainstCap(): number {
+    return this.runCaps ? this.runSpendMicroUsd : this.totalMicroUsd;
+  }
+
   worstMicro(tokens: TokenUse): number {
     const rate = Math.max(
       this.prices.inputUsdPerMillion,
@@ -521,7 +569,8 @@ export class LiveLedger {
 
   allow(tokens: TokenUse, stopAtWarn: boolean): boolean {
     if (this.stopReason) return false;
-    if (stopAtWarn && this.totalMicroUsd >= this.caps.warnMicroUsd) {
+    const spent = this.spendAgainstCap();
+    if (stopAtWarn && spent >= this.caps.warnMicroUsd) {
       this.stopReason = "warn";
       return false;
     }
@@ -530,7 +579,7 @@ export class LiveLedger {
       this.stopReason = "invocation_cap";
       return false;
     }
-    if (this.totalMicroUsd + worst > this.caps.totalMicroUsd) {
+    if (spent + worst > this.caps.totalMicroUsd) {
       this.stopReason = "total_cap";
       return false;
     }
@@ -582,6 +631,16 @@ export class LiveLedger {
     await this.persist(signal).catch(() => undefined);
   }
 
+  /** Drop a reservation that was not billed. The attempt stays counted. */
+  async releaseUnbilled(
+    held: { micro: number; tokens: TokenUse },
+    signal?: AbortSignal,
+  ): Promise<void> {
+    this.apply(held.micro, held.tokens, -1);
+    this.noteRejected();
+    await this.persist(signal).catch(() => undefined);
+  }
+
   async finishAttempt(
     held: { micro: number; tokens: TokenUse },
     actual: TokenUse,
@@ -594,10 +653,11 @@ export class LiveLedger {
       this.calls += 1;
       this.invocationCalls += 1;
     }
-    if (this.totalMicroUsd > this.caps.totalMicroUsd) this.stopReason = "total_cap";
+    const spent = this.spendAgainstCap();
+    if (spent > this.caps.totalMicroUsd) this.stopReason = "total_cap";
     if (this.invocationMicroUsd > this.caps.invocationMicroUsd)
       this.stopReason = "invocation_cap";
-    if (this.totalMicroUsd >= this.caps.warnMicroUsd) this.warnCrossed = true;
+    if (spent >= this.caps.warnMicroUsd) this.warnCrossed = true;
     await this.persist(signal);
   }
 
@@ -650,15 +710,20 @@ export class LiveLedger {
       file.rejectedAttempts >= 0
         ? file.rejectedAttempts
         : 0;
+    this.runs = readRunSpend(file.runs);
   }
 
   private apply(micro: number, tokens: TokenUse, direction: 1 | -1): void {
     this.totalMicroUsd += direction * micro;
     this.invocationMicroUsd += direction * micro;
+    if (this.runCaps && this.runKey) {
+      this.runSpendMicroUsd += direction * micro;
+      this.runs[this.runKey] = this.runSpendMicroUsd;
+    }
     this.inputTokens += direction * tokens.input;
     this.outputTokens += direction * tokens.output;
     this.cachedInputTokens += direction * tokens.cached;
-    if (this.totalMicroUsd < 0 || this.invocationMicroUsd < 0)
+    if (this.totalMicroUsd < 0 || this.invocationMicroUsd < 0 || this.runSpendMicroUsd < 0)
       throw new Error("Spend ledger underflow.");
   }
 
@@ -679,6 +744,7 @@ export class LiveLedger {
       cachedInputTokens: this.cachedInputTokens,
       warnCrossed: this.warnCrossed,
       rejectedAttempts: this.rejectedAttempts,
+      runs: this.runs,
       updatedAt: new Date().toISOString(),
     };
     const json = `${JSON.stringify(file)}\n`;

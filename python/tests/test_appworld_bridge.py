@@ -5,6 +5,8 @@ The fixture is synthetic. This test does not import AppWorld or commit task data
 
 import importlib.util
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import types
@@ -168,7 +170,7 @@ class BridgeBaseDbAndCloseTest(unittest.TestCase):
                 / "experiments"
                 / "outputs"
                 / "loopiter-run-baseline"
-                / "tasks"
+                / "base_db_copies"
                 / "task_1"
                 / "base_dbs"
             )
@@ -257,7 +259,7 @@ class BridgeBaseDbAndCloseTest(unittest.TestCase):
                     os.path.join(root, "experiments", "outputs", "loopiter-run-baseline")
                 )
                 self.assertTrue(os.path.realpath(dest).startswith(output_dir + os.sep))
-                self.assertTrue(dest.endswith(os.path.join("tasks", "task_1", "base_dbs")))
+                self.assertTrue(dest.endswith(os.path.join("base_db_copies", "task_1", "base_dbs")))
                 for task_id in ("/tmp/outside", "a/b", "a\\b", "..", "../x", "foo/../../etc"):
                     with self.assertRaisesRegex(RuntimeError, "per-task copy"):
                         self.bridge.task_base_copy_dir(task_id, "loopiter-run-baseline")
@@ -298,6 +300,130 @@ class BridgeBaseDbAndCloseTest(unittest.TestCase):
                             os.environ.pop("APPWORLD_ROOT", None)
                         else:
                             os.environ["APPWORLD_ROOT"] = previous
+
+    def test_database_lookup_falls_back_when_model_lib_is_missing(self):
+        db = types.ModuleType("appworld.apps.lib.models.db")
+        db.get_db_home_path = lambda *args, **kwargs: "fallback"
+        parents = {
+            "appworld": types.ModuleType("appworld"),
+            "appworld.apps": types.ModuleType("appworld.apps"),
+            "appworld.apps.model_lib": None,
+            "appworld.apps.lib": types.ModuleType("appworld.apps.lib"),
+            "appworld.apps.lib.models": types.ModuleType("appworld.apps.lib.models"),
+            "appworld.apps.lib.models.db": db,
+        }
+        saved = {name: sys.modules.get(name) for name in parents}
+        sys.modules.update(parents)
+        try:
+            self.bridge.use_task_base_dbs("/tmp/fallback-copy")
+            self.assertEqual(db.get_db_home_path("disk", "base"), "/tmp/fallback-copy")
+        finally:
+            for name, previous in saved.items():
+                if previous is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = previous
+
+    def test_database_lookup_prefers_model_lib(self):
+        model_lib = types.ModuleType("appworld.apps.model_lib")
+        model_lib.get_db_home_path = lambda *args, **kwargs: "model-lib"
+        decoy = types.ModuleType("appworld.apps.lib.models.db")
+        decoy.get_db_home_path = lambda *args, **kwargs: "decoy"
+        parents = {
+            "appworld": types.ModuleType("appworld"),
+            "appworld.apps": types.ModuleType("appworld.apps"),
+            "appworld.apps.model_lib": model_lib,
+            "appworld.apps.lib": types.ModuleType("appworld.apps.lib"),
+            "appworld.apps.lib.models": types.ModuleType("appworld.apps.lib.models"),
+            "appworld.apps.lib.models.db": decoy,
+        }
+        saved = {name: sys.modules.get(name) for name in parents}
+        sys.modules.update(parents)
+        try:
+            self.bridge.use_task_base_dbs("/tmp/task-copy")
+            self.assertEqual(model_lib.get_db_home_path("disk", "base"), "/tmp/task-copy")
+            self.assertEqual(decoy.get_db_home_path("disk", "base"), "decoy")
+        finally:
+            for name, previous in saved.items():
+                if previous is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = previous
+
+    def test_copy_survives_a_task_directory_wipe(self):
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / "data" / "base_dbs"
+            source.mkdir(parents=True)
+            (source / "api_docs.db").write_bytes(b"template")
+            previous = os.environ.get("APPWORLD_ROOT")
+            os.environ["APPWORLD_ROOT"] = root
+            self.bridge.use_task_base_dbs = lambda _dest: None
+            try:
+                dest = Path(self.bridge.copy_base_dbs("task_1", "loopiter-run-baseline"))
+                task_dir = (
+                    Path(root)
+                    / "experiments"
+                    / "outputs"
+                    / "loopiter-run-baseline"
+                    / "tasks"
+                    / "task_1"
+                )
+                task_dir.mkdir(parents=True)
+                (task_dir / "base_dbs").mkdir()
+                (task_dir / "base_dbs" / "api_docs.db").write_bytes(b"wiped")
+                shutil.rmtree(task_dir)
+                self.assertEqual((dest / "api_docs.db").read_bytes(), b"template")
+                self.assertFalse(task_dir.exists())
+            finally:
+                if previous is None:
+                    os.environ.pop("APPWORLD_ROOT", None)
+                else:
+                    os.environ["APPWORLD_ROOT"] = previous
+
+    def test_close_keeps_the_score_when_terminate_is_denied(self):
+        class Proc:
+            def __init__(self):
+                self.stdin = self
+                self.closed = False
+                self.waits = 0
+                self.returncode = None
+
+            def close(self):
+                self.closed = True
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                self.waits += 1
+                if self.waits == 1:
+                    raise subprocess.TimeoutExpired("worker", timeout or 1)
+                self.returncode = 0
+                return 0
+
+            def terminate(self):
+                raise PermissionError(1, "Operation not permitted")
+
+            def kill(self):
+                raise PermissionError(1, "Operation not permitted")
+
+        worker = self.bridge.SessionWorker.__new__(self.bridge.SessionWorker)
+        worker._proc = Proc()
+        worker.call = lambda _payload: {
+            "success": True,
+            "pass_count": 2,
+            "fail_count": 0,
+            "num_tests": 2,
+            "difficulty": 1,
+        }
+        self.bridge.SESSIONS.clear()
+        self.bridge.SESSIONS["s"] = worker
+        result = self.bridge.close_world("s")
+        self.assertTrue(worker._proc.closed)
+        self.assertTrue(result["success"])
+        self.assertEqual(result["pass_count"], 2)
+        self.assertIn("Operation not permitted", result["close_warning"])
+        self.assertNotIn("s", self.bridge.SESSIONS)
 
     def test_evaluate_failure_stays_an_error(self):
         world = FakeWorld(
