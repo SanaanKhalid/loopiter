@@ -8,6 +8,7 @@
 
 ### Minor
 
+- AppWorld model calls use their own short-lived connection pool. A retry after a dropped connection opens a fresh socket, and the pool closes when the run ends.
 - A dropped connection on an AppWorld model call is retried. A sent attempt that fails is still charged its reservation, and the next try still checks this run's cap.
 - A sent AppWorld model attempt that fails is charged its reservation, unless the provider rejected it before billing. A response that includes usage is charged that usage. Retries are logged, and pacing uses the tokens the attempt actually used.
 - Sandboxed execution opens an AppWorld task with the installed database lookup and keeps each task's database copy outside the folder a task start clears. Per-task copy paths are validated. The copy is removed when the task closes. A score is kept when stopping the worker is denied after evaluation. `--hard-cap-usd` and `--warn-usd` limit this run. Resume continues spend already recorded for that report and is refused when the report exists without that spend. Starting again without resume is refused when spend for this run is already recorded. A new run with no recorded spend starts at zero. The shared ledger still records the cumulative total.

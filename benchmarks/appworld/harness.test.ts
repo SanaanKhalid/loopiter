@@ -1094,6 +1094,95 @@ test("a dropped connection is retried and still charged", async () => {
   assert.equal(plainLedger.attempts, 1);
 });
 
+test("a retry uses a fresh connection and the pool closes when the run ends", async () => {
+  const messages = [{ role: "user" as const, content: "hello" }];
+  const prices = { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 1 };
+  const okBody = {
+    status: "completed",
+    output: [{ type: "message", content: [{ type: "output_text", text: "ok" }] }],
+    usage: { input_tokens: 2, output_tokens: 1, input_tokens_details: { cached_tokens: 0 } },
+  };
+  const ledger = await LiveLedger.open(join(await mkdtemp(join(tmpdir(), "appworld-pool-")), "ledger.json"), {
+    totalMicroUsd: 5_000_000,
+    invocationMicroUsd: 5_000_000,
+    warnMicroUsd: 5_000_000,
+  }, prices);
+  const seen: Array<{ closed: boolean }> = [];
+  const logs: string[] = [];
+  const previousError = console.error;
+  console.error = (line?: unknown) => {
+    logs.push(String(line));
+  };
+  const azure = new AzureChatModel({
+    endpoint: "https://example.openai.azure.com/",
+    apiKey: KEY,
+    deployment: "deployment-under-test",
+    apiVersion: "v1",
+    maxOutputTokens: 8,
+    timeoutMs: 5_000,
+    fetch: async (_url, init) => {
+      const dispatcher = init?.dispatcher;
+      assert.ok(dispatcher);
+      seen.push(dispatcher);
+      const options = dispatcherOptions(dispatcher);
+      assert.equal(options.keepAliveTimeout, 1_000);
+      assert.equal(options.keepAliveMaxTimeout, 1_000);
+      assert.equal(options.headersTimeout, 5_000);
+      assert.equal(options.bodyTimeout, 5_000);
+      if (seen.length === 1) {
+        const reset = Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+        const socket = Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET", cause: reset });
+        throw Object.assign(new TypeError("fetch failed"), { cause: socket });
+      }
+      return new Response(JSON.stringify(okBody), { status: 200 });
+    },
+  });
+  try {
+    await new BudgetedModel(azure, ledger, {
+      maxOutputTokens: 8,
+      maxTokensPerMinute: 0,
+      maxRequestsPerMinute: 0,
+      stopAtWarn: false,
+      secrets: [KEY],
+      sleep: async () => undefined,
+    }).complete(messages);
+    assert.equal(seen.length, 2);
+    assert.notEqual(seen[0], seen[1]);
+    assert.equal(seen[0]?.closed, false);
+    assert.equal(seen[1]?.closed, true);
+    assert.equal(logs.length, 1);
+    assert.match(logs[0] ?? "", /UND_ERR_SOCKET/);
+    assert.match(logs[0] ?? "", /ECONNRESET/);
+    assert.equal(logs[0]?.includes("other side closed"), false);
+    assert.equal(logs.join("\n").includes(KEY), false);
+    assert.equal(ledger.attempts, 2);
+    assert.equal(ledger.calls, 1);
+  } finally {
+    console.error = previousError;
+    await azure.close();
+  }
+  assert.equal(seen[0]?.closed, true);
+});
+
+function dispatcherOptions(dispatcher: object): {
+  keepAliveTimeout?: number;
+  keepAliveMaxTimeout?: number;
+  headersTimeout?: number;
+  bodyTimeout?: number;
+} {
+  const symbol = Object.getOwnPropertySymbols(dispatcher).find((item) => item.description === "options");
+  assert.ok(symbol);
+  const options = (dispatcher as unknown as Record<symbol, unknown>)[symbol];
+  assert.equal(typeof options, "object");
+  assert.ok(options);
+  return options as {
+    keepAliveTimeout?: number;
+    keepAliveMaxTimeout?: number;
+    headersTimeout?: number;
+    bodyTimeout?: number;
+  };
+}
+
 test("an unbilled rejection releases the reservation and a response with usage is charged", async () => {
   const messages = [{ role: "user" as const, content: "hello" }];
   const prices = { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 1 };

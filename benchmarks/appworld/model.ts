@@ -16,6 +16,7 @@ import {
   type TokenUse,
 } from "../kb-qa/live.js";
 import { rateLimitDelayMs, readUsage } from "../../examples/prompt-improvement/provider.js";
+import { Agent } from "undici";
 import { DEFAULT_MAX_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS } from "./constants.js";
 import type { ChatMessage } from "./messages.js";
 
@@ -35,6 +36,8 @@ export interface ModelCallContext {
     call: () => Promise<{ value: T; tokens: number | null }>,
   ) => Promise<T>;
   signal?: AbortSignal;
+  /** The next attempt opens a new socket instead of taking one from the pool. */
+  freshConnection?: boolean;
 }
 
 export interface ChatModel {
@@ -166,24 +169,27 @@ export class BudgetedModel implements ChatModel {
   async complete(messages: readonly ChatMessage[], context?: ModelCallContext): Promise<ChatResult> {
     const maxAttempts = 4;
     let last: Error | null = null;
+    let freshConnection = false;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-      context?.signal?.throwIfAborted();
+      const callContext = freshConnection ? freshCall(context) : context;
+      freshConnection = false;
+      callContext?.signal?.throwIfAborted();
       const worst = worstCaseUse(messages, this.maxOutputTokens);
       const held = await this.lock(async () => {
         if (!this.ledger.allow(worst, this.stopAtWarn))
           throw new CapStop(this.ledger.stopReason ?? "total_cap");
-        return this.ledger.beginAttempt(worst, context?.signal);
+        return this.ledger.beginAttempt(worst, callContext?.signal);
       });
       let sent = false;
       let settled = false;
       let paceId: number | null = null;
       try {
-        await this.requests.acquire(undefined, context?.signal);
-        const paced = await this.tokens.acquire(worst.input + worst.output, undefined, context?.signal);
+        await this.requests.acquire(undefined, callContext?.signal);
+        const paced = await this.tokens.acquire(worst.input + worst.output, undefined, callContext?.signal);
         paceId = paced.id;
         const run = async () => {
           sent = true;
-          return this.inner.complete(messages, context);
+          return this.inner.complete(messages, callContext);
         };
         const result = context?.meter
           ? await context.meter(worst.input + worst.output, async () => {
@@ -198,7 +204,7 @@ export class BudgetedModel implements ChatModel {
           cached: Math.min(result.cachedInputTokens, result.inputTokens),
         };
         this.tokens.settle(paced.id, actual.input + actual.output);
-        await this.lock(() => this.ledger.finishAttempt(held, actual, true, context?.signal));
+        await this.lock(() => this.ledger.finishAttempt(held, actual, true, callContext?.signal));
         settled = true;
         return result;
       } catch (error) {
@@ -212,17 +218,20 @@ export class BudgetedModel implements ChatModel {
               : worst.input + worst.output;
           if (paceId !== null) this.tokens.settle(paceId, pacedTokens);
           if (!sent)
-            await this.lock(() => this.ledger.releaseAttempt(held, context?.signal));
+            await this.lock(() => this.ledger.releaseAttempt(held, callContext?.signal));
           else if (unbilled)
-            await this.lock(() => this.ledger.releaseUnbilled(held, context?.signal));
+            await this.lock(() => this.ledger.releaseUnbilled(held, callContext?.signal));
           else
             await this.lock(() =>
-              this.ledger.finishAttempt(held, usage ?? worst, false, context?.signal),
+              this.ledger.finishAttempt(held, usage ?? worst, false, callContext?.signal),
             );
         }
         if (error instanceof CapStop || error instanceof AuthStop) throw error;
         const redacted = new Error(redactSecrets(errorText(error), this.secrets));
         if ((error instanceof RetryableStatus || error instanceof RetryableNetwork) && attempt < maxAttempts) {
+          freshConnection =
+            error instanceof RetryableNetwork ||
+            (error instanceof RetryableStatus && error.status === 408);
           last = redacted;
           console.error(retryLine(error, attempt, maxAttempts));
           const wait = rateLimitDelayMs({
@@ -263,6 +272,13 @@ export class FakeChatModel implements ChatModel {
   }
 }
 
+const KEEP_ALIVE_MS = 1_000;
+
+type ModelFetch = (
+  input: string | URL,
+  init?: RequestInit & { dispatcher?: Agent },
+) => Promise<Response>;
+
 export interface AzureChatOptions {
   endpoint: string;
   apiKey: string;
@@ -271,17 +287,48 @@ export interface AzureChatOptions {
   maxOutputTokens: number;
   reasoningEffort?: string;
   timeoutMs: number;
-  fetch?: typeof fetch;
+  fetch?: ModelFetch;
+}
+
+function createDispatcher(timeoutMs: number): Agent {
+  return new Agent({
+    keepAliveTimeout: KEEP_ALIVE_MS,
+    keepAliveMaxTimeout: KEEP_ALIVE_MS,
+    headersTimeout: timeoutMs,
+    bodyTimeout: timeoutMs,
+  });
 }
 
 export class AzureChatModel implements ChatModel {
-  constructor(private readonly options: AzureChatOptions) {}
+  private dispatcher: Agent;
+
+  constructor(private readonly options: AzureChatOptions) {
+    this.dispatcher = createDispatcher(options.timeoutMs);
+  }
 
   async complete(messages: readonly ChatMessage[], context?: ModelCallContext): Promise<ChatResult> {
     return this.once(messages, context);
   }
 
+  async close(): Promise<void> {
+    if (this.dispatcher.closed) return;
+    await this.dispatcher.close();
+  }
+
   private async once(messages: readonly ChatMessage[], context?: ModelCallContext): Promise<ChatResult> {
+    const dedicated = context?.freshConnection === true ? createDispatcher(this.options.timeoutMs) : null;
+    try {
+      return await this.send(messages, context, dedicated ?? this.dispatcher);
+    } finally {
+      if (dedicated) await dedicated.close();
+    }
+  }
+
+  private async send(
+    messages: readonly ChatMessage[],
+    context: ModelCallContext | undefined,
+    dispatcher: Agent,
+  ): Promise<ChatResult> {
     const signal = AbortSignal.any([
       ...(context?.signal ? [context.signal] : []),
       AbortSignal.timeout(this.options.timeoutMs),
@@ -289,16 +336,18 @@ export class AzureChatModel implements ChatModel {
     const url = azureResponsesUrl(this.options.endpoint, this.options.apiVersion);
     let response: Response;
     try {
-      response = await (this.options.fetch ?? fetch)(url, {
-        method: "POST",
+      const init = {
+        method: "POST" as const,
         headers: {
           "api-key": this.options.apiKey,
           "Content-Type": "application/json",
         },
-        redirect: "error",
+        redirect: "error" as const,
         signal,
         body: JSON.stringify(requestBody(messages, this.options)),
-      });
+        dispatcher,
+      };
+      response = await (this.options.fetch ?? fetch)(url, init);
     } catch (error) {
       if (context?.signal?.aborted) throw error;
       const name = error && typeof error === "object" ? (error as { name?: string }).name : "";
@@ -333,6 +382,10 @@ export class AzureChatModel implements ChatModel {
       reasoningTokens: reasoningTokens(body),
     };
   }
+}
+
+function freshCall(context: ModelCallContext | undefined): ModelCallContext {
+  return { ...context, freshConnection: true };
 }
 
 function tokenUse(usage: {
@@ -395,28 +448,29 @@ const TRANSIENT_NETWORK_CODES = new Set([
   "UND_ERR_BODY_TIMEOUT",
 ]);
 
-/** A fetch failure worth retrying. The label is a code or name, never a request or key. */
+/** A fetch failure worth retrying. The label is codes or a name, never a request or key. */
 function transientNetworkCause(error: unknown): string | null {
   const seen = new Set<unknown>();
   let current: unknown = error;
   let fetchFailed = false;
   let hangup = false;
-  let code: string | null = null;
+  const codes: string[] = [];
   for (let depth = 0; current && typeof current === "object" && depth < 6 && !seen.has(current); depth += 1) {
     seen.add(current);
     const item = current as { name?: unknown; message?: unknown; code?: unknown; cause?: unknown };
     const name = typeof item.name === "string" ? item.name : "";
     const message = typeof item.message === "string" ? item.message : "";
     const itemCode = typeof item.code === "string" ? item.code : "";
-    if (!code && TRANSIENT_NETWORK_CODES.has(itemCode)) code = itemCode;
+    if (/^[A-Z0-9_]+$/.test(itemCode) && !codes.includes(itemCode)) codes.push(itemCode);
     if (name === "TypeError" && message === "fetch failed") fetchFailed = true;
     if (message === "socket hang up") hangup = true;
     current = item.cause;
   }
-  if (code) return code;
+  const known = codes.some((item) => TRANSIENT_NETWORK_CODES.has(item));
+  if (!known && !hangup && !fetchFailed) return null;
+  if (codes.length > 0) return codes.join(" ");
   if (hangup) return "socket hang up";
-  if (fetchFailed) return "TypeError";
-  return null;
+  return "TypeError";
 }
 
 function retryLine(error: unknown, attempt: number, maxAttempts: number): string {

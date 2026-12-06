@@ -592,6 +592,7 @@ function positiveInt(raw: string, name: string, max?: number): number {
 
 export async function main(argv = process.argv, env = process.env): Promise<number> {
   const secrets = secretValues(env);
+  let azure: AzureChatModel | undefined;
   try {
     if (argv.includes("--help")) {
       process.stdout.write(
@@ -676,7 +677,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
       prices,
     );
     const reasoningEffort = reasoningEffortOf(env);
-    const azure = new AzureChatModel({
+    azure = new AzureChatModel({
       endpoint,
       apiKey,
       deployment,
@@ -801,6 +802,8 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
   } catch (error) {
     process.stderr.write(`${redactSecrets(errorText(error), secrets)}\n`);
     return error instanceof CapStop ? 1 : 2;
+  } finally {
+    await azure?.close();
   }
 }
 
