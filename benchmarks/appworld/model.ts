@@ -222,11 +222,11 @@ export class BudgetedModel implements ChatModel {
         }
         if (error instanceof CapStop || error instanceof AuthStop) throw error;
         const redacted = new Error(redactSecrets(errorText(error), this.secrets));
-        if (error instanceof RetryableStatus && attempt < maxAttempts) {
+        if ((error instanceof RetryableStatus || error instanceof RetryableNetwork) && attempt < maxAttempts) {
           last = redacted;
           console.error(retryLine(error, attempt, maxAttempts));
           const wait = rateLimitDelayMs({
-            headers: error.headers,
+            headers: error instanceof RetryableStatus ? error.headers : new Headers(),
             retryIndex: attempt,
             maxWaitMs: 60_000,
             random: Math.random,
@@ -304,6 +304,8 @@ export class AzureChatModel implements ChatModel {
       const name = error && typeof error === "object" ? (error as { name?: string }).name : "";
       if (name === "TimeoutError" || name === "AbortError" || signal.aborted)
         throw new RetryableStatus(408, new Headers());
+      const cause = transientNetworkCause(error);
+      if (cause) throw new RetryableNetwork(cause);
       throw error;
     }
     if (!response.ok) {
@@ -380,10 +382,55 @@ function usageFrom(error: unknown): TokenUse | null {
   return { input, output, cached };
 }
 
+const TRANSIENT_NETWORK_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ETIMEDOUT",
+  "EPIPE",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+]);
+
+/** A fetch failure worth retrying. The label is a code or name, never a request or key. */
+function transientNetworkCause(error: unknown): string | null {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  let fetchFailed = false;
+  let hangup = false;
+  let code: string | null = null;
+  for (let depth = 0; current && typeof current === "object" && depth < 6 && !seen.has(current); depth += 1) {
+    seen.add(current);
+    const item = current as { name?: unknown; message?: unknown; code?: unknown; cause?: unknown };
+    const name = typeof item.name === "string" ? item.name : "";
+    const message = typeof item.message === "string" ? item.message : "";
+    const itemCode = typeof item.code === "string" ? item.code : "";
+    if (!code && TRANSIENT_NETWORK_CODES.has(itemCode)) code = itemCode;
+    if (name === "TypeError" && message === "fetch failed") fetchFailed = true;
+    if (message === "socket hang up") hangup = true;
+    current = item.cause;
+  }
+  if (code) return code;
+  if (hangup) return "socket hang up";
+  if (fetchFailed) return "TypeError";
+  return null;
+}
+
 function retryLine(error: unknown, attempt: number, maxAttempts: number): string {
+  if (error instanceof RetryableNetwork) return `retrying after ${error.causeLabel} ${attempt}/${maxAttempts}`;
   if (error instanceof RetryableStatus) return `retrying after HTTP ${error.status} ${attempt}/${maxAttempts}`;
   const name = error instanceof Error && error.name ? error.name : "Error";
   return `retrying after ${name} ${attempt}/${maxAttempts}`;
+}
+
+class RetryableNetwork extends Error {
+  constructor(readonly causeLabel: string) {
+    super(`Model request failed (${causeLabel}).`);
+    this.name = "RetryableNetwork";
+  }
 }
 
 class RetryableStatus extends Error {

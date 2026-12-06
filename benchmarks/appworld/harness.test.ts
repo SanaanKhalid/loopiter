@@ -986,6 +986,114 @@ test("retries record every attempt and stop when the next attempt would exceed t
   assert.ok(cappedLedger.totalMicroUsd > 0);
 });
 
+test("a dropped connection is retried and still charged", async () => {
+  const messages = [{ role: "user" as const, content: "hello" }];
+  const prices = { inputUsdPerMillion: 1_000_000, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 1_000_000 };
+  const worst = worstCaseUse(messages, 8);
+  const okBody = {
+    status: "completed",
+    output: [{ type: "message", content: [{ type: "output_text", text: "ok" }] }],
+    usage: { input_tokens: 2, output_tokens: 1, input_tokens_details: { cached_tokens: 0 } },
+  };
+  const reset = () => {
+    const cause = Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+    return Object.assign(new TypeError("fetch failed"), { cause });
+  };
+  const ledgerFor = async (cap: number) =>
+    LiveLedger.open(join(await mkdtemp(join(tmpdir(), "appworld-net-")), "ledger.json"), {
+      totalMicroUsd: cap,
+      invocationMicroUsd: cap,
+      warnMicroUsd: cap,
+    }, prices);
+  const budgetFor = (ledger: LiveLedger, fetch: typeof globalThis.fetch) =>
+    new BudgetedModel(
+      new AzureChatModel({
+        endpoint: "https://example.openai.azure.com/",
+        apiKey: KEY,
+        deployment: "deployment-under-test",
+        apiVersion: "v1",
+        maxOutputTokens: 8,
+        timeoutMs: 1_000,
+        fetch,
+      }),
+      ledger,
+      {
+        maxOutputTokens: 8,
+        maxTokensPerMinute: 0,
+        maxRequestsPerMinute: 0,
+        stopAtWarn: false,
+        secrets: [KEY],
+        sleep: async () => undefined,
+      },
+    );
+
+  let calls = 0;
+  const ledger = await ledgerFor(usdToMicro(10_000_000));
+  const logs: string[] = [];
+  const previousError = console.error;
+  console.error = (line?: unknown) => {
+    logs.push(String(line));
+  };
+  try {
+    await budgetFor(ledger, async () => {
+      calls += 1;
+      if (calls === 1) throw reset();
+      return new Response(JSON.stringify(okBody), { status: 200 });
+    }).complete(messages);
+  } finally {
+    console.error = previousError;
+  }
+  assert.equal(calls, 2);
+  assert.equal(ledger.attempts, 2);
+  assert.equal(ledger.calls, 1);
+  assert.ok(ledger.totalMicroUsd >= ledger.worstMicro(worst));
+  assert.deepEqual(logs, ["retrying after ECONNRESET 1/4"]);
+  assert.equal(logs.join("\n").includes(KEY), false);
+
+  let exhausted = 0;
+  const exhaustedLedger = await ledgerFor(usdToMicro(10_000_000));
+  await assert.rejects(
+    () =>
+      budgetFor(exhaustedLedger, async () => {
+        exhausted += 1;
+        throw reset();
+      }).complete(messages),
+    /ECONNRESET/,
+  );
+  assert.equal(exhausted, 4);
+  assert.equal(exhaustedLedger.attempts, 4);
+  assert.equal(exhaustedLedger.calls, 0);
+  assert.ok(exhaustedLedger.totalMicroUsd >= exhaustedLedger.worstMicro(worst) * 4);
+
+  const one = (await ledgerFor(1)).worstMicro(worst);
+  let capped = 0;
+  const cappedLedger = await ledgerFor(one);
+  await assert.rejects(
+    () =>
+      budgetFor(cappedLedger, async () => {
+        capped += 1;
+        throw reset();
+      }).complete(messages),
+    (error: unknown) => error instanceof CapStop,
+  );
+  assert.equal(capped, 1);
+  assert.equal(cappedLedger.attempts, 1);
+  assert.ok(cappedLedger.totalMicroUsd >= one);
+
+  let plain = 0;
+  const plainLedger = await ledgerFor(usdToMicro(10_000_000));
+  await assert.rejects(
+    () =>
+      budgetFor(plainLedger, async () => {
+        plain += 1;
+        throw new TypeError("Cannot read properties of undefined");
+      }).complete(messages),
+    /Cannot read properties/,
+  );
+  assert.equal(plain, 1);
+  assert.equal(plainLedger.attempts, 1);
+});
+
 test("an unbilled rejection releases the reservation and a response with usage is charged", async () => {
   const messages = [{ role: "user" as const, content: "hello" }];
   const prices = { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 1 };
