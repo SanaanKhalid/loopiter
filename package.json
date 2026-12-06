@@ -126,6 +126,7 @@
     "openai": "^7.39.0",
     "pg": "^8.16.0",
     "esbuild": "^0.28.2",
-    "typescript": "^5.9.0"
+    "typescript": "^5.9.0",
+    "undici": "7.30.1"
   }
 }
