@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import type { Readable } from "node:stream";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -45,7 +45,7 @@ import { decodeBullets, encodeBullets, playbookPolicy } from "./playbook.js";
 import { runEpisode } from "./react.js";
 import { armReport, closeWarningSummary, readEpisodes } from "./report.js";
 import { fingerprintOf, sha256Text } from "./resume.js";
-import { iclTrainIds, loadDemos, parseArms, runArms } from "./run.js";
+import { bindRunCap, iclTrainIds, loadDemos, parseArms, runArms } from "./run.js";
 import { resolveSandbox, sandboxProfile, sbplRegex, sbplString } from "./sandbox.js";
 import {
   ensureHeldOutLock,
@@ -769,6 +769,40 @@ test("a pre-existing ledger total does not spend this run's cap", async () => {
   await fresh.limitCapsToThisRun("other-run", false);
   assert.equal(fresh.allow({ input: 1_000, output: 0, cached: 0 }, false), true);
   assert.equal(fresh.totalMicroUsd, 5_000_100);
+});
+
+test("a resumed run fails closed and report-dir spellings share its spend", async () => {
+  const root = await mkdtemp(join(tmpdir(), "appworld-run-cap-"));
+  const report = join(root, "out");
+  await mkdir(report, { recursive: true });
+  await writeFile(join(report, "episodes.jsonl"), "");
+  const path = join(root, "ledger.json");
+  const prices = { inputUsdPerMillion: 1, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 1 };
+  const caps = { totalMicroUsd: 1_000, invocationMicroUsd: 1_000_000, warnMicroUsd: 1_000 };
+  const missing = await LiveLedger.open(path, caps, prices);
+  await assert.rejects(() => bindRunCap(missing, report, "same-invocation", true), /Refusing to start/);
+  await writeFile(join(report, "run-config.json"), "{}\n");
+  const missingConfig = await LiveLedger.open(join(root, "other-ledger.json"), caps, prices);
+  await assert.rejects(
+    () => bindRunCap(missingConfig, join(root, "out", "..", "out"), "same-invocation", true),
+    /Refusing to start/,
+  );
+
+  const first = await LiveLedger.open(path, caps, prices);
+  await bindRunCap(first, join(root, "out"), "spent-invocation", false);
+  const spent = { input: 100, output: 0, cached: 0 };
+  const held = await first.beginAttempt(spent);
+  await first.finishAttempt(held, spent, true);
+  const resumed = await LiveLedger.open(path, caps, prices);
+  await bindRunCap(resumed, join(root, "out", "..", "out"), "spent-invocation", true);
+  assert.equal(resumed.allow({ input: 900, output: 0, cached: 0 }, false), true);
+  assert.equal(resumed.allow({ input: 901, output: 0, cached: 0 }, false), false);
+  const saved = JSON.parse(await readFile(path, "utf8")) as { runs: Record<string, number> };
+  const before = { ...saved.runs };
+  const again = await LiveLedger.open(path, caps, prices);
+  await assert.rejects(() => bindRunCap(again, report, "spent-invocation", false), /Refusing to start/);
+  const after = JSON.parse(await readFile(path, "utf8")) as { runs: Record<string, number> };
+  assert.deepEqual(after.runs, before);
 });
 
 test("a provider failure is an incomplete infra error and is left out of the success rate", async () => {

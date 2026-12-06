@@ -540,12 +540,17 @@ export class LiveLedger {
    * stored for `runKey`. A fresh run starts at zero. The invocation cap still
    * limits this process, and the shared total stays recorded.
    */
+  hasRun(runKey: string): boolean {
+    return Object.prototype.hasOwnProperty.call(this.runs, runKey);
+  }
+
   async limitCapsToThisRun(runKey: string, resume: boolean): Promise<void> {
-    if (!runKey) throw new Error("Run identity is missing.");
+    if (!runKey) throw new LiveGateError("Run identity is missing. Refusing to start.");
+    if (!resume && this.hasRun(runKey))
+      throw new LiveGateError("This run already has recorded spend. Refusing to start.");
     this.runCaps = true;
     this.runKey = runKey;
-    const prior = this.runs[runKey] ?? 0;
-    this.runSpendMicroUsd = resume ? prior : 0;
+    this.runSpendMicroUsd = this.hasRun(runKey) ? (this.runs[runKey] ?? 0) : 0;
     this.runs[runKey] = this.runSpendMicroUsd;
     await this.persist();
   }
