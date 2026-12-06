@@ -437,12 +437,7 @@ function usageFrom(error: unknown): TokenUse | null {
   return { input, output, cached };
 }
 
-const CLIENT_TIMEOUT_CODES = new Set([
-  "ETIMEDOUT",
-  "UND_ERR_CONNECT_TIMEOUT",
-  "UND_ERR_HEADERS_TIMEOUT",
-  "UND_ERR_BODY_TIMEOUT",
-]);
+const PRE_WRITE_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"]);
 
 const TRANSIENT_NETWORK_CODES = new Set([
   "ECONNRESET",
@@ -482,10 +477,11 @@ function transientNetworkCause(error: unknown): string | null {
   return "TypeError";
 }
 
-/** A connection drop before any response, with nothing to bill. Timeouts stay charged. */
+/** A connect failure before the request was written, with nothing to bill. */
 function unsentConnectionDrop(error: unknown): error is RetryableNetwork {
   if (!(error instanceof RetryableNetwork) || usageFrom(error) || carriedResponse(error)) return false;
-  return !error.causeLabel.split(" ").some((label) => CLIENT_TIMEOUT_CODES.has(label));
+  const labels = error.causeLabel.split(" ").filter(Boolean);
+  return labels.length > 0 && labels.every((label) => PRE_WRITE_CODES.has(label));
 }
 
 function carriedResponse(error: object): boolean {

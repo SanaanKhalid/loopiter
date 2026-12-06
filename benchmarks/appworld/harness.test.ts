@@ -986,7 +986,7 @@ test("retries record every attempt and stop when the next attempt would exceed t
   assert.ok(cappedLedger.totalMicroUsd > 0);
 });
 
-test("a dropped connection is retried and its hold is released", async () => {
+test("a refused connection is retried and its hold is released", async () => {
   const messages = [{ role: "user" as const, content: "hello" }];
   const prices = { inputUsdPerMillion: 1_000_000, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 1_000_000 };
   const worst = worstCaseUse(messages, 8);
@@ -995,6 +995,10 @@ test("a dropped connection is retried and its hold is released", async () => {
     status: "completed",
     output: [{ type: "message", content: [{ type: "output_text", text: "ok" }] }],
     usage: { input_tokens: 2, output_tokens: 1, input_tokens_details: { cached_tokens: 0 } },
+  };
+  const refused = () => {
+    const cause = Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
+    return Object.assign(new TypeError("fetch failed"), { cause });
   };
   const reset = () => {
     const cause = Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
@@ -1039,7 +1043,7 @@ test("a dropped connection is retried and its hold is released", async () => {
   try {
     await budgetFor(ledger, async () => {
       calls += 1;
-      if (calls <= 3) throw reset();
+      if (calls <= 3) throw refused();
       return new Response(JSON.stringify(okBody), { status: 200 });
     }).complete(messages);
   } finally {
@@ -1053,12 +1057,12 @@ test("a dropped connection is retried and its hold is released", async () => {
   assert.ok(ledger.totalMicroUsd >= 0);
   assert.ok(ledger.invocationMicroUsd >= 0);
   assert.deepEqual(logs, [
-    "released hold after ECONNRESET",
-    "retrying after ECONNRESET 1/4",
-    "released hold after ECONNRESET",
-    "retrying after ECONNRESET 2/4",
-    "released hold after ECONNRESET",
-    "retrying after ECONNRESET 3/4",
+    "released hold after ECONNREFUSED",
+    "retrying after ECONNREFUSED 1/4",
+    "released hold after ECONNREFUSED",
+    "retrying after ECONNREFUSED 2/4",
+    "released hold after ECONNREFUSED",
+    "retrying after ECONNREFUSED 3/4",
   ]);
   assert.equal(logs.join("\n").includes(KEY), false);
   assert.equal(logs.join("\n").includes("hello"), false);
@@ -1069,9 +1073,9 @@ test("a dropped connection is retried and its hold is released", async () => {
     () =>
       budgetFor(exhaustedLedger, async () => {
         exhausted += 1;
-        throw reset();
+        throw refused();
       }).complete(messages),
-    /ECONNRESET/,
+    /ECONNREFUSED/,
   );
   assert.equal(exhausted, 4);
   assert.equal(exhaustedLedger.attempts, 4);
@@ -1079,18 +1083,61 @@ test("a dropped connection is retried and its hold is released", async () => {
   assert.equal(exhaustedLedger.totalMicroUsd, 0);
   assert.equal(exhaustedLedger.invocationMicroUsd, 0);
 
+  for (const code of ["ENOTFOUND", "EAI_AGAIN"]) {
+    let misses = 0;
+    const missLedger = await ledgerFor(usdToMicro(10_000_000));
+    const releaseLogs: string[] = [];
+    console.error = (line?: unknown) => {
+      releaseLogs.push(String(line));
+    };
+    try {
+      await assert.rejects(
+        () =>
+          budgetFor(missLedger, async () => {
+            misses += 1;
+            const cause = Object.assign(new Error("lookup failed"), { code });
+            throw Object.assign(new TypeError("fetch failed"), { cause });
+          }).complete(messages),
+        new RegExp(code),
+      );
+    } finally {
+      console.error = previousError;
+    }
+    assert.equal(misses, 4);
+    assert.equal(missLedger.totalMicroUsd, 0);
+    assert.equal(missLedger.invocationMicroUsd, 0);
+    assert.equal(releaseLogs.filter((line) => line === `released hold after ${code}`).length, 4);
+    assert.equal(releaseLogs.join("\n").includes(KEY), false);
+    assert.equal(releaseLogs.join("\n").includes("hello"), false);
+  }
+
   const one = (await ledgerFor(1)).worstMicro(worst);
   let capped = 0;
   const cappedLedger = await ledgerFor(one);
   await budgetFor(cappedLedger, async () => {
     capped += 1;
-    if (capped === 1) throw reset();
+    if (capped === 1) throw refused();
     return new Response(JSON.stringify(okBody), { status: 200 });
   }).complete(messages);
   assert.equal(capped, 2);
   assert.equal(cappedLedger.calls, 1);
   assert.equal(cappedLedger.totalMicroUsd, billed);
   assert.ok(cappedLedger.totalMicroUsd >= 0);
+
+  let resetCalls = 0;
+  const resetLedger = await ledgerFor(one);
+  await assert.rejects(
+    () =>
+      budgetFor(resetLedger, async () => {
+        resetCalls += 1;
+        throw reset();
+      }).complete(messages),
+    (error: unknown) => error instanceof CapStop,
+  );
+  assert.equal(resetCalls, 1);
+  assert.equal(resetLedger.attempts, 1);
+  assert.ok(resetLedger.totalMicroUsd >= one);
+  assert.ok(resetLedger.totalMicroUsd >= 0);
 
   let charged = 0;
   const chargedLedger = await ledgerFor(one);
@@ -1209,6 +1256,24 @@ test("a response, timeout, or later drop is still charged", async () => {
   assert.equal(await run(async () => {
     throw new TypeError("Cannot read properties of undefined");
   }), 1);
+  assert.equal(await run(async () => {
+    const cause = Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+    throw Object.assign(new TypeError("fetch failed"), { cause });
+  }), 4);
+  assert.equal(await run(async () => {
+    const cause = Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" });
+    throw Object.assign(new TypeError("fetch failed"), { cause });
+  }), 4);
+  assert.equal(await run(async () => {
+    const cause = Object.assign(new Error("broken pipe"), { code: "EPIPE" });
+    throw Object.assign(new TypeError("fetch failed"), { cause });
+  }), 4);
+  assert.equal(await run(async () => {
+    throw Object.assign(new Error("socket hang up"), { name: "TypeError" });
+  }), 4);
+  assert.equal(await run(async () => {
+    throw new TypeError("fetch failed");
+  }), 4);
 });
 
 test("a retry uses a fresh connection and the pool closes when the run ends", async () => {
@@ -1267,12 +1332,10 @@ test("a retry uses a fresh connection and the pool closes when the run ends", as
     assert.notEqual(seen[0], seen[1]);
     assert.equal(seen[0]?.closed, false);
     assert.equal(seen[1]?.closed, true);
-    assert.deepEqual(logs, [
-      "released hold after UND_ERR_SOCKET ECONNRESET",
-      "retrying after UND_ERR_SOCKET ECONNRESET 1/4",
-    ]);
+    assert.deepEqual(logs, ["retrying after UND_ERR_SOCKET ECONNRESET 1/4"]);
     assert.match(logs[0] ?? "", /UND_ERR_SOCKET/);
     assert.match(logs[0] ?? "", /ECONNRESET/);
+    assert.equal(logs.join("\n").includes("released hold"), false);
     assert.equal(logs[0]?.includes("other side closed"), false);
     assert.equal(logs.join("\n").includes(KEY), false);
     assert.equal(ledger.attempts, 2);
@@ -1365,8 +1428,8 @@ test("an unbilled rejection releases the reservation and a response with usage i
   });
   await assert.rejects(() => dropBudget.complete(messages), /socket hang up/);
   assert.equal(dropped.attempts, 4);
-  assert.equal(dropped.totalMicroUsd, 0);
-  assert.equal(dropped.invocationMicroUsd, 0);
+  assert.ok(dropped.totalMicroUsd >= dropped.worstMicro(worstCaseUse(messages, 8)) * 4);
+  assert.ok(dropped.invocationMicroUsd >= 0);
 
   const bare = await LiveLedger.open(join(await mkdtemp(join(tmpdir(), "appworld-notext-")), "ledger.json"), {
     totalMicroUsd: 5_000_000,
