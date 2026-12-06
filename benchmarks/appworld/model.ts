@@ -211,7 +211,8 @@ export class BudgetedModel implements ChatModel {
         if (!settled) {
           const usage = sent ? usageFrom(error) : null;
           const unbilled = sent && usage === null && unbilledProviderRejection(error);
-          const pacedTokens = !sent || unbilled
+          const unsent = sent && unsentConnectionDrop(error);
+          const pacedTokens = !sent || unbilled || unsent
             ? 0
             : usage
               ? usage.input + usage.output
@@ -219,12 +220,13 @@ export class BudgetedModel implements ChatModel {
           if (paceId !== null) this.tokens.settle(paceId, pacedTokens);
           if (!sent)
             await this.lock(() => this.ledger.releaseAttempt(held, callContext?.signal));
-          else if (unbilled)
+          else if (unbilled || unsent)
             await this.lock(() => this.ledger.releaseUnbilled(held, callContext?.signal));
           else
             await this.lock(() =>
               this.ledger.finishAttempt(held, usage ?? worst, false, callContext?.signal),
             );
+          if (unsent) console.error(redactSecrets(releaseLine(error), this.secrets));
         }
         if (error instanceof CapStop || error instanceof AuthStop) throw error;
         const redacted = new Error(redactSecrets(errorText(error), this.secrets));
@@ -435,6 +437,13 @@ function usageFrom(error: unknown): TokenUse | null {
   return { input, output, cached };
 }
 
+const CLIENT_TIMEOUT_CODES = new Set([
+  "ETIMEDOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+]);
+
 const TRANSIENT_NETWORK_CODES = new Set([
   "ECONNRESET",
   "ECONNREFUSED",
@@ -471,6 +480,21 @@ function transientNetworkCause(error: unknown): string | null {
   if (codes.length > 0) return codes.join(" ");
   if (hangup) return "socket hang up";
   return "TypeError";
+}
+
+/** A connection drop before any response, with nothing to bill. Timeouts stay charged. */
+function unsentConnectionDrop(error: unknown): error is RetryableNetwork {
+  if (!(error instanceof RetryableNetwork) || usageFrom(error) || carriedResponse(error)) return false;
+  return !error.causeLabel.split(" ").some((label) => CLIENT_TIMEOUT_CODES.has(label));
+}
+
+function carriedResponse(error: object): boolean {
+  const response = (error as { response?: unknown }).response;
+  return response instanceof Response;
+}
+
+function releaseLine(error: RetryableNetwork): string {
+  return `released hold after ${error.causeLabel}`;
 }
 
 function retryLine(error: unknown, attempt: number, maxAttempts: number): string {

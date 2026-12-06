@@ -986,10 +986,11 @@ test("retries record every attempt and stop when the next attempt would exceed t
   assert.ok(cappedLedger.totalMicroUsd > 0);
 });
 
-test("a dropped connection is retried and still charged", async () => {
+test("a dropped connection is retried and its hold is released", async () => {
   const messages = [{ role: "user" as const, content: "hello" }];
   const prices = { inputUsdPerMillion: 1_000_000, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 1_000_000 };
   const worst = worstCaseUse(messages, 8);
+  const usage = { input: 2, output: 1, cached: 0 };
   const okBody = {
     status: "completed",
     output: [{ type: "message", content: [{ type: "output_text", text: "ok" }] }],
@@ -1034,21 +1035,33 @@ test("a dropped connection is retried and still charged", async () => {
   console.error = (line?: unknown) => {
     logs.push(String(line));
   };
+  const billed = liveCostMicroUsd(usage, prices);
   try {
     await budgetFor(ledger, async () => {
       calls += 1;
-      if (calls === 1) throw reset();
+      if (calls <= 3) throw reset();
       return new Response(JSON.stringify(okBody), { status: 200 });
     }).complete(messages);
   } finally {
     console.error = previousError;
   }
-  assert.equal(calls, 2);
-  assert.equal(ledger.attempts, 2);
+  assert.equal(calls, 4);
+  assert.equal(ledger.attempts, 4);
   assert.equal(ledger.calls, 1);
-  assert.ok(ledger.totalMicroUsd >= ledger.worstMicro(worst));
-  assert.deepEqual(logs, ["retrying after ECONNRESET 1/4"]);
+  assert.equal(ledger.totalMicroUsd, billed);
+  assert.ok(billed < ledger.worstMicro(worst));
+  assert.ok(ledger.totalMicroUsd >= 0);
+  assert.ok(ledger.invocationMicroUsd >= 0);
+  assert.deepEqual(logs, [
+    "released hold after ECONNRESET",
+    "retrying after ECONNRESET 1/4",
+    "released hold after ECONNRESET",
+    "retrying after ECONNRESET 2/4",
+    "released hold after ECONNRESET",
+    "retrying after ECONNRESET 3/4",
+  ]);
   assert.equal(logs.join("\n").includes(KEY), false);
+  assert.equal(logs.join("\n").includes("hello"), false);
 
   let exhausted = 0;
   const exhaustedLedger = await ledgerFor(usdToMicro(10_000_000));
@@ -1063,22 +1076,36 @@ test("a dropped connection is retried and still charged", async () => {
   assert.equal(exhausted, 4);
   assert.equal(exhaustedLedger.attempts, 4);
   assert.equal(exhaustedLedger.calls, 0);
-  assert.ok(exhaustedLedger.totalMicroUsd >= exhaustedLedger.worstMicro(worst) * 4);
+  assert.equal(exhaustedLedger.totalMicroUsd, 0);
+  assert.equal(exhaustedLedger.invocationMicroUsd, 0);
 
   const one = (await ledgerFor(1)).worstMicro(worst);
   let capped = 0;
   const cappedLedger = await ledgerFor(one);
+  await budgetFor(cappedLedger, async () => {
+    capped += 1;
+    if (capped === 1) throw reset();
+    return new Response(JSON.stringify(okBody), { status: 200 });
+  }).complete(messages);
+  assert.equal(capped, 2);
+  assert.equal(cappedLedger.calls, 1);
+  assert.equal(cappedLedger.totalMicroUsd, billed);
+  assert.ok(cappedLedger.totalMicroUsd >= 0);
+
+  let charged = 0;
+  const chargedLedger = await ledgerFor(one);
   await assert.rejects(
     () =>
-      budgetFor(cappedLedger, async () => {
-        capped += 1;
-        throw reset();
+      budgetFor(chargedLedger, async () => {
+        charged += 1;
+        return new Response("unavailable", { status: 500 });
       }).complete(messages),
     (error: unknown) => error instanceof CapStop,
   );
-  assert.equal(capped, 1);
-  assert.equal(cappedLedger.attempts, 1);
-  assert.ok(cappedLedger.totalMicroUsd >= one);
+  assert.equal(charged, 1);
+  assert.equal(chargedLedger.attempts, 1);
+  assert.ok(chargedLedger.totalMicroUsd >= one);
+  assert.ok(chargedLedger.totalMicroUsd >= 0);
 
   let plain = 0;
   const plainLedger = await ledgerFor(usdToMicro(10_000_000));
@@ -1092,6 +1119,96 @@ test("a dropped connection is retried and still charged", async () => {
   );
   assert.equal(plain, 1);
   assert.equal(plainLedger.attempts, 1);
+  assert.ok(plainLedger.totalMicroUsd >= plainLedger.worstMicro(worst));
+  assert.ok(plainLedger.totalMicroUsd >= 0);
+});
+
+test("a response, timeout, or later drop is still charged", async () => {
+  const messages = [{ role: "user" as const, content: "hello" }];
+  const prices = { inputUsdPerMillion: 1_000_000, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 1_000_000 };
+  const worst = worstCaseUse(messages, 8);
+  const ledgerFor = async () =>
+    LiveLedger.open(join(await mkdtemp(join(tmpdir(), "appworld-charged-")), "ledger.json"), {
+      totalMicroUsd: usdToMicro(10_000_000),
+      invocationMicroUsd: usdToMicro(10_000_000),
+      warnMicroUsd: usdToMicro(10_000_000),
+    }, prices);
+  const run = async (fetch: typeof globalThis.fetch) => {
+    const ledger = await ledgerFor();
+    let calls = 0;
+    const logs: string[] = [];
+    const previousError = console.error;
+    console.error = (line?: unknown) => {
+      logs.push(String(line));
+    };
+    try {
+      await assert.rejects(() =>
+        new BudgetedModel(
+          new AzureChatModel({
+            endpoint: "https://example.openai.azure.com/",
+            apiKey: KEY,
+            deployment: "deployment-under-test",
+            apiVersion: "v1",
+            maxOutputTokens: 8,
+            timeoutMs: 1_000,
+            fetch: async () => {
+              calls += 1;
+              return fetch("https://example.openai.azure.com/", { method: "POST" });
+            },
+          }),
+          ledger,
+          {
+            maxOutputTokens: 8,
+            maxTokensPerMinute: 0,
+            maxRequestsPerMinute: 0,
+            stopAtWarn: false,
+            secrets: [KEY],
+            sleep: async () => undefined,
+          },
+        ).complete(messages),
+      );
+    } finally {
+      console.error = previousError;
+    }
+    const reservation = ledger.worstMicro(worst);
+    assert.ok(calls >= 1);
+    assert.equal(ledger.totalMicroUsd, reservation * ledger.attempts);
+    assert.ok(ledger.totalMicroUsd >= reservation);
+    assert.ok(ledger.invocationMicroUsd >= 0);
+    assert.equal(logs.some((line) => line.startsWith("released hold")), false);
+    assert.equal(logs.join("\n").includes(KEY), false);
+    return calls;
+  };
+
+  assert.equal(await run(async () => new Response("timeout", { status: 408 })), 1);
+  assert.equal(await run(async () => new Response("unavailable", { status: 503 })), 4);
+  assert.equal(
+    await run(async () => {
+      const stream = new ReadableStream({
+        pull(controller) {
+          const cause = Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+          controller.error(Object.assign(new TypeError("fetch failed"), { cause }));
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "content-type": "application/json" } });
+    }),
+    1,
+  );
+  assert.equal(await run(async () => {
+    throw Object.assign(new Error("timed out"), { name: "TimeoutError" });
+  }), 4);
+  assert.equal(await run(async () => {
+    throw Object.assign(new Error("aborted"), { name: "AbortError" });
+  }), 4);
+  assert.equal(await run(async () => {
+    throw Object.assign(new Error("headers timed out"), { name: "HeadersTimeoutError", code: "UND_ERR_HEADERS_TIMEOUT" });
+  }), 4);
+  assert.equal(await run(async () => {
+    throw Object.assign(new Error("body timed out"), { name: "BodyTimeoutError", code: "UND_ERR_BODY_TIMEOUT" });
+  }), 4);
+  assert.equal(await run(async () => {
+    throw new TypeError("Cannot read properties of undefined");
+  }), 1);
 });
 
 test("a retry uses a fresh connection and the pool closes when the run ends", async () => {
@@ -1150,7 +1267,10 @@ test("a retry uses a fresh connection and the pool closes when the run ends", as
     assert.notEqual(seen[0], seen[1]);
     assert.equal(seen[0]?.closed, false);
     assert.equal(seen[1]?.closed, true);
-    assert.equal(logs.length, 1);
+    assert.deepEqual(logs, [
+      "released hold after UND_ERR_SOCKET ECONNRESET",
+      "retrying after UND_ERR_SOCKET ECONNRESET 1/4",
+    ]);
     assert.match(logs[0] ?? "", /UND_ERR_SOCKET/);
     assert.match(logs[0] ?? "", /ECONNRESET/);
     assert.equal(logs[0]?.includes("other side closed"), false);
@@ -1245,7 +1365,8 @@ test("an unbilled rejection releases the reservation and a response with usage i
   });
   await assert.rejects(() => dropBudget.complete(messages), /socket hang up/);
   assert.equal(dropped.attempts, 4);
-  assert.ok(dropped.totalMicroUsd >= dropped.worstMicro(worstCaseUse(messages, 8)) * 4);
+  assert.equal(dropped.totalMicroUsd, 0);
+  assert.equal(dropped.invocationMicroUsd, 0);
 
   const bare = await LiveLedger.open(join(await mkdtemp(join(tmpdir(), "appworld-notext-")), "ledger.json"), {
     totalMicroUsd: 5_000_000,

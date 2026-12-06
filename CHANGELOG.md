@@ -8,6 +8,7 @@
 
 ### Minor
 
+- Connection failures that never received a response no longer count against the spend cap. A request that gets a response is still charged conservatively.
 - AppWorld model calls use their own short-lived connection pool. A retry after a dropped connection opens a fresh socket, and the pool closes when the run ends.
 - A dropped connection on an AppWorld model call is retried. A sent attempt that fails is still charged its reservation, and the next try still checks this run's cap.
 - A sent AppWorld model attempt that fails is charged its reservation, unless the provider rejected it before billing. A response that includes usage is charged that usage. Retries are logged, and pacing uses the tokens the attempt actually used.
