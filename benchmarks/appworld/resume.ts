@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { LivePrices } from "../kb-qa/live.js";
-import type { TaskSource } from "./constants.js";
+import { DROPPED_ATTEMPT_OUTPUT_TOKENS, type TaskSource } from "./constants.js";
 import type { PlaybookGate } from "./playbook.js";
 
 export interface RunFingerprint {
@@ -16,6 +16,7 @@ export interface RunFingerprint {
   hardCapUsd: string;
   warnUsd: string;
   maxOutputTokens: number;
+  droppedOutputTokens?: number;
   reasoning: string;
   promptSha256: string;
   sandbox: boolean;
@@ -50,6 +51,10 @@ export function fingerprintOf(input: RunFingerprint): string {
       hardCapUsd: input.hardCapUsd,
       warnUsd: input.warnUsd,
       maxOutputTokens: input.maxOutputTokens,
+      ...(input.droppedOutputTokens !== undefined &&
+      input.droppedOutputTokens !== DROPPED_ATTEMPT_OUTPUT_TOKENS
+        ? { droppedOutputTokens: input.droppedOutputTokens }
+        : {}),
       reasoning: input.reasoning,
       promptSha256: input.promptSha256,
       sandbox: input.sandbox,

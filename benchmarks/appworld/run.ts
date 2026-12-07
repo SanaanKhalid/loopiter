@@ -17,6 +17,7 @@ import {
   CHALLENGE_TASKS_PER_SCENARIO,
   DEFAULT_CHALLENGE_SCENARIOS,
   DEFAULT_SEED,
+  DROPPED_ATTEMPT_OUTPUT_TOKENS,
   assertExperimentNamesStable,
   experimentName,
   assertImplementedArm,
@@ -108,6 +109,7 @@ export interface RunOptions {
   hardCapUsd?: string;
   warnUsd?: string;
   maxOutputTokens?: number;
+  droppedOutputTokens?: number;
   reasoning?: string;
   sandbox?: boolean;
   source?: TaskSource;
@@ -167,6 +169,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
       hardCapUsd: options.hardCapUsd ?? "",
       warnUsd: options.warnUsd ?? "",
       maxOutputTokens: options.maxOutputTokens ?? 0,
+      ...(options.droppedOutputTokens !== undefined ? { droppedOutputTokens: options.droppedOutputTokens } : {}),
       reasoning: options.reasoning ?? "",
       promptSha256: sha256Text(options.reactPromptText ?? options.reactPromptPath ?? ""),
       sandbox: options.sandbox ?? false,
@@ -603,6 +606,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
           "Resume is refused when the report exists and that spend is missing.",
           "Starting again without resume is refused when spend for this run is already recorded.",
           "The shared ledger still records the cumulative total.",
+          "--dropped-output-tokens sets the output allowance for a dropped request.",
           "",
         ].join("\n"),
       );
@@ -666,6 +670,12 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
     const bridge = join(repoRoot(import.meta.url), "benchmarks/appworld/bridge.py");
     const prompt = resolveReactPrompt(root, option(argv, "--react-prompt"));
     const maxOutput = outputTokenCap(option(argv, "--max-output-tokens") ?? env.LOOPITER_BENCH_PREDICT_MAX_OUTPUT_TOKENS);
+    const droppedOutputTokens = positiveInt(
+      option(argv, "--dropped-output-tokens") ??
+        env.LOOPITER_BENCH_DROPPED_OUTPUT_TOKENS ??
+        String(DROPPED_ATTEMPT_OUTPUT_TOKENS),
+      "--dropped-output-tokens",
+    );
     const pace = paceFromEnv(env);
     const ledger = await LiveLedger.open(
       join(ledgerDir, "ledger.json"),
@@ -688,6 +698,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
     });
     const model = new BudgetedModel(azure, ledger, {
       maxOutputTokens: maxOutput,
+      droppedOutputTokens,
       maxTokensPerMinute: pace.maxTokensPerMinute,
       maxRequestsPerMinute: pace.maxRequestsPerMinute,
       stopAtWarn: argv.includes("--stop-at-warn"),
@@ -786,6 +797,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
         hardCapUsd: hardCap,
         warnUsd: warn,
         maxOutputTokens: maxOutput,
+        droppedOutputTokens,
         reasoning: reasoningEffort ?? "",
         sandbox: sandbox.enabled,
         onProgress: (line) => process.stderr.write(`${redactSecrets(line, [apiKey])}\n`),

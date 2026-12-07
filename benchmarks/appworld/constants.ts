@@ -20,6 +20,15 @@ export const DEFAULT_DEMO_TOKEN_BUDGET = 4_000;
 export const DEFAULT_MAX_OUTPUT_TOKENS = 4_096;
 export const MAX_OUTPUT_TOKENS = 16_384;
 
+/**
+ * Output tokens billed when a request is dropped before any response arrives.
+ * The input side uses the same ceiling as the worst-case reservation. This is
+ * an allowance for tokens the server may already have produced, not a measured
+ * count, and each request caps it at that request's max output tokens.
+ * Override with `--dropped-output-tokens` or `LOOPITER_BENCH_DROPPED_OUTPUT_TOKENS`.
+ */
+export const DROPPED_ATTEMPT_OUTPUT_TOKENS = 1_024;
+
 /** Playbook text is a candidate field. It is not the 8000-character prompt cap. */
 export const PLAYBOOK_BULLETS_MAX = 64_000;
 
