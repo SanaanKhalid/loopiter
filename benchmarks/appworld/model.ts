@@ -17,7 +17,7 @@ import {
 } from "../kb-qa/live.js";
 import { rateLimitDelayMs, readUsage } from "../../examples/prompt-improvement/provider.js";
 import { Agent } from "undici";
-import { DEFAULT_MAX_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS } from "./constants.js";
+import { DEFAULT_MAX_OUTPUT_TOKENS, DROPPED_ATTEMPT_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS } from "./constants.js";
 import type { ChatMessage } from "./messages.js";
 
 export type { ChatMessage } from "./messages.js";
@@ -117,6 +117,16 @@ export function worstCaseUse(messages: readonly ChatMessage[], maxOutputTokens: 
   return { input: inputTokenCeiling(body), output: maxOutputTokens, cached: 0 };
 }
 
+/** Input ceiling plus the dropped-attempt output allowance, capped by this request. */
+export function droppedAttemptUse(
+  reserved: TokenUse,
+  maxOutputTokens: number,
+  allowance: number = DROPPED_ATTEMPT_OUTPUT_TOKENS,
+): TokenUse {
+  const output = Math.min(Math.max(0, maxOutputTokens), Math.max(0, allowance));
+  return { input: reserved.input, output, cached: 0 };
+}
+
 function mutex() {
   let chain: Promise<unknown> = Promise.resolve();
   return function lock<T>(fn: () => Promise<T>): Promise<T> {
@@ -145,11 +155,13 @@ export class BudgetedModel implements ChatModel {
       maxRequestsPerMinute: number;
       stopAtWarn: boolean;
       secrets: readonly string[];
+      droppedOutputTokens?: number;
       now?: () => number;
       sleep?: (ms: number) => Promise<void>;
     },
   ) {
     this.maxOutputTokens = options.maxOutputTokens;
+    this.droppedOutputTokens = options.droppedOutputTokens ?? DROPPED_ATTEMPT_OUTPUT_TOKENS;
     this.stopAtWarn = options.stopAtWarn;
     this.secrets = options.secrets;
     const now = options.now ?? Date.now;
@@ -164,6 +176,7 @@ export class BudgetedModel implements ChatModel {
   }
 
   readonly maxOutputTokens: number;
+  readonly droppedOutputTokens: number;
   readonly stopAtWarn: boolean;
 
   async complete(messages: readonly ChatMessage[], context?: ModelCallContext): Promise<ChatResult> {
@@ -211,22 +224,30 @@ export class BudgetedModel implements ChatModel {
         if (!settled) {
           const usage = sent ? usageFrom(error) : null;
           const unbilled = sent && usage === null && unbilledProviderRejection(error);
-          const unsent = sent && unsentConnectionDrop(error);
-          const pacedTokens = !sent || unbilled || unsent
+          const responded = hasResponse(error);
+          const preSend = sent && usage === null && !responded && isPreSendFailure(error);
+          const estimate =
+            sent && usage === null && !responded && isMidRequestDrop(error)
+              ? droppedAttemptUse(worst, this.maxOutputTokens, this.droppedOutputTokens)
+              : null;
+          const pacedTokens = !sent || unbilled || preSend
             ? 0
-            : usage
-              ? usage.input + usage.output
-              : worst.input + worst.output;
+            : estimate
+              ? estimate.input + estimate.output
+              : usage
+                ? usage.input + usage.output
+                : worst.input + worst.output;
           if (paceId !== null) this.tokens.settle(paceId, pacedTokens);
           if (!sent)
             await this.lock(() => this.ledger.releaseAttempt(held, callContext?.signal));
-          else if (unbilled || unsent)
+          else if (unbilled || preSend)
             await this.lock(() => this.ledger.releaseUnbilled(held, callContext?.signal));
           else
             await this.lock(() =>
-              this.ledger.finishAttempt(held, usage ?? worst, false, callContext?.signal),
+              this.ledger.finishAttempt(held, estimate ?? usage ?? worst, false, callContext?.signal),
             );
-          if (unsent) console.error(redactSecrets(releaseLine(error), this.secrets));
+          if (preSend && error instanceof RetryableNetwork)
+            console.error(redactSecrets(releaseLine(error), this.secrets));
         }
         if (error instanceof CapStop || error instanceof AuthStop) throw error;
         const redacted = new Error(redactSecrets(errorText(error), this.secrets));
@@ -367,7 +388,13 @@ export class AzureChatModel implements ChatModel {
         throw new RetryableStatus(status, response.headers);
       throw new Error(`Model request failed (HTTP ${status}).`);
     }
-    const body = (await response.json()) as unknown;
+    let body: unknown;
+    try {
+      body = await response.json();
+    } catch (error) {
+      const message = error instanceof Error && error.message ? error.message : "Model response could not be read.";
+      throw new ModelResponseError(message, response);
+    }
     const parsed = tokenUse(readUsage(body));
     let text = "";
     try {
@@ -477,16 +504,39 @@ function transientNetworkCause(error: unknown): string | null {
   return "TypeError";
 }
 
-/** A connect failure before the request was written, with nothing to bill. */
-function unsentConnectionDrop(error: unknown): error is RetryableNetwork {
-  if (!(error instanceof RetryableNetwork) || usageFrom(error) || carriedResponse(error)) return false;
-  const labels = error.causeLabel.split(" ").filter(Boolean);
-  return labels.length > 0 && labels.every((label) => PRE_WRITE_CODES.has(label));
+const MID_REQUEST_CODES = new Set(["ECONNRESET", "UND_ERR_SOCKET", "EPIPE"]);
+
+const CLIENT_TIMEOUT_CODES = new Set([
+  "ETIMEDOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+]);
+
+function hasResponse(error: unknown): boolean {
+  return error instanceof ModelResponseError && error.response.status > 0;
 }
 
-function carriedResponse(error: object): boolean {
-  const response = (error as { response?: unknown }).response;
-  return response instanceof Response;
+function labelCodes(error: RetryableNetwork): string[] {
+  return error.causeLabel.split(" ").filter(Boolean);
+}
+
+/** A refused connect or a failed lookup, with no sign the request was written. */
+function isPreSendFailure(error: unknown): boolean {
+  if (!(error instanceof RetryableNetwork) || usageFrom(error)) return false;
+  const codes = labelCodes(error);
+  if (codes.some((code) => MID_REQUEST_CODES.has(code) || CLIENT_TIMEOUT_CODES.has(code))) return false;
+  return codes.some((code) => PRE_WRITE_CODES.has(code));
+}
+
+/** The socket failed after the request was sent and before a response arrived. */
+function isMidRequestDrop(error: unknown): error is RetryableNetwork {
+  if (!(error instanceof RetryableNetwork) || usageFrom(error)) return false;
+  if (isPreSendFailure(error)) return false;
+  const codes = labelCodes(error);
+  if (codes.some((code) => CLIENT_TIMEOUT_CODES.has(code))) return false;
+  if (codes.some((code) => MID_REQUEST_CODES.has(code))) return true;
+  return error.causeLabel === "socket hang up" || error.causeLabel === "TypeError";
 }
 
 function releaseLine(error: RetryableNetwork): string {
@@ -500,10 +550,21 @@ function retryLine(error: unknown, attempt: number, maxAttempts: number): string
   return `retrying after ${name} ${attempt}/${maxAttempts}`;
 }
 
+/** Fetch failed before any HTTP response. A later body error is ModelResponseError. */
 class RetryableNetwork extends Error {
   constructor(readonly causeLabel: string) {
     super(`Model request failed (${causeLabel}).`);
     this.name = "RetryableNetwork";
+  }
+}
+
+class ModelResponseError extends Error {
+  constructor(
+    message: string,
+    readonly response: Response,
+  ) {
+    super(message);
+    this.name = "ModelResponseError";
   }
 }
 

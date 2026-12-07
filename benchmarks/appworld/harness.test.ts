@@ -13,6 +13,7 @@ import {
   AUDIT_COUNT,
   CHALLENGE_TASKS_PER_SCENARIO,
   DEFAULT_CHALLENGE_SCENARIOS,
+  DROPPED_ATTEMPT_OUTPUT_TOKENS,
   FORBIDDEN_SPLIT,
   HELD_OUT_COUNT,
   OPTIMIZATION_COUNT,
@@ -35,6 +36,7 @@ import {
   CapStop,
   FakeChatModel,
   azureResponsesUrl,
+  droppedAttemptUse,
   pricesFromEnv,
   secretValues,
   usdToMicro,
@@ -1256,24 +1258,171 @@ test("a response, timeout, or later drop is still charged", async () => {
   assert.equal(await run(async () => {
     throw new TypeError("Cannot read properties of undefined");
   }), 1);
-  assert.equal(await run(async () => {
-    const cause = Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
-    throw Object.assign(new TypeError("fetch failed"), { cause });
-  }), 4);
-  assert.equal(await run(async () => {
-    const cause = Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" });
-    throw Object.assign(new TypeError("fetch failed"), { cause });
-  }), 4);
-  assert.equal(await run(async () => {
-    const cause = Object.assign(new Error("broken pipe"), { code: "EPIPE" });
-    throw Object.assign(new TypeError("fetch failed"), { cause });
-  }), 4);
-  assert.equal(await run(async () => {
-    throw Object.assign(new Error("socket hang up"), { name: "TypeError" });
-  }), 4);
-  assert.equal(await run(async () => {
-    throw new TypeError("fetch failed");
-  }), 4);
+});
+
+test("a mid-request drop is charged an estimate", async () => {
+  const messages = [{ role: "user" as const, content: "hello" }];
+  const prices = { inputUsdPerMillion: 1_000_000, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 1_000_000 };
+  const maxOutput = 4_096;
+  const worst = worstCaseUse(messages, maxOutput);
+  const estimate = droppedAttemptUse(worst, maxOutput);
+  const estimateMicro = liveCostMicroUsd(estimate, prices);
+  const usage = { input: 2, output: 1, cached: 0 };
+  const billed = liveCostMicroUsd(usage, prices);
+  const okBody = {
+    status: "completed",
+    output: [{ type: "message", content: [{ type: "output_text", text: "ok" }] }],
+    usage: { input_tokens: 2, output_tokens: 1, input_tokens_details: { cached_tokens: 0 } },
+  };
+  assert.equal(estimate.output, DROPPED_ATTEMPT_OUTPUT_TOKENS);
+  assert.ok(estimateMicro > 0);
+  const reservation = liveCostMicroUsd(worst, prices);
+  assert.ok(estimateMicro < reservation);
+
+  const ledgerFor = async (cap: number) =>
+    LiveLedger.open(join(await mkdtemp(join(tmpdir(), "appworld-estimate-")), "ledger.json"), {
+      totalMicroUsd: cap,
+      invocationMicroUsd: cap,
+      warnMicroUsd: cap,
+    }, prices);
+  const budgetFor = (
+    ledger: LiveLedger,
+    fetch: typeof globalThis.fetch,
+    output = maxOutput,
+    allowance?: number,
+  ) =>
+    new BudgetedModel(
+      new AzureChatModel({
+        endpoint: "https://example.openai.azure.com/",
+        apiKey: KEY,
+        deployment: "deployment-under-test",
+        apiVersion: "v1",
+        maxOutputTokens: output,
+        timeoutMs: 1_000,
+        fetch,
+      }),
+      ledger,
+      {
+        maxOutputTokens: output,
+        maxTokensPerMinute: 0,
+        maxRequestsPerMinute: 0,
+        stopAtWarn: false,
+        secrets: [KEY],
+        sleep: async () => undefined,
+        ...(allowance === undefined ? {} : { droppedOutputTokens: allowance }),
+      },
+    );
+  const failures = [
+    () => {
+      const cause = Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+      return Object.assign(new TypeError("fetch failed"), { cause });
+    },
+    () => {
+      const cause = Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" });
+      return Object.assign(new TypeError("fetch failed"), { cause });
+    },
+    () => {
+      const cause = Object.assign(new Error("broken pipe"), { code: "EPIPE" });
+      return Object.assign(new TypeError("fetch failed"), { cause });
+    },
+    () => Object.assign(new Error("socket hang up"), { name: "TypeError" }),
+    () => new TypeError("fetch failed"),
+  ];
+  for (const fail of failures) {
+    const ledger = await ledgerFor(usdToMicro(10_000_000));
+    const logs: string[] = [];
+    const previousError = console.error;
+    console.error = (line?: unknown) => {
+      logs.push(String(line));
+    };
+    let calls = 0;
+    try {
+      await assert.rejects(() =>
+        budgetFor(ledger, async () => {
+          calls += 1;
+          throw fail();
+        }).complete(messages),
+      );
+    } finally {
+      console.error = previousError;
+    }
+    assert.equal(calls, 4);
+    assert.equal(ledger.attempts, 4);
+    assert.equal(ledger.totalMicroUsd, estimateMicro * 4);
+    assert.ok(ledger.totalMicroUsd > 0);
+    assert.ok(ledger.totalMicroUsd < reservation * 4);
+    assert.ok(ledger.invocationMicroUsd >= 0);
+    assert.equal(logs.some((line) => line.startsWith("released hold")), false);
+    assert.equal(logs.join("\n").includes(KEY), false);
+  }
+
+  let drops = 0;
+  const mixed = await ledgerFor(usdToMicro(10_000_000));
+  await budgetFor(mixed, async () => {
+    drops += 1;
+    if (drops <= 3) {
+      const cause = Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+      throw Object.assign(new TypeError("fetch failed"), { cause });
+    }
+    return new Response(JSON.stringify(okBody), { status: 200 });
+  }).complete(messages);
+  assert.equal(drops, 4);
+  assert.equal(mixed.calls, 1);
+  assert.equal(mixed.totalMicroUsd, estimateMicro * 3 + billed);
+  assert.ok(mixed.totalMicroUsd >= 0);
+
+  const smallOutput = 32;
+  const smallWorst = worstCaseUse(messages, smallOutput);
+  const cappedEstimate = droppedAttemptUse(smallWorst, smallOutput);
+  assert.equal(cappedEstimate.output, smallOutput);
+  assert.ok(cappedEstimate.output < DROPPED_ATTEMPT_OUTPUT_TOKENS);
+  const smallLedger = await ledgerFor(usdToMicro(10_000_000));
+  let smallCalls = 0;
+  await assert.rejects(() =>
+    budgetFor(smallLedger, async () => {
+      smallCalls += 1;
+      const cause = Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+      throw Object.assign(new TypeError("fetch failed"), { cause });
+    }, smallOutput).complete(messages),
+  );
+  assert.equal(smallCalls, 4);
+  assert.equal(smallLedger.totalMicroUsd, liveCostMicroUsd(cappedEstimate, prices) * 4);
+  assert.ok(smallLedger.invocationMicroUsd >= 0);
+
+  const custom = 7;
+  const customEstimate = droppedAttemptUse(worst, maxOutput, custom);
+  assert.equal(customEstimate.output, custom);
+  const customLedger = await ledgerFor(usdToMicro(10_000_000));
+  await assert.rejects(() =>
+    budgetFor(
+      customLedger,
+      async () => {
+        const cause = Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+        throw Object.assign(new TypeError("fetch failed"), { cause });
+      },
+      maxOutput,
+      custom,
+    ).complete(messages),
+  );
+  assert.equal(customLedger.totalMicroUsd, liveCostMicroUsd(customEstimate, prices) * 4);
+
+  const one = (await ledgerFor(1)).worstMicro(worst);
+  assert.ok(estimateMicro < one);
+  let cappedCalls = 0;
+  const cappedLedger = await ledgerFor(one);
+  await assert.rejects(
+    () =>
+      budgetFor(cappedLedger, async () => {
+        cappedCalls += 1;
+        const cause = Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+        throw Object.assign(new TypeError("fetch failed"), { cause });
+      }).complete(messages),
+    (error: unknown) => error instanceof CapStop,
+  );
+  assert.equal(cappedCalls, 1);
+  assert.equal(cappedLedger.totalMicroUsd, estimateMicro);
+  assert.ok(cappedLedger.totalMicroUsd >= 0);
+  assert.ok(cappedLedger.invocationMicroUsd >= 0);
 });
 
 test("a retry uses a fresh connection and the pool closes when the run ends", async () => {
@@ -2090,6 +2239,7 @@ test("the resume fingerprint changes when the invocation changes", () => {
     { hardCapUsd: "4" },
     { warnUsd: "2" },
     { maxOutputTokens: 256 },
+    { droppedOutputTokens: 32 },
     { reasoning: "high" },
     { sandbox: false },
     { source: "test_challenge" as const },
