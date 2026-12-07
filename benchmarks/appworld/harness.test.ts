@@ -43,12 +43,13 @@ import {
   worstCaseUse,
   type ChatModel,
 } from "./model.js";
-import { decodeBullets, encodeBullets, playbookPolicy } from "./playbook.js";
-import { runEpisode } from "./react.js";
+import { bulletsFromRules, decodeBullets, encodeBullets, parseBullets, playbookPolicy, runPlaybookGate } from "./playbook.js";
+import { runEpisode, type EpisodeResult } from "./react.js";
 import { armReport, closeWarningSummary, readEpisodes } from "./report.js";
 import { fingerprintOf, sha256Text } from "./resume.js";
 import { bindRunCap, iclTrainIds, loadDemos, parseArms, runArms } from "./run.js";
 import { resolveSandbox, sandboxProfile, sbplRegex, sbplString } from "./sandbox.js";
+import { STRONG_PROMPT } from "./strong-prompt.js";
 import {
   ensureHeldOutLock,
   heldOutLock,
@@ -339,6 +340,200 @@ test("a rejected playbook candidate is kept beside the report and survives resum
   assert.deepEqual(resumed.report.playbook?.evidence, first.report.playbook?.evidence);
   const again = await readFile(join(directory, "playbook-candidate.json"), "utf8");
   assert.equal(again, text);
+});
+
+test("propose reuses baseline optimization episodes from this run", async () => {
+  const env = new FakeEnv(catalog());
+  const opened: string[] = [];
+  const open = env.open.bind(env);
+  env.open = async (taskId, experimentName) => {
+    opened.push(taskId);
+    return open(taskId, experimentName);
+  };
+  const optimization = ["train_000", "train_001", "train_002", "train_003", "train_004"];
+  const prior = optimization.map((taskId) => priorTrainEpisode(taskId));
+  await runPlaybookGate({
+    env,
+    model: bulletModel(false),
+    ids: {
+      optimization,
+      validation: ["dev_000", "dev_001", "dev_002", "dev_003", "dev_004"],
+      audit: ["dev_028", "dev_029", "dev_030", "dev_031", "dev_032"],
+    },
+    maxSteps: 1,
+    concurrency: 1,
+    baselineMessages: async () => [{ role: "user", content: "baseline" }],
+    perCallTokens: 100,
+    priorEpisodes: prior,
+  });
+  for (const taskId of optimization) assert.equal(opened.includes(taskId), false);
+});
+
+test("a seeded playbook is gated against the strong arm", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-seeded-"));
+  const result = await runArms({
+    env: new FakeEnv(catalog()),
+    model: bulletModel(false),
+    seed: 1,
+    arms: ["baseline", "strong", "playbook"],
+    maxSteps: 1,
+    concurrency: 2,
+    demoTokenBudget: 200,
+    reportDir: directory,
+    reactPromptText: "baseline instructions",
+    perCallTokens: 8_000,
+    prices: TEST_PRICES,
+    playbookSeed: "strong",
+  });
+  assert.equal(result.report.playbook?.servedBaseline, false);
+  const decision = JSON.parse(await readFile(join(directory, "playbook-decision.json"), "utf8")) as {
+    incumbent: string;
+    servedBaseline: boolean;
+  };
+  assert.equal(decision.incumbent, "strong");
+  assert.equal(decision.servedBaseline, false);
+  const candidate = JSON.parse(await readFile(join(directory, "playbook-candidate.json"), "utf8")) as {
+    seed: string;
+    initialBullets: string[];
+  };
+  assert.equal(candidate.seed, "strong");
+  assert.deepEqual(candidate.initialBullets, bulletsFromRules(STRONG_PROMPT));
+  const primary = result.report.heldOutComparisons.find((row) => row.role === "primary");
+  assert.equal(primary?.treatment, "playbook");
+  assert.equal(primary?.reference, "strong");
+  assert.equal(primary?.paired.mcnemar.method, "exact-binomial");
+  assert.ok(primary?.paired.pairedBootstrap);
+  const secondary = result.report.heldOutComparisons.filter((row) => row.role === "secondary");
+  assert.equal(secondary.length, 2);
+  const lines = (await readFile(join(directory, "episodes.jsonl"), "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { arm: string; split: string; reused?: boolean });
+  const train = lines.filter((line) => line.split === "train");
+  assert.ok(train.length > 0);
+  assert.ok(train.every((line) => line.arm === "baseline"));
+  const playbookHeld = lines.filter((line) => line.arm === "playbook" && line.split === "held-out");
+  assert.ok(playbookHeld.length > 0);
+  assert.ok(playbookHeld.every((line) => line.reused));
+});
+
+test("an unseeded curator request is only the lessons", async () => {
+  const lessons = "Lists were truncated.";
+  const curator: { role: string; content: string }[][] = [];
+  const model = new FakeChatModel((messages) => {
+    const blob = messages.map((message) => message.content).join("\n");
+    if (blob.includes("You are the curator")) {
+      curator.push(messages.map((message) => ({ role: message.role, content: message.content })));
+      return "[]";
+    }
+    if (blob.includes("You are the reflector")) return lessons;
+    return "```python\nprint(1)\n```";
+  });
+  const gate = await runPlaybookGate({
+    env: new FakeEnv(catalog()),
+    model,
+    ids: {
+      optimization: ["train_000", "train_001", "train_002", "train_003", "train_004"],
+      validation: ["dev_000", "dev_001", "dev_002", "dev_003", "dev_004"],
+      audit: ["dev_028", "dev_029", "dev_030", "dev_031", "dev_032"],
+    },
+    maxSteps: 1,
+    concurrency: 1,
+    baselineMessages: async () => [{ role: "user", content: "baseline" }],
+    perCallTokens: 8_000,
+  });
+  assert.equal(gate.state === "waiting_for_evidence" && gate.reason === "query_limit", false);
+  assert.deepEqual(curator, [
+    [
+      {
+        role: "system",
+        content:
+          "You are the curator. Turn the lessons into a JSON array of short imperative strings. Return only the JSON array.",
+      },
+      { role: "user", content: lessons },
+    ],
+  ]);
+});
+
+test("a seeded resume does not rescore logged rows", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-seeded-resume-"));
+  const first = await runArms({
+    env: new FakeEnv(catalog()),
+    model: bulletModel(false),
+    seed: 1,
+    arms: ["baseline", "strong", "playbook"],
+    maxSteps: 1,
+    concurrency: 2,
+    demoTokenBudget: 200,
+    reportDir: directory,
+    reactPromptText: "baseline instructions",
+    perCallTokens: 8_000,
+    prices: TEST_PRICES,
+    playbookSeed: "strong",
+  });
+  assert.equal(first.report.complete, true);
+  const before = (await readFile(join(directory, "episodes.jsonl"), "utf8")).trim().split("\n");
+  const keys = before.map((line) => {
+    const row = JSON.parse(line) as { arm: string; split: string; taskId: string };
+    return `${row.arm}\t${row.split}\t${row.taskId}`;
+  });
+  assert.equal(new Set(keys).size, keys.length);
+  const resumedModel = new FakeChatModel(() => "unused");
+  await runArms({
+    env: new FakeEnv(catalog()),
+    model: resumedModel,
+    seed: 1,
+    arms: ["baseline", "strong", "playbook"],
+    maxSteps: 1,
+    concurrency: 2,
+    demoTokenBudget: 200,
+    reportDir: directory,
+    reactPromptText: "baseline instructions",
+    perCallTokens: 8_000,
+    prices: TEST_PRICES,
+    playbookSeed: "strong",
+    resume: true,
+  });
+  assert.equal(resumedModel.calls.length, 0);
+  const after = (await readFile(join(directory, "episodes.jsonl"), "utf8")).trim().split("\n");
+  assert.deepEqual(after, before);
+});
+
+function priorTrainEpisode(taskId: string): EpisodeResult {
+  return {
+    taskId,
+    scenarioId: "train",
+    arm: "baseline",
+    split: "train",
+    success: false,
+    incomplete: false,
+    steps: 1,
+    inputTokens: 1,
+    outputTokens: 1,
+    cachedInputTokens: 0,
+    reasoningTokens: 0,
+    reused: false,
+    stopReason: "step_cap",
+    capReason: null,
+    error: null,
+    runId: "run",
+    candidateHash: "hash",
+    passCount: null,
+    failCount: null,
+    numTests: null,
+    difficulty: null,
+  };
+}
+
+test("strong rules become one bullet per line", () => {
+  const bullets = bulletsFromRules(STRONG_PROMPT);
+  assert.deepEqual(
+    bullets,
+    STRONG_PROMPT.split("\n").map((line) => line.trim()).filter((line) => line.length > 0),
+  );
+  assert.deepEqual(bulletsFromRules(STRONG_PROMPT), bullets);
+  assert.ok(bullets.length > 1);
+  assert.deepEqual(parseBullets(encodeBullets(bullets).bullets), bullets);
 });
 
 test("a playbook bullet is not bound by the prompt cap", () => {
@@ -697,6 +892,56 @@ test("the api key is not present in model errors or the estimate", async () => {
   assert.match(challenge.stdout, /Source: test_challenge/);
   assert.match(challenge.stdout, /No provider calls were made/);
   assert.equal(challenge.stdout.includes(KEY), false);
+  const seededPlan = estimatePlan({
+    seedCount: 1,
+    arms: ["baseline", "strong", "playbook"],
+    playbookSeed: "strong",
+    counts: { optimization: 36, validation: 18, audit: 18, heldOut: 45 },
+  });
+  assert.equal(seededPlan.episodeCount, 243);
+  assert.equal(seededPlan.episodes.baselineOptimization, 36);
+  assert.equal(seededPlan.episodes.strongValidation + seededPlan.episodes.strongAudit, 36);
+  assert.equal(seededPlan.episodes.validationPlaybook + seededPlan.episodes.auditPlaybook, 36);
+  assert.equal(
+    seededPlan.episodes.baselineHeldOut + seededPlan.episodes.strongHeldOut + seededPlan.episodes.playbookHeldOut,
+    135,
+  );
+  assert.equal(seededPlan.episodes.generator, 0);
+  assert.equal(seededPlan.episodes.validationBaseline, 0);
+  const seededEstimate = spawnSync(
+    process.execPath,
+    [
+      "dist/benchmarks/appworld/run.js",
+      "--estimate",
+      "--source",
+      "test_challenge",
+      "--seeds",
+      "1",
+      "--arms",
+      "baseline,strong,playbook",
+      "--playbook-seed",
+      "strong",
+      "--train-scenarios",
+      "12",
+      "--validation-scenarios",
+      "6",
+      "--audit-scenarios",
+      "6",
+      "--held-out-scenarios",
+      "15",
+    ],
+    {
+      cwd: root,
+      encoding: "utf8",
+      env: { ...process.env, ...PRICE_ENV },
+    },
+  );
+  assert.equal(seededEstimate.status, 0, seededEstimate.stderr);
+  assert.match(seededEstimate.stdout, /Episodes: 243/);
+  assert.match(seededEstimate.stdout, /baseline optimization 36/);
+  assert.match(seededEstimate.stdout, /validation strong 18/);
+  assert.match(seededEstimate.stdout, /audit strong 18/);
+  assert.match(seededEstimate.stdout, /No provider calls were made/);
 });
 
 test("missing prices are refused for a live run and for an estimate", () => {
@@ -2243,6 +2488,7 @@ test("the resume fingerprint changes when the invocation changes", () => {
     { reasoning: "high" },
     { sandbox: false },
     { source: "test_challenge" as const },
+    { playbookSeed: "strong", playbookSeedHash: "seeded" },
   ]) {
     assert.notEqual(fingerprintOf({ ...base, ...patch }), first);
   }

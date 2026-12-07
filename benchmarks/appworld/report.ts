@@ -63,6 +63,8 @@ export interface AppWorldReport {
     /** Files beside this report. Null when the playbook arm did not run. */
     evidence: { candidate: string; decision: string } | null;
   } | null;
+  /** Empty unless the playbook was seeded. Primary is seeded versus its starting arm. */
+  heldOutComparisons: HeldOutComparison[];
   spend: {
     totalMicroUsd: number;
     calls: number;
@@ -71,6 +73,13 @@ export interface AppWorldReport {
     cachedInputTokens: number;
     reasoningTokens: number;
   };
+}
+
+export interface HeldOutComparison {
+  treatment: ArmName;
+  reference: ArmName;
+  role: "primary" | "secondary";
+  paired: PairedComparison;
 }
 
 /** Parses a JSONL log. A torn final line, or any line that is not JSON, is skipped. */
@@ -184,6 +193,26 @@ function closeWarningDetail(episodes: readonly EpisodeResult[]): ArmReport["clos
     .filter((episode) => typeof episode.closeWarning === "string" && episode.closeWarning.length > 0)
     .map((episode) => episode.taskId);
   return { count: taskIds.length, taskIds };
+}
+
+export function heldOutComparisons(
+  episodes: ReadonlyMap<ArmName, readonly EpisodeResult[]>,
+  seeded: boolean,
+): HeldOutComparison[] {
+  if (!seeded) return [];
+  const scored = (arm: ArmName) =>
+    (episodes.get(arm) ?? []).filter((episode) => episode.split === "held-out" && !episode.incomplete);
+  const rows = [
+    { treatment: "playbook" as const, reference: "strong" as const, role: "primary" as const },
+    { treatment: "playbook" as const, reference: "baseline" as const, role: "secondary" as const },
+    { treatment: "strong" as const, reference: "baseline" as const, role: "secondary" as const },
+  ];
+  const comparisons: HeldOutComparison[] = [];
+  for (const row of rows) {
+    const paired = pairAgainst(scored(row.reference), scored(row.treatment));
+    if (paired) comparisons.push({ ...row, paired });
+  }
+  return comparisons;
 }
 
 export function pairAgainst(

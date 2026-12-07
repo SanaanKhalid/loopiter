@@ -25,6 +25,9 @@ export interface EstimatePlan {
     auditBaseline: number;
     auditPlaybook: number;
     playbookHeldOut: number;
+    baselineOptimization: number;
+    strongValidation: number;
+    strongAudit: number;
   };
   reflectorCalls: number;
   curatorCalls: number;
@@ -44,6 +47,8 @@ export function estimatePlan(input: {
   seedCount: number;
   arms: readonly ArmName[];
   counts?: { heldOut: number; optimization: number; validation: number; audit: number };
+  /** When strong, the playbook starts from the strong arm and the gate uses that arm. */
+  playbookSeed?: "strong" | null;
 }): EstimatePlan {
   const seeds = input.seedCount;
   const heldOut = input.counts?.heldOut ?? HELD_OUT_COUNT;
@@ -51,16 +56,20 @@ export function estimatePlan(input: {
   const validation = input.counts?.validation ?? VALIDATION_COUNT;
   const audit = input.counts?.audit ?? AUDIT_COUNT;
   const has = (arm: ArmName) => input.arms.includes(arm);
+  const seeded = input.playbookSeed === "strong" && has("playbook");
   const episodes = {
     baselineHeldOut: has("baseline") ? heldOut * seeds : 0,
     strongHeldOut: has("strong") ? heldOut * seeds : 0,
     iclHeldOut: has("icl") ? heldOut * seeds : 0,
-    generator: has("playbook") ? optimization * seeds : 0,
-    validationBaseline: has("playbook") ? validation * seeds : 0,
+    generator: has("playbook") && !seeded ? optimization * seeds : 0,
+    validationBaseline: has("playbook") && !seeded ? validation * seeds : 0,
     validationPlaybook: has("playbook") ? validation * seeds : 0,
-    auditBaseline: has("playbook") ? audit * seeds : 0,
+    auditBaseline: has("playbook") && !seeded ? audit * seeds : 0,
     auditPlaybook: has("playbook") ? audit * seeds : 0,
     playbookHeldOut: has("playbook") ? heldOut * seeds : 0,
+    baselineOptimization: seeded && has("baseline") ? optimization * seeds : 0,
+    strongValidation: seeded && has("strong") ? validation * seeds : 0,
+    strongAudit: seeded && has("strong") ? audit * seeds : 0,
   };
   const episodeCount = Object.values(episodes).reduce((sum, value) => sum + value, 0);
   return {
@@ -149,6 +158,13 @@ export function renderEstimate(input: {
     `  audit baseline ${input.plan.episodes.auditBaseline}`,
     `  audit playbook ${input.plan.episodes.auditPlaybook}`,
     `  held-out playbook ${input.plan.episodes.playbookHeldOut}`,
+    ...(input.plan.episodes.baselineOptimization > 0
+      ? [`  baseline optimization ${input.plan.episodes.baselineOptimization}`]
+      : []),
+    ...(input.plan.episodes.strongValidation > 0
+      ? [`  validation strong ${input.plan.episodes.strongValidation}`]
+      : []),
+    ...(input.plan.episodes.strongAudit > 0 ? [`  audit strong ${input.plan.episodes.strongAudit}`] : []),
     `Reflector calls: ${input.plan.reflectorCalls}`,
     `Curator calls: ${input.plan.curatorCalls}`,
     "Assumed steps are low / likely / high. Cache rate applies after the first step. Output tokens include reasoning tokens. The held-out playbook is counted even when the gate keeps the baseline.",
