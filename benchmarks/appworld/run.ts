@@ -52,10 +52,11 @@ import {
   usdToMicro,
   type ChatModel,
 } from "./model.js";
-import { runPlaybookGate, type PlaybookGate } from "./playbook.js";
+import { bulletsFromRules, runPlaybookGate, type PlaybookGate } from "./playbook.js";
 import {
   armReport,
   closeWarningSummary,
+  heldOutComparisons,
   episodeKey,
   queueEpisode,
   readEpisodes,
@@ -114,6 +115,8 @@ export interface RunOptions {
   sandbox?: boolean;
   source?: TaskSource;
   challengeSizes?: ChallengeScenarioSizes;
+  /** When strong, the playbook starts from that arm's rules and the gate uses it. */
+  playbookSeed?: "strong" | null;
   /** Stable hash of the invocation. A resume with a different hash is refused. */
   configFingerprint?: string;
 }
@@ -174,6 +177,12 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
       promptSha256: sha256Text(options.reactPromptText ?? options.reactPromptPath ?? ""),
       sandbox: options.sandbox ?? false,
       source,
+      ...(options.playbookSeed
+        ? {
+            playbookSeed: options.playbookSeed,
+            playbookSeedHash: sha256Text(JSON.stringify(bulletsFromRules(STRONG_PROMPT))),
+          }
+        : {}),
     });
   if (options.model instanceof BudgetedModel)
     await bindRunCap(options.model.ledger, options.reportDir, fingerprint, options.resume === true);
@@ -225,6 +234,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
             evidence: evidenceFiles,
           }
         : null,
+      heldOutComparisons: heldOutComparisons(heldOut, options.playbookSeed === "strong"),
       spend,
     };
     await writeReport(reportPath, report);
@@ -240,10 +250,74 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
       options.arms.includes("icl") && !stopped
         ? await loadDemos(options.env, iclTrainIds(officialTrain), options.seed, options.demoTokenBudget)
         : [];
+    const traces: EpisodeResult[] = [];
+    const seeded = options.playbookSeed === "strong" && options.arms.includes("playbook");
+    const scoreNamed = async (named: {
+      arm: ArmName;
+      split: EpisodeSplit;
+      taskIds: readonly string[];
+      messagesFor: (task: TaskView & { sessionId: string }) => Promise<ChatMessage[]>;
+      candidateHash: string;
+    }): Promise<boolean> => {
+      const sink: EpisodeResult[] = [];
+      const scored = await runPool({
+        ...options,
+        taskIds: named.taskIds,
+        arm: named.arm,
+        split: named.split,
+        messagesFor: named.messagesFor,
+        jsonlPath,
+        spend,
+        prices: options.prices,
+        runId,
+        done,
+        sink,
+        candidateHash: named.candidateHash,
+        onEpisode: async () => {
+          await publish(false);
+        },
+      });
+      traces.push(...sink);
+      if (scored.stopped) {
+        stopped = true;
+        stopReason = scored.reason;
+        return false;
+      }
+      return true;
+    };
+    if (seeded && options.arms.includes("baseline") && !stopped) {
+      const messagesFor = await messagesForArm(options, "baseline", [], []);
+      await scoreNamed({
+        arm: "baseline",
+        split: "train",
+        taskIds: plan.optimization,
+        messagesFor,
+        candidateHash: sha256Text(`baseline\n${options.reactPromptText ?? ""}`),
+      });
+    }
     for (const arm of ["baseline", "strong", "icl"] as const) {
       if (!options.arms.includes(arm) || stopped) continue;
       const demos = arm === "icl" ? iclDemos : [];
       const messagesFor = await messagesForArm(options, arm, demos, []);
+      if (seeded && arm === "strong") {
+        const hash = sha256Text(`${arm}\nstrong-prompt`);
+        const validationOk = await scoreNamed({
+          arm,
+          split: "validation",
+          taskIds: plan.validation,
+          messagesFor,
+          candidateHash: hash,
+        });
+        if (validationOk && !stopped) {
+          await scoreNamed({
+            arm,
+            split: "audit",
+            taskIds: plan.audit,
+            messagesFor,
+            candidateHash: hash,
+          });
+        }
+      }
       const armEpisodes: EpisodeResult[] = [];
       heldOut.set(arm, armEpisodes);
       const episodes = await runPool({
@@ -281,14 +355,22 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
           reason: savedGate.reason,
           bullets: savedGate.bullets,
           servedBaseline: savedGate.servedBaseline,
+          reuseHeldOutFrom: savedGate.reuseHeldOutFrom ?? (savedGate.servedBaseline ? "baseline" : null),
           episodes: [],
           stopped: false,
           evidence: (await readPlaybookEvidence(options.reportDir)) ?? {
-            candidate: { bullets: savedGate.bullets, reflector: "", curator: "" },
+            candidate: {
+              bullets: savedGate.bullets,
+              reflector: "",
+              curator: "",
+              seed: savedGate.incumbent === "strong" ? "strong" : null,
+              initialBullets: [],
+            },
             decision: {
               state: savedGate.state,
               reason: savedGate.reason,
               servedBaseline: savedGate.servedBaseline,
+              incumbent: savedGate.incumbent ?? "baseline",
               required: null,
               validation: null,
               audit: null,
@@ -307,7 +389,12 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
           maxSteps: options.maxSteps,
           concurrency: options.concurrency,
           baselineMessages,
+          incumbentMessages: seeded
+            ? await messagesForArm(options, "strong", [], [])
+            : baselineMessages,
           perCallTokens: options.perCallTokens ?? 500_000,
+          ...(seeded ? { seed: "strong" as const, initialBullets: bulletsFromRules(STRONG_PROMPT) } : {}),
+          priorEpisodes: traces,
           ...(options.stepTimeoutMs === undefined ? {} : { stepTimeoutMs: options.stepTimeoutMs }),
           ...(options.signal ? { signal: options.signal } : {}),
           runId,
@@ -329,10 +416,11 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
         stopped = true;
         stopReason = playbook.reason;
         heldOut.set("playbook", []);
-      } else if (playbook.servedBaseline) {
+      } else if (playbook.reuseHeldOutFrom) {
         finishedArms.add("playbook");
-        const reusedHash = sha256Text(JSON.stringify([]));
-        const reused = (heldOut.get("baseline") ?? []).map((episode) => ({
+        const source = playbook.reuseHeldOutFrom;
+        const reusedHash = sha256Text(JSON.stringify(playbook.bullets));
+        const reused = (heldOut.get(source) ?? []).map((episode) => ({
           ...episode,
           arm: "playbook" as const,
           reused: true,
@@ -578,6 +666,12 @@ export function parseArms(raw: string | undefined): ArmName[] {
   return [...order];
 }
 
+function parsePlaybookSeed(raw: string | undefined): "strong" | null {
+  if (raw === undefined || raw.trim() === "" || raw.trim() === "empty") return null;
+  if (raw.trim() === "strong") return "strong";
+  throw new Error("--playbook-seed must be strong or empty.");
+}
+
 function option(argv: readonly string[], name: string): string | undefined {
   const index = argv.indexOf(name);
   if (index === -1) return undefined;
@@ -607,12 +701,16 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
           "Starting again without resume is refused when spend for this run is already recorded.",
           "The shared ledger still records the cumulative total.",
           "--dropped-output-tokens sets the output allowance for a dropped request.",
+          "--playbook-seed strong starts the playbook from the strong arm's rules.",
           "",
         ].join("\n"),
       );
       return 0;
     }
     const arms = parseArms(option(argv, "--arms"));
+    const playbookSeed = parsePlaybookSeed(option(argv, "--playbook-seed"));
+    if (playbookSeed === "strong" && (!arms.includes("playbook") || !arms.includes("strong") || !arms.includes("baseline")))
+      throw new Error("--playbook-seed strong requires the baseline, strong, and playbook arms.");
     const seeds = positiveInt(option(argv, "--seeds") ?? "1", "--seeds", 1);
     if (seeds !== 1) throw new Error("This harness runs one seed. Pass --seeds 1.");
     const seed = positiveInt(option(argv, "--seed") ?? String(DEFAULT_SEED), "--seed");
@@ -642,7 +740,12 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
           : undefined;
       process.stdout.write(
         renderEstimate({
-          plan: estimatePlan({ seedCount: 1, arms, ...(counts ? { counts } : {}) }),
+          plan: estimatePlan({
+            seedCount: 1,
+            arms,
+            ...(counts ? { counts } : {}),
+            ...(playbookSeed ? { playbookSeed } : {}),
+          }),
           prices,
           maxSteps,
           deployment,
@@ -800,6 +903,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
         droppedOutputTokens,
         reasoning: reasoningEffort ?? "",
         sandbox: sandbox.enabled,
+        ...(playbookSeed ? { playbookSeed } : {}),
         onProgress: (line) => process.stderr.write(`${redactSecrets(line, [apiKey])}\n`),
       });
       process.stdout.write(`${result.report.complete ? "complete" : "incomplete"} ${join(reportDir, "report.json")}\n`);

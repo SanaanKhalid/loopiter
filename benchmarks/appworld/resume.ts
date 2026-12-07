@@ -21,6 +21,8 @@ export interface RunFingerprint {
   promptSha256: string;
   sandbox: boolean;
   source: TaskSource;
+  playbookSeed?: string;
+  playbookSeedHash?: string;
 }
 
 export interface SavedGate {
@@ -30,6 +32,8 @@ export interface SavedGate {
   bullets: string[];
   candidateHash: string;
   servedBaseline: boolean;
+  incumbent?: "baseline" | "strong";
+  reuseHeldOutFrom?: "baseline" | "strong" | null;
   runId: string;
   evidence: { candidate: string; decision: string } | null;
 }
@@ -59,6 +63,9 @@ export function fingerprintOf(input: RunFingerprint): string {
       promptSha256: input.promptSha256,
       sandbox: input.sandbox,
       ...(input.source === "test_challenge" ? { source: input.source } : {}),
+      ...(input.playbookSeed
+        ? { playbookSeed: input.playbookSeed, playbookSeedHash: input.playbookSeedHash ?? "" }
+        : {}),
     }),
   );
 }
@@ -119,6 +126,8 @@ export function savedGateFrom(
     bullets,
     candidateHash: sha256Text(JSON.stringify(bullets)),
     servedBaseline: gate.servedBaseline,
+    incumbent: gate.evidence.decision.incumbent,
+    reuseHeldOutFrom: gate.reuseHeldOutFrom,
     runId,
     evidence,
   };

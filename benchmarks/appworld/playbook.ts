@@ -62,16 +62,23 @@ export interface PlaybookSplitDecision {
 }
 
 /** Proposed text and the gate record. This is not the served prompt. */
+export type PlaybookIncumbent = "baseline" | "strong";
+
 export interface PlaybookEvidence {
   candidate: {
     bullets: string[];
     reflector: string;
     curator: string;
+    /** Null when the candidate started empty. */
+    seed: "strong" | null;
+    initialBullets: string[];
   };
   decision: {
     state: string;
     reason: string;
     servedBaseline: boolean;
+    /** The arm the gate compared the candidate with. */
+    incumbent: PlaybookIncumbent;
     required: number | null;
     validation: PlaybookSplitDecision | null;
     audit: PlaybookSplitDecision | null;
@@ -83,9 +90,16 @@ export interface PlaybookGate {
   reason: string;
   bullets: string[];
   servedBaseline: boolean;
+  /** When set, held-out copies this arm instead of scoring the candidate again. */
+  reuseHeldOutFrom: PlaybookIncumbent | null;
   episodes: EpisodeResult[];
   stopped: boolean;
   evidence: PlaybookEvidence;
+}
+
+/** One bullet per non-empty line, in order. The same list the curator stores as JSON. */
+export function bulletsFromRules(text: string): string[] {
+  return text.split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
 }
 
 export function parseBullets(text: string): string[] {
@@ -236,8 +250,8 @@ class PlaybookRegistry {
   private receipts = new Map<string, DeploymentReceipt | null>();
   fingerprint: (artifact: JsonValue) => string = hash;
 
-  constructor() {
-    const initial = { bullets: "[]" };
+  constructor(initialBullets: readonly string[] = []) {
+    const initial = encodeBullets(initialBullets);
     this.version = hash(initial);
     this.artifacts.set(this.version, initial);
   }
@@ -286,6 +300,22 @@ class PlaybookRegistry {
   }
 }
 
+function priorEpisode(
+  episodes: readonly EpisodeResult[],
+  arm: ArmName,
+  split: string,
+  taskId: string,
+): EpisodeResult | undefined {
+  return episodes.find(
+    (episode) =>
+      episode.arm === arm &&
+      episode.split === split &&
+      episode.taskId === taskId &&
+      !episode.incomplete &&
+      episode.stopReason !== "error",
+  );
+}
+
 export async function runPlaybookGate(input: {
   env: EnvClient;
   model: ChatModel;
@@ -293,11 +323,16 @@ export async function runPlaybookGate(input: {
   maxSteps: number;
   concurrency: number;
   baselineMessages: (task: TaskView & { sessionId: string }) => ChatMessage[] | Promise<ChatMessage[]>;
+  incumbentMessages?: (task: TaskView & { sessionId: string }) => ChatMessage[] | Promise<ChatMessage[]>;
   perCallTokens: number;
   stepTimeoutMs?: number;
   clock?: () => Date;
   signal?: AbortSignal;
   runId?: string;
+  seed?: "strong" | null;
+  initialBullets?: readonly string[];
+  /** Episodes already scored in this run. Propose and the gate reuse matching rows. */
+  priorEpisodes?: readonly EpisodeResult[];
   onEpisode?: (episode: EpisodeResult) => Promise<void> | void;
 }): Promise<PlaybookGate> {
   const episodes: EpisodeResult[] = [];
@@ -305,8 +340,11 @@ export async function runPlaybookGate(input: {
   let reflectorText = "";
   let curatorText = "";
   let proposedBullets: string[] = [];
-  const baselineScore = new Map<string, number>();
-  const registry = new PlaybookRegistry();
+  const incumbent: PlaybookIncumbent = input.seed === "strong" ? "strong" : "baseline";
+  const incumbentMessages = input.incumbentMessages ?? input.baselineMessages;
+  const seedBullets = [...(input.initialBullets ?? [])];
+  const referenceScore = new Map<string, number>();
+  const registry = new PlaybookRegistry(seedBullets);
   const policy = playbookPolicy({
     perCallTokens: input.perCallTokens,
     maxSteps: input.maxSteps,
@@ -333,7 +371,8 @@ export async function runPlaybookGate(input: {
     propose: async (_proposal, context) => {
       const summaries: string[] = [];
       await mapPool(input.ids.optimization, input.concurrency, async (taskId) => {
-        const episode = await scoreTask(
+        const prior = priorEpisode(input.priorEpisodes ?? [], "baseline", "train", taskId);
+        const episode = prior ?? await scoreTask(
           {
             env: input.env,
             model: input.model,
@@ -367,6 +406,7 @@ export async function runPlaybookGate(input: {
         ],
         callContext(context, input.signal),
       );
+      const current = decodeBullets((await registry.current()).artifact);
       const curated = await input.model.complete(
         [
           {
@@ -374,7 +414,10 @@ export async function runPlaybookGate(input: {
             content:
               "You are the curator. Turn the lessons into a JSON array of short imperative strings. Return only the JSON array.",
           },
-          { role: "user", content: lessons.text },
+          {
+            role: "user",
+            content: `Current playbook:\n${JSON.stringify(current)}\n\n${lessons.text}`,
+          },
         ],
         callContext(context, input.signal),
       );
@@ -391,19 +434,20 @@ export async function runPlaybookGate(input: {
       const cases = [];
       for (const example of batch.examples) {
         const taskId = taskIdOf(example);
-        let baseline = baselineScore.get(taskId);
+        let baseline = referenceScore.get(taskId);
         if (baseline === undefined) {
-          const episode = await scoreTask(
+          const prior = priorEpisode(input.priorEpisodes ?? [], incumbent, batch.partition, taskId);
+          const episode = prior ?? await scoreTask(
             {
               env: input.env,
               model: input.model,
               taskId,
               runId: input.runId ?? "",
-              candidateHash: sha256Text("baseline"),
-              arm: "baseline",
+              candidateHash: sha256Text(incumbent),
+              arm: incumbent,
               split: batch.partition,
               maxSteps: input.maxSteps,
-              messagesFor: input.baselineMessages,
+              messagesFor: incumbentMessages,
               context: callContext(context, input.signal),
             },
             episodes,
@@ -413,7 +457,7 @@ export async function runPlaybookGate(input: {
           if (episode.stopReason === "error")
             throw new Error(`Baseline episode for ${taskId} failed. The task is excluded from both sides.`);
           baseline = episode.success ? 1 : 0;
-          baselineScore.set(taskId, baseline);
+          referenceScore.set(taskId, baseline);
         }
         const candidate = await scoreTask(
           {
@@ -489,7 +533,14 @@ export async function runPlaybookGate(input: {
     const candidate = await loop.getCandidate(candidateId);
     if (candidate) proposedBullets = decodeBullets(candidate.proposedChange);
   }
-  const servedBaseline = halted.cap || !accepted || servedIsBaseline(proposedBullets);
+  const servedSeed = !halted.cap && !accepted && seedBullets.length > 0;
+  const servedBaseline = !servedSeed && (halted.cap || !accepted || servedIsBaseline(proposedBullets));
+  const reuseHeldOutFrom: PlaybookIncumbent | null = servedSeed
+    ? "strong"
+    : servedBaseline
+      ? "baseline"
+      : null;
+  const servedBullets = servedSeed ? seedBullets : servedBaseline ? [] : proposedBullets;
   const stored = result.runId ? await controller.getRun(result.runId) : undefined;
   const comparisons = stored?.data.comparisons ?? {};
   const validationComparison = candidateId ? comparisons[candidateId] : undefined;
@@ -499,11 +550,14 @@ export async function runPlaybookGate(input: {
       bullets: proposedBullets,
       reflector: reflectorText,
       curator: curatorText,
+      seed: input.seed === "strong" ? "strong" : null,
+      initialBullets: seedBullets,
     },
     decision: {
       state: halted.cap ? "failed" : result.state,
       reason: halted.cap ? halted.capReason : result.reason,
       servedBaseline,
+      incumbent,
       required: policy.objective.minimumValidationDecisive ?? null,
       validation: splitDecision(
         validationComparison,
@@ -520,8 +574,9 @@ export async function runPlaybookGate(input: {
   return {
     state: evidence.decision.state,
     reason: evidence.decision.reason,
-    bullets: servedBaseline ? [] : proposedBullets,
+    bullets: servedBullets,
     servedBaseline,
+    reuseHeldOutFrom,
     episodes,
     stopped: halted.cap,
     evidence,
