@@ -350,7 +350,7 @@ test("propose reuses baseline optimization episodes from this run", async () => 
     opened.push(taskId);
     return open(taskId, experimentName);
   };
-  const optimization = ["train_000", "train_001"];
+  const optimization = ["train_000", "train_001", "train_002", "train_003", "train_004"];
   const prior = optimization.map((taskId) => priorTrainEpisode(taskId));
   await runPlaybookGate({
     env,
@@ -415,6 +415,88 @@ test("a seeded playbook is gated against the strong arm", async () => {
   const playbookHeld = lines.filter((line) => line.arm === "playbook" && line.split === "held-out");
   assert.ok(playbookHeld.length > 0);
   assert.ok(playbookHeld.every((line) => line.reused));
+});
+
+test("an unseeded curator request is only the lessons", async () => {
+  const lessons = "Lists were truncated.";
+  const curator: { role: string; content: string }[][] = [];
+  const model = new FakeChatModel((messages) => {
+    const blob = messages.map((message) => message.content).join("\n");
+    if (blob.includes("You are the curator")) {
+      curator.push(messages.map((message) => ({ role: message.role, content: message.content })));
+      return "[]";
+    }
+    if (blob.includes("You are the reflector")) return lessons;
+    return "```python\nprint(1)\n```";
+  });
+  const gate = await runPlaybookGate({
+    env: new FakeEnv(catalog()),
+    model,
+    ids: {
+      optimization: ["train_000", "train_001", "train_002", "train_003", "train_004"],
+      validation: ["dev_000", "dev_001", "dev_002", "dev_003", "dev_004"],
+      audit: ["dev_028", "dev_029", "dev_030", "dev_031", "dev_032"],
+    },
+    maxSteps: 1,
+    concurrency: 1,
+    baselineMessages: async () => [{ role: "user", content: "baseline" }],
+    perCallTokens: 8_000,
+  });
+  assert.equal(gate.state === "waiting_for_evidence" && gate.reason === "query_limit", false);
+  assert.deepEqual(curator, [
+    [
+      {
+        role: "system",
+        content:
+          "You are the curator. Turn the lessons into a JSON array of short imperative strings. Return only the JSON array.",
+      },
+      { role: "user", content: lessons },
+    ],
+  ]);
+});
+
+test("a seeded resume does not rescore logged rows", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-seeded-resume-"));
+  const first = await runArms({
+    env: new FakeEnv(catalog()),
+    model: bulletModel(false),
+    seed: 1,
+    arms: ["baseline", "strong", "playbook"],
+    maxSteps: 1,
+    concurrency: 2,
+    demoTokenBudget: 200,
+    reportDir: directory,
+    reactPromptText: "baseline instructions",
+    perCallTokens: 8_000,
+    prices: TEST_PRICES,
+    playbookSeed: "strong",
+  });
+  assert.equal(first.report.complete, true);
+  const before = (await readFile(join(directory, "episodes.jsonl"), "utf8")).trim().split("\n");
+  const keys = before.map((line) => {
+    const row = JSON.parse(line) as { arm: string; split: string; taskId: string };
+    return `${row.arm}\t${row.split}\t${row.taskId}`;
+  });
+  assert.equal(new Set(keys).size, keys.length);
+  const resumedModel = new FakeChatModel(() => "unused");
+  await runArms({
+    env: new FakeEnv(catalog()),
+    model: resumedModel,
+    seed: 1,
+    arms: ["baseline", "strong", "playbook"],
+    maxSteps: 1,
+    concurrency: 2,
+    demoTokenBudget: 200,
+    reportDir: directory,
+    reactPromptText: "baseline instructions",
+    perCallTokens: 8_000,
+    prices: TEST_PRICES,
+    playbookSeed: "strong",
+    resume: true,
+  });
+  assert.equal(resumedModel.calls.length, 0);
+  const after = (await readFile(join(directory, "episodes.jsonl"), "utf8")).trim().split("\n");
+  assert.deepEqual(after, before);
 });
 
 function priorTrainEpisode(taskId: string): EpisodeResult {

@@ -416,7 +416,10 @@ export async function runPlaybookGate(input: {
           },
           {
             role: "user",
-            content: `Current playbook:\n${JSON.stringify(current)}\n\n${lessons.text}`,
+            content:
+              seedBullets.length > 0
+                ? `Current playbook:\n${JSON.stringify(current)}\n\n${lessons.text}`
+                : lessons.text,
           },
         ],
         callContext(context, input.signal),

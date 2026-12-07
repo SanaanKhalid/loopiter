@@ -189,14 +189,21 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
   await ensureRunConfig(join(options.reportDir, "run-config.json"), fingerprint);
   const savedGate = options.resume ? await readSavedGate(join(options.reportDir, "playbook-gate.json")) : null;
   const done = new Map<string, EpisodeResult>();
+  const resumedTraces: EpisodeResult[] = [];
+  const seededResume = options.resume === true && options.playbookSeed === "strong";
   for (const row of prior) {
     if (row.incomplete) continue;
+    const preScored =
+      seededResume &&
+      ((row.arm === "baseline" && row.split === "train") ||
+        (row.arm === "strong" && (row.split === "validation" || row.split === "audit")));
     const gateSplit = row.split === "train" || row.split === "validation" || row.split === "audit";
-    if (gateSplit) continue;
+    if (gateSplit && !preScored) continue;
     if (row.arm === "playbook" && row.candidateHash !== (savedGate?.candidateHash ?? row.candidateHash))
       continue;
     if (row.arm === "playbook" && !savedGate?.complete) continue;
     done.set(episodeKey(row), row);
+    if (preScored) resumedTraces.push(row);
   }
   const heldOut = new Map<ArmName, EpisodeResult[]>();
   const finishedArms = new Set<ArmName>();
@@ -250,7 +257,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
       options.arms.includes("icl") && !stopped
         ? await loadDemos(options.env, iclTrainIds(officialTrain), options.seed, options.demoTokenBudget)
         : [];
-    const traces: EpisodeResult[] = [];
+    const traces: EpisodeResult[] = [...resumedTraces];
     const seeded = options.playbookSeed === "strong" && options.arms.includes("playbook");
     const scoreNamed = async (named: {
       arm: ArmName;
