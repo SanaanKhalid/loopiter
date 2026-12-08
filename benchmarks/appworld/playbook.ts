@@ -167,6 +167,11 @@ export function servedIsBaseline(bullets: readonly PlaybookBullet[]): boolean {
   return bullets.length === 0;
 }
 
+/** Same bullet-list hash #76 stored on held-out rows and in playbook-gate.json. */
+export function hashPlaybookBullets(bullets: readonly PlaybookBullet[]): string {
+  return sha256Text(JSON.stringify(bullets));
+}
+
 function mergeRecord(merge: CuratorMerge | null): PlaybookEvidence["candidate"]["merge"] {
   if (!merge) return { applied: 0, removed: 0, rejected: false, rejectReason: null, ignored: [] };
   return {
@@ -517,7 +522,7 @@ export async function runPlaybookGate(input: {
         curated.text,
         input.maxRemovalFraction === undefined ? undefined : { maxRemovalFraction: input.maxRemovalFraction },
       );
-      const fitted = fitPlaybook(merged.playbook, PLAYBOOK_BULLETS_MAX);
+      const fitted = fitPlaybook(merged.playbook, PLAYBOOK_BULLETS_MAX, current);
       reflectorText = lessons.text;
       curatorText = curated.text;
       curatorMerge = merged;
@@ -574,7 +579,7 @@ export async function runPlaybookGate(input: {
             model: input.model,
             taskId,
             runId: input.runId ?? "",
-            candidateHash: sha256Text(serializePlaybook(playbook)),
+            candidateHash: hashPlaybookBullets(playbook.bullets),
             arm: "playbook",
             split: batch.partition,
             maxSteps: input.maxSteps,

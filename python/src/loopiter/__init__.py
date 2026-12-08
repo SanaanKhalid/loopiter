@@ -40,6 +40,8 @@ from .improvement_evidence import (
 from .playbook import (
     CURATOR_SYSTEM_PROMPT,
     DEFAULT_MAX_REMOVAL_FRACTION,
+    PLAYBOOK_VERSION,
+    SECTION_MAX_CODE_POINTS,
     apply_curator_text,
     bullet_texts,
     curator_user_prompt,
@@ -95,6 +97,8 @@ __all__ = [
     "warn_ambiguous_improvement_disable",
     "CURATOR_SYSTEM_PROMPT",
     "DEFAULT_MAX_REMOVAL_FRACTION",
+    "PLAYBOOK_VERSION",
+    "SECTION_MAX_CODE_POINTS",
     "apply_curator_text",
     "bullet_texts",
     "curator_user_prompt",
