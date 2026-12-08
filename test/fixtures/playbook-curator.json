@@ -914,6 +914,223 @@
       "input": [],
       "maxRemovalFraction": 1.5,
       "operations": []
+    },
+    {
+      "name": "bom-is-whitespace",
+      "input": ["Keep"],
+      "operations": [
+        { "type": "ADD", "section": "lessons", "text": "\ufeffkeep\ufeff" }
+      ],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 0,
+        "removed": 0,
+        "ignored": [{ "index": 0, "reason": "duplicate" }],
+        "nextId": 2,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "general",
+            "text": "Keep",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "unit-separator-is-not-whitespace",
+      "input": [],
+      "operations": [
+        { "type": "ADD", "section": "lessons", "text": "keep\u001c" }
+      ],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 1,
+        "removed": 0,
+        "ignored": [],
+        "nextId": 2,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "lessons",
+            "text": "keep\u001c",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "null-next-id",
+      "error": "invalid_playbook",
+      "input": { "version": 1, "nextId": null, "bullets": [] }
+    },
+    {
+      "name": "non-ascii-digit-does-not-advance-next-id",
+      "input": {
+        "version": 1,
+        "bullets": [
+          {
+            "id": "b-\u0661",
+            "section": "general",
+            "text": "Keep",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      },
+      "operations": [{ "type": "ADD", "section": "lessons", "text": "Next" }],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 1,
+        "removed": 0,
+        "ignored": [],
+        "nextId": 2,
+        "bullets": [
+          {
+            "id": "b-\u0661",
+            "section": "general",
+            "text": "Keep",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          },
+          {
+            "id": "b-00001",
+            "section": "lessons",
+            "text": "Next",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "remove-then-edit-same-id",
+      "input": ["Keep", "Other"],
+      "operations": [
+        { "type": "REMOVE", "id": "b-00001" },
+        { "type": "EDIT", "id": "b-00001", "text": "Changed" }
+      ],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 1,
+        "removed": 1,
+        "ignored": [{ "index": 1, "reason": "unknown_id" }],
+        "nextId": 3,
+        "bullets": [
+          {
+            "id": "b-00002",
+            "section": "general",
+            "text": "Other",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "edit-then-remove",
+      "input": ["Keep", "Other"],
+      "operations": [
+        { "type": "EDIT", "id": "b-00001", "text": "Changed" },
+        { "type": "REMOVE", "id": "b-00001" }
+      ],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 2,
+        "removed": 1,
+        "ignored": [],
+        "nextId": 3,
+        "bullets": [
+          {
+            "id": "b-00002",
+            "section": "general",
+            "text": "Other",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "edit-of-an-existing-duplicate-keeps-its-text",
+      "input": {
+        "version": 1,
+        "nextId": 3,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "general",
+            "text": "Same",
+            "helpful": 1,
+            "harmful": 0,
+            "seeded": true
+          },
+          {
+            "id": "b-00002",
+            "section": "general",
+            "text": "Same",
+            "helpful": 0,
+            "harmful": 2,
+            "seeded": false
+          }
+        ]
+      },
+      "operations": [
+        { "type": "EDIT", "id": "b-00001", "section": "rules", "text": "Same" }
+      ],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 1,
+        "removed": 0,
+        "ignored": [],
+        "nextId": 3,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "rules",
+            "text": "Same",
+            "helpful": 1,
+            "harmful": 0,
+            "seeded": true
+          },
+          {
+            "id": "b-00002",
+            "section": "general",
+            "text": "Same",
+            "helpful": 0,
+            "harmful": 2,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "ops-past-the-cap",
+      "kind": "repeat-add",
+      "input": [],
+      "repeatAdd": 129
+    },
+    {
+      "name": "deep-nesting",
+      "kind": "deep-nest",
+      "input": ["Keep the seed."],
+      "loadOptions": { "section": "seed", "seeded": true },
+      "nest": 40
     }
   ]
 }

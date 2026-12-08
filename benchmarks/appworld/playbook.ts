@@ -159,6 +159,25 @@ export function servedIsBaseline(bullets: readonly PlaybookBullet[]): boolean {
   return bullets.length === 0;
 }
 
+function sameBullets(left: readonly PlaybookBullet[], right: readonly PlaybookBullet[]): boolean {
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    const a = left[index];
+    const b = right[index];
+    if (!a || !b) return false;
+    if (
+      a.id !== b.id ||
+      a.section !== b.section ||
+      a.text !== b.text ||
+      a.helpful !== b.helpful ||
+      a.harmful !== b.harmful ||
+      a.seeded !== b.seeded
+    )
+      return false;
+  }
+  return true;
+}
+
 function mergeRecord(merge: CuratorMerge | null): PlaybookEvidence["candidate"]["merge"] {
   if (!merge) return { applied: 0, removed: 0, rejected: false, rejectReason: null, ignored: [] };
   return {
@@ -482,11 +501,7 @@ export async function runPlaybookGate(input: {
       reflectorText = lessons.text;
       curatorText = curated.text;
       curatorMerge = merged;
-      if (
-        merged.rejected ||
-        merged.applied === 0 ||
-        serializePlaybook(fitted) === serializePlaybook(current)
-      ) {
+      if (merged.rejected || merged.applied === 0 || sameBullets(fitted.bullets, current.bullets)) {
         proposed = current;
         return [];
       }

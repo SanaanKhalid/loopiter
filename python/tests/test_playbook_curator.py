@@ -5,6 +5,7 @@ from pathlib import Path
 from loopiter._validation import LoopiterError
 from loopiter.playbook import (
     CURATOR_SYSTEM_PROMPT,
+    MAX_CURATOR_OPERATIONS,
     apply_curator_text,
     bullet_texts,
     code_point_length,
@@ -70,6 +71,34 @@ class PlaybookCuratorTest(unittest.TestCase):
             emptied = fit_playbook(playbook, 0)
             self.assertEqual(emptied["bullets"], [])
             self.assertEqual(emptied["nextId"], 1)
+            self.assertEqual(serialize_playbook(playbook), before)
+            return
+        if spec.get("kind") == "repeat-add":
+            count = spec.get("repeatAdd", 0)
+            operations = [
+                {"type": "ADD", "section": "lessons", "text": f"Lesson {index}"}
+                for index in range(count)
+            ]
+            merged = merge_playbook(playbook, operations)
+            self.assertEqual(merged["applied"], min(count, MAX_CURATOR_OPERATIONS))
+            self.assertEqual(len(merged["playbook"]["bullets"]), min(count, MAX_CURATOR_OPERATIONS))
+            self.assertEqual(
+                merged["ignored"],
+                [
+                    {"index": MAX_CURATOR_OPERATIONS + offset, "reason": "too_many"}
+                    for offset in range(max(0, count - MAX_CURATOR_OPERATIONS))
+                ],
+            )
+            self.assertEqual(serialize_playbook(playbook), before)
+            return
+        if spec.get("kind") == "deep-nest":
+            nest = spec.get("nest", 0)
+            response = '{"operations":' + ("[" * nest) + ("]" * nest) + "}"
+            merged = apply_curator_text(playbook, response)
+            self.assertFalse(merged["rejected"])
+            self.assertEqual(merged["applied"], 0)
+            self.assertEqual(merged["ignored"], [{"index": -1, "reason": "malformed_response"}])
+            self.assertEqual(merged["playbook"]["bullets"], playbook["bullets"])
             self.assertEqual(serialize_playbook(playbook), before)
             return
         expect = spec["expect"]

@@ -4,6 +4,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   CURATOR_SYSTEM_PROMPT,
+  MAX_CURATOR_OPERATIONS,
   applyCuratorText,
   bulletTexts,
   codePointLength,
@@ -31,7 +32,7 @@ interface Expectation {
 
 interface FixtureCase {
   name: string;
-  kind?: "feedback" | "fit";
+  kind?: "feedback" | "fit" | "repeat-add" | "deep-nest";
   input: unknown;
   loadOptions?: LoadPlaybookOptions;
   operations?: unknown[];
@@ -39,6 +40,8 @@ interface FixtureCase {
   feedback?: unknown[];
   maxRemovalFraction?: number;
   keep?: number;
+  repeatAdd?: number;
+  nest?: number;
   error?: string;
   expect?: Expectation;
 }
@@ -86,6 +89,37 @@ function run(spec: FixtureCase): void {
     const emptied = fitPlaybook(playbook, 0);
     assert.deepEqual(emptied.bullets, []);
     assert.equal(emptied.nextId, 1);
+    assert.equal(serializePlaybook(playbook), before);
+    return;
+  }
+  if (spec.kind === "repeat-add") {
+    const count = spec.repeatAdd ?? 0;
+    const operations = Array.from({ length: count }, (_, index) => ({
+      type: "ADD",
+      section: "lessons",
+      text: `Lesson ${index}`,
+    }));
+    const merged = mergePlaybook(playbook, operations);
+    assert.equal(merged.applied, Math.min(count, MAX_CURATOR_OPERATIONS));
+    assert.equal(merged.playbook.bullets.length, Math.min(count, MAX_CURATOR_OPERATIONS));
+    assert.deepEqual(
+      merged.ignored,
+      Array.from({ length: Math.max(0, count - MAX_CURATOR_OPERATIONS) }, (_, offset) => ({
+        index: MAX_CURATOR_OPERATIONS + offset,
+        reason: "too_many",
+      })),
+    );
+    assert.equal(serializePlaybook(playbook), before);
+    return;
+  }
+  if (spec.kind === "deep-nest") {
+    const nest = spec.nest ?? 0;
+    const response = `{"operations":${"[".repeat(nest)}${"]".repeat(nest)}}`;
+    const merged = applyCuratorText(playbook, response);
+    assert.equal(merged.rejected, false);
+    assert.equal(merged.applied, 0);
+    assert.deepEqual(merged.ignored, [{ index: -1, reason: "malformed_response" }]);
+    assert.deepEqual(merged.playbook.bullets, playbook.bullets);
     assert.equal(serializePlaybook(playbook), before);
     return;
   }

@@ -9,6 +9,15 @@ import { fail } from "./utils.js";
 export const PLAYBOOK_VERSION = 1;
 export const DEFAULT_MAX_REMOVAL_FRACTION = 0.5;
 export const SECTION_MAX_CODE_POINTS = 80;
+/** Operations after this index are ignored. */
+export const MAX_CURATOR_OPERATIONS = 128;
+/** JSON deeper than this is rejected before it is parsed. */
+export const MAX_JSON_DEPTH = 32;
+
+/** The same characters in both SDKs. This is JavaScript WhiteSpace plus line terminators. */
+const PLAYBOOK_SPACE = new Set(
+  "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff",
+);
 
 export const CURATOR_SYSTEM_PROMPT =
   "You are the curator. Return only a JSON object with an operations array. " +
@@ -87,8 +96,29 @@ export function emptyPlaybook(): Playbook {
   return { version: PLAYBOOK_VERSION, nextId: 1, bullets: [] };
 }
 
+export function trimPlaybookText(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && PLAYBOOK_SPACE.has(text[start]!)) start += 1;
+  while (end > start && PLAYBOOK_SPACE.has(text[end - 1]!)) end -= 1;
+  return text.slice(start, end);
+}
+
 export function normalizeBulletText(text: string): string {
-  return text.normalize("NFC").replace(/\s+/g, " ").trim().toLowerCase();
+  let out = "";
+  let gap = false;
+  let started = false;
+  for (const character of text.normalize("NFC")) {
+    if (PLAYBOOK_SPACE.has(character)) {
+      if (started) gap = true;
+      continue;
+    }
+    if (gap) out += " ";
+    gap = false;
+    out += character;
+    started = true;
+  }
+  return out.toLowerCase();
 }
 
 export function bulletTexts(bullets: readonly PlaybookBullet[]): string[] {
@@ -157,6 +187,10 @@ export function mergePlaybook(
   const removedIds = new Set<string>();
 
   for (let index = 0; index < operations.length; index += 1) {
+    if (index >= MAX_CURATOR_OPERATIONS) {
+      ignored.push({ index, reason: "too_many" });
+      continue;
+    }
     const parsed = parseOperation(operations[index]);
     if (!parsed.ok) {
       ignored.push({ index, reason: parsed.reason });
@@ -189,10 +223,12 @@ export function mergePlaybook(
         continue;
       }
       const key = normalizeBulletText(operation.text);
-      const owner = textOwners(bullets).get(key);
-      if (owner !== undefined && owner !== bullet.id) {
-        ignored.push({ index, reason: "duplicate" });
-        continue;
+      if (key !== normalizeBulletText(bullet.text)) {
+        const owner = textOwners(bullets).get(key);
+        if (owner !== undefined && owner !== bullet.id) {
+          ignored.push({ index, reason: "duplicate" });
+          continue;
+        }
       }
       bullet.text = operation.text;
       if (operation.section !== undefined) bullet.section = operation.section;
@@ -360,21 +396,21 @@ function parseFeedback(
 
 function sectionOf(value: unknown): string | null {
   if (typeof value !== "string") return null;
-  const section = value.trim();
+  const section = trimPlaybookText(value);
   if (!section || section.includes("\0") || [...section].length > SECTION_MAX_CODE_POINTS) return null;
   return section;
 }
 
 function textOf(value: unknown): string | null {
   if (typeof value !== "string") return null;
-  const text = value.trim();
+  const text = trimPlaybookText(value);
   if (!text || text.includes("\0")) return null;
   return text;
 }
 
 function idOf(value: unknown): string | null {
   if (typeof value !== "string") return null;
-  const id = value.trim();
+  const id = trimPlaybookText(value);
   if (!id || id.includes("\0")) return null;
   return id;
 }
@@ -413,7 +449,40 @@ function parseJsonText(text: string): unknown {
     end = text.lastIndexOf("]");
   }
   if (start < 0 || end < start) fail("invalid_playbook", "Playbook text is not JSON.");
-  return JSON.parse(text.slice(start, end + 1)) as unknown;
+  const slice = text.slice(start, end + 1);
+  if (jsonDepth(slice) > MAX_JSON_DEPTH) fail("invalid_playbook", "Playbook JSON is too deep.");
+  return JSON.parse(slice) as unknown;
+}
+
+function jsonDepth(text: string): number {
+  let depth = 0;
+  let max = 0;
+  let inString = false;
+  let escape = false;
+  for (const character of text) {
+    if (inString) {
+      if (escape) {
+        escape = false;
+        continue;
+      }
+      if (character === "\\") {
+        escape = true;
+        continue;
+      }
+      if (character === '"') inString = false;
+      continue;
+    }
+    if (character === '"') {
+      inString = true;
+      continue;
+    }
+    if (character === "{" || character === "[") {
+      depth += 1;
+      if (depth > max) max = depth;
+      if (max > MAX_JSON_DEPTH) return max;
+    } else if ((character === "}" || character === "]") && depth > 0) depth -= 1;
+  }
+  return max;
 }
 
 function interpretPlaybook(value: unknown, options: LoadPlaybookOptions | undefined): Playbook {

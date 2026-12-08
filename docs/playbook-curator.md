@@ -35,7 +35,9 @@ The model returns a JSON object:
 - A malformed operation is ignored with reason `malformed`.
 - An ADD or EDIT whose text matches another remaining bullet is ignored with reason `duplicate`.
 
-Matching uses Unicode NFC, case folding, and collapsed whitespace. The stored text keeps the trimmed spelling from the operation.
+Matching uses Unicode NFC, lowercasing, and collapsed whitespace. It is not full case folding, so `ß` and `SS` stay different. Both SDKs use one whitespace set: ASCII spaces, Unicode line and paragraph separators, the other characters JavaScript treats as WhiteSpace, and U+FEFF. U+001C through U+001F are not whitespace. The stored text keeps that trimmed spelling.
+
+Operations after the first 128 are ignored with reason `too_many`. JSON deeper than 32 levels is a malformed response in both SDKs.
 
 ## Removal limit
 

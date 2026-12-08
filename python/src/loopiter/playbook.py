@@ -17,8 +17,16 @@ from . import _validation as v
 PLAYBOOK_VERSION = 1
 DEFAULT_MAX_REMOVAL_FRACTION = 0.5
 SECTION_MAX_CODE_POINTS = 80
+MAX_CURATOR_OPERATIONS = 128
+MAX_JSON_DEPTH = 32
 _MAX_COUNTER = 2**53 - 1
-_ID_RE = re.compile(r"^b-(\d+)$")
+_ID_RE = re.compile(r"^b-([0-9]+)$")
+# JavaScript WhiteSpace plus line terminators. U+001C through U+001F are not included.
+_SPACE = frozenset(
+    "\t\n\v\f\r \u00a0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
 
 CURATOR_SYSTEM_PROMPT = (
     "You are the curator. Return only a JSON object with an operations array. "
@@ -35,9 +43,31 @@ def empty_playbook() -> dict[str, Any]:
     return {"version": PLAYBOOK_VERSION, "nextId": 1, "bullets": []}
 
 
+def trim_playbook_text(text: str) -> str:
+    start = 0
+    end = len(text)
+    while start < end and text[start] in _SPACE:
+        start += 1
+    while end > start and text[end - 1] in _SPACE:
+        end -= 1
+    return text[start:end]
+
+
 def normalize_bullet_text(text: str) -> str:
-    collapsed = re.sub(r"\s+", " ", unicodedata.normalize("NFC", text))
-    return collapsed.strip().lower()
+    out: list[str] = []
+    gap = False
+    started = False
+    for character in unicodedata.normalize("NFC", text):
+        if character in _SPACE:
+            if started:
+                gap = True
+            continue
+        if gap:
+            out.append(" ")
+            gap = False
+        out.append(character)
+        started = True
+    return "".join(out).lower()
 
 
 def bullet_texts(bullets: list[dict[str, Any]]) -> list[str]:
@@ -115,6 +145,9 @@ def merge_playbook(
     removed_ids: set[str] = set()
 
     for index, raw in enumerate(operations):
+        if index >= MAX_CURATOR_OPERATIONS:
+            ignored.append({"index": index, "reason": "too_many"})
+            continue
         parsed = _parse_operation(raw)
         if not parsed["ok"]:
             ignored.append({"index": index, "reason": parsed["reason"]})
@@ -145,10 +178,11 @@ def merge_playbook(
                 ignored.append({"index": index, "reason": "unknown_id"})
                 continue
             key = normalize_bullet_text(operation["text"])
-            owner = _text_owners(bullets).get(key)
-            if owner is not None and owner != bullet["id"]:
-                ignored.append({"index": index, "reason": "duplicate"})
-                continue
+            if key != normalize_bullet_text(bullet["text"]):
+                owner = _text_owners(bullets).get(key)
+                if owner is not None and owner != bullet["id"]:
+                    ignored.append({"index": index, "reason": "duplicate"})
+                    continue
             bullet["text"] = operation["text"]
             if "section" in operation:
                 bullet["section"] = operation["section"]
@@ -191,7 +225,7 @@ def apply_curator_text(
 ) -> dict[str, Any]:
     try:
         operations = _operations_from_text(text)
-    except (v.LoopiterError, json.JSONDecodeError, TypeError, ValueError):
+    except (v.LoopiterError, json.JSONDecodeError, TypeError, ValueError, RecursionError):
         operations = None
     if operations is None:
         return {
@@ -319,7 +353,7 @@ def _parse_feedback(value: Any) -> dict[str, Any] | None:
 def _section_of(value: Any) -> str | None:
     if type(value) is not str:
         return None
-    section = value.strip()
+    section = trim_playbook_text(value)
     if not section or "\0" in section or len(section) > SECTION_MAX_CODE_POINTS:
         return None
     return section
@@ -328,7 +362,7 @@ def _section_of(value: Any) -> str | None:
 def _text_of(value: Any) -> str | None:
     if type(value) is not str:
         return None
-    text = value.strip()
+    text = trim_playbook_text(value)
     if not text or "\0" in text:
         return None
     return text
@@ -337,7 +371,7 @@ def _text_of(value: Any) -> str | None:
 def _id_of(value: Any) -> str | None:
     if type(value) is not str:
         return None
-    identifier = value.strip()
+    identifier = trim_playbook_text(value)
     if not identifier or "\0" in identifier:
         return None
     return identifier
@@ -372,7 +406,40 @@ def _parse_json_text(text: str) -> Any:
         end = text.rfind("]")
     if start < 0 or end < start:
         v.fail("invalid_playbook", "Playbook text is not JSON.")
-    return json.loads(text[start : end + 1])
+    slice_ = text[start : end + 1]
+    if _json_depth(slice_) > MAX_JSON_DEPTH:
+        v.fail("invalid_playbook", "Playbook JSON is too deep.")
+    return json.loads(slice_)
+
+
+def _json_depth(text: str) -> int:
+    depth = 0
+    maximum = 0
+    in_string = False
+    escape = False
+    for character in text:
+        if in_string:
+            if escape:
+                escape = False
+                continue
+            if character == "\\":
+                escape = True
+                continue
+            if character == '"':
+                in_string = False
+            continue
+        if character == '"':
+            in_string = True
+            continue
+        if character in "{[":
+            depth += 1
+            if depth > maximum:
+                maximum = depth
+            if maximum > MAX_JSON_DEPTH:
+                return maximum
+        elif character in "}]" and depth > 0:
+            depth -= 1
+    return maximum
 
 
 def _interpret(value: Any, options: dict[str, Any] | None) -> dict[str, Any]:
@@ -498,7 +565,7 @@ def _counter_of(value: Any) -> int | None:
 
 def _reconcile_next_id(bullets: list[dict[str, Any]], next_id: Any) -> int:
     cursor = 1
-    if next_id is not _MISSING and next_id is not None:
+    if next_id is not _MISSING:
         number = _whole(next_id)
         if number is None or number < 1 or number > _MAX_COUNTER:
             v.fail("invalid_playbook", "Invalid playbook next id.")

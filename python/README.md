@@ -68,7 +68,7 @@ These commands require the onboarding build, not the previously published alpha.
 
 ## Playbook curator
 
-`loopiter.playbook` stores bullets as `{id, section, text, helpful, harmful, seeded}` and applies curator ADD, EDIT, and REMOVE operations. It does not replace the list. A list of strings still loads. Duplicate text, after Unicode NFC, case folding, and collapsed whitespace, is skipped. A merge that removes more than `max_removal_fraction` of the current bullets (default one half) is discarded. See [Playbook curator](../docs/playbook-curator.md).
+`loopiter.playbook` stores bullets as `{id, section, text, helpful, harmful, seeded}` and applies curator ADD, EDIT, and REMOVE operations. It does not replace the list. A list of strings still loads. Duplicate text, after Unicode NFC, lowercasing, and collapsed whitespace, is skipped. A merge that removes more than `max_removal_fraction` of the current bullets (default one half) is discarded. See [Playbook curator](../docs/playbook-curator.md).
 
 ## Served answers and feedback
 
