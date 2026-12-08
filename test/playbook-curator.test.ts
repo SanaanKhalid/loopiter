@@ -176,6 +176,27 @@ function run(spec: FixtureCase): void {
   assert.equal(serializePlaybook(playbook), before);
 }
 
+test("merge limits stay inside the safe integer range", () => {
+  const playbook = loadPlaybook({ version: 1, nextId: 1, bullets: [] });
+  const tooBig = Number.MAX_SAFE_INTEGER + 1;
+  for (const options of [
+    { maxOperations: tooBig },
+    { maxTextLength: tooBig },
+    { maxOperations: -1 },
+    { maxOperations: 1.5 },
+  ]) {
+    assert.throws(
+      () => mergePlaybook(playbook, [], options),
+      (error: unknown) => error instanceof LoopiterError && error.code === "invalid_input",
+    );
+  }
+  const merged = mergePlaybook(playbook, [], {
+    maxOperations: Number.MAX_SAFE_INTEGER,
+    maxTextLength: Number.MAX_SAFE_INTEGER,
+  });
+  assert.equal(merged.applied, 0);
+});
+
 test("curator prompt matches the shared fixture", () => {
   assert.equal(CURATOR_SYSTEM_PROMPT, fixture.prompt.system);
   assert.equal(

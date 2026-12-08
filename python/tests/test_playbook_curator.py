@@ -40,6 +40,21 @@ def _limits(spec):
 
 
 class PlaybookCuratorTest(unittest.TestCase):
+    def test_merge_limits_stay_inside_the_safe_integer_range(self):
+        playbook = load_playbook({"version": 1, "nextId": 1, "bullets": []})
+        too_big = 2**53
+        for kwargs in (
+            {"max_operations": too_big},
+            {"max_text_length": too_big},
+            {"max_operations": -1},
+            {"max_operations": 1.5},
+        ):
+            with self.assertRaises(LoopiterError) as caught:
+                merge_playbook(playbook, [], **kwargs)
+            self.assertEqual(caught.exception.code, "invalid_input")
+        merged = merge_playbook(playbook, [], max_operations=2**53 - 1, max_text_length=2**53 - 1)
+        self.assertEqual(merged["applied"], 0)
+
     def test_prompt_matches_the_shared_fixture(self):
         prompt = FIXTURE["prompt"]
         self.assertEqual(CURATOR_SYSTEM_PROMPT, prompt["system"])

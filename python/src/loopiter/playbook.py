@@ -317,7 +317,7 @@ def _same_bullets(left: list[dict[str, Any]], right: list[dict[str, Any]]) -> bo
 
 
 def _assert_limit(value: Any, name: str) -> None:
-    if type(value) is not int or isinstance(value, bool) or value < 0:
+    if type(value) is not int or isinstance(value, bool) or value < 0 or value > _MAX_COUNTER:
         v.fail("invalid_input", f"Invalid {name}.")
 
 
