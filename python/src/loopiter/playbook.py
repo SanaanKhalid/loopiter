@@ -86,7 +86,7 @@ def curator_user_prompt(playbook: dict[str, Any], lessons: str) -> str:
         }
         for bullet in playbook["bullets"]
     ]
-    return f"Current playbook:\n{json.dumps(shown, ensure_ascii=False, separators=(',', ':'))}\n\nLessons:\n{lessons}"
+    return f"Current playbook:\n{_dumps(shown)}\n\nLessons:\n{lessons}"
 
 
 def serialize_playbook(playbook: dict[str, Any]) -> str:
@@ -105,7 +105,15 @@ def serialize_playbook(playbook: dict[str, Any]) -> str:
             for bullet in playbook["bullets"]
         ],
     }
-    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return _dumps(payload)
+
+
+def _dumps(value: Any) -> str:
+    text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return "".join(
+        f"\\u{ord(character):04x}" if 0xD800 <= ord(character) <= 0xDFFF else character
+        for character in text
+    )
 
 
 def code_point_length(value: str) -> int:
@@ -449,7 +457,11 @@ def _parse_json_text(text: str) -> Any:
     slice_ = text[start : end + 1]
     if _json_depth(slice_) > _MAX_JSON_DEPTH:
         v.fail("invalid_playbook", "Playbook JSON is too deep.")
-    return json.loads(slice_)
+    return json.loads(slice_, parse_constant=_reject_non_finite)
+
+
+def _reject_non_finite(_token: str) -> None:
+    raise ValueError("non-finite number")
 
 
 def _json_depth(text: str) -> int:
@@ -604,7 +616,7 @@ def _counter_of(value: Any) -> int | None:
 
 def _reconcile_next_id(bullets: list[dict[str, Any]], next_id: Any) -> int:
     cursor = 1
-    if next_id is not _MISSING and next_id is not None:
+    if next_id is not _MISSING:
         number = _whole(next_id)
         if number is None or number < 1 or number > _MAX_COUNTER:
             v.fail("invalid_playbook", "Invalid playbook next id.")

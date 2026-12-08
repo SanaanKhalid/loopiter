@@ -913,6 +913,120 @@
       }
     },
     {
+      "name": "null-next-id",
+      "error": "invalid_playbook",
+      "input": { "version": 1, "nextId": null, "bullets": [] }
+    },
+    {
+      "name": "nan-in-curator-json",
+      "unchanged": true,
+      "input": ["Keep"],
+      "response": "{\"operations\":[{\"type\":\"ADD\",\"section\":\"lessons\",\"text\":\"Next\",\"n\":NaN}]}",
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 0,
+        "removed": 0,
+        "ignored": [{ "index": -1, "reason": "malformed_response" }],
+        "nextId": 2,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "general",
+            "text": "Keep",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "infinity-in-curator-json",
+      "unchanged": true,
+      "input": ["Keep"],
+      "response": "{\"operations\":[{\"type\":\"ADD\",\"section\":\"lessons\",\"text\":\"Next\",\"n\":Infinity}]}",
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 0,
+        "removed": 0,
+        "ignored": [{ "index": -1, "reason": "malformed_response" }],
+        "nextId": 2,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "general",
+            "text": "Keep",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "negative-infinity-in-curator-json",
+      "unchanged": true,
+      "input": ["Keep"],
+      "response": "{\"operations\":[{\"type\":\"ADD\",\"section\":\"lessons\",\"text\":\"Next\",\"n\":-Infinity}]}",
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 0,
+        "removed": 0,
+        "ignored": [{ "index": -1, "reason": "malformed_response" }],
+        "nextId": 2,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "general",
+            "text": "Keep",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "lone-surrogate-serializes-the-same",
+      "input": {
+        "version": 1,
+        "nextId": 2,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "general",
+            "text": "\uD800",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      },
+      "operations": [],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 0,
+        "removed": 0,
+        "ignored": [],
+        "nextId": 2,
+        "canonical": "{\"version\":1,\"nextId\":2,\"bullets\":[{\"id\":\"b-00001\",\"section\":\"general\",\"text\":\"\\ud800\",\"helpful\":0,\"harmful\":0,\"seeded\":false}]}",
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "general",
+            "text": "\uD800",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
       "name": "bad-fraction",
       "error": "invalid_input",
       "input": [],
