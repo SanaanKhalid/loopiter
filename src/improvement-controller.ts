@@ -1311,7 +1311,8 @@ export class ImprovementController {
           fail("proposal_limit", "Invalid/oversized proposal batch.");
         const ids = [...d.candidateIds];
         for (const proposal of proposals) {
-          if (ledgerBlocks(rejections, rejectionProposalKey(proposal))) continue;
+          const proposalKey = rejectionProposalKey(proposal);
+          if (ledgerBlocks(rejections, proposalKey)) continue;
           validateChange(proposal, w.policy.changeSchema);
           const candidate = await this.loop.createCandidate({
             id: `candidate_${hash({ runId: rid, proposal })}`,
@@ -1321,6 +1322,7 @@ export class ImprovementController {
             evidence: {
               decisionKey: d.decisionKey,
               datasetHash: hash(d.dataset),
+              proposalKey,
             },
             risk: "low",
             metadata: { runId: rid, policyVersion: w.policy.version },
@@ -1328,7 +1330,8 @@ export class ImprovementController {
           validateChange(candidate.proposedChange, w.policy.changeSchema);
           if (
             hash(candidate.baseline) !== hash(d.baseline) ||
-            hash(candidate.target) !== hash(w.policy.target)
+            hash(candidate.target) !== hash(w.policy.target) ||
+            storedProposalKey(candidate.evidence) !== proposalKey
           )
             fail("integrity_error", "Sanitizer changed candidate identity.");
           if (!ids.includes(candidate.id)) ids.push(candidate.id);
@@ -2204,9 +2207,11 @@ export class ImprovementController {
       if (row.gate.outcome !== "rejected" || !isRejectionReason(row.gate.reason)) continue;
       const candidate = await this.loop.getCandidate(row.cid);
       if (!candidate) continue;
+      const proposalKey =
+        storedProposalKey(candidate.evidence) ?? rejectionProposalKey(candidate.proposedChange);
       edits.push(
         rejectionEdit({
-          proposal: candidate.proposedChange,
+          proposalKey,
           reason: row.gate.reason,
           effect: row.gate.improvement,
           lower: row.gate.lower,
@@ -2233,6 +2238,12 @@ export class ImprovementController {
       );
     }
   }
+}
+
+function storedProposalKey(evidence: JsonValue): string | null {
+  if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) return null;
+  const key = (evidence as { proposalKey?: unknown }).proposalKey;
+  return typeof key === "string" ? key : null;
 }
 
 function rejectedLedger(data: ImprovementRunData, stored: unknown): RejectionLedger | undefined {

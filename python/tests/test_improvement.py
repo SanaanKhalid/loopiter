@@ -23,6 +23,9 @@ from loopiter import (
     InMemoryStore,
     LoopiterError,
     assign_cohort,
+    ledger_blocks,
+    load_rejection_ledger,
+    rejection_proposal_key,
     served_answer_id,
 )
 from loopiter._validation import fail
@@ -245,6 +248,90 @@ class ImprovementTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recovered["state"], "rolled_back")
         self.assertEqual(recovered["reason"], "reviewed_rollback_confirmed")
         self.assertEqual(recovered["cause"], "error_rate")
+
+    async def test_rejected_proposal_is_skipped_and_kept_on_the_ledger(self):
+        self.setup_workflow({"name": "repeat", "scores": [0], "errors": 0})
+        self.workflow.policy["objective"] = {
+            **self.workflow.policy["objective"],
+            "acceptance": "confidence",
+            "minimum_effect": 0,
+            "minimum_improvement": 0,
+            "confidence": 0.9,
+            "bootstrap_samples": 200,
+            "bootstrap_seed": 17,
+            "minimum_validation_decisive": 5,
+            "decisive_floor": "headroom",
+            "max_regressions": 1,
+        }
+        self.workflow.policy["maximum_proposal_calls"] = 1
+        self.workflow.policy["daily"] = {"model_requests": 20, "tokens": 5000, "deployments": 2}
+        seen = []
+        generation = {"n": 0}
+        base_dataset = self.workflow.dataset
+
+        async def dataset(context):
+            snapshot = await base_dataset(context)
+            generation["n"] += 1
+            n = generation["n"]
+            snapshot["optimization"] = [
+                {
+                    **row,
+                    "id": f"customer-train-{n}-{index}",
+                    "episode_id": f"ticket-train-{n}-{index}",
+                    "entity_id": f"person-train-{n}-{index}",
+                }
+                for index, row in enumerate(snapshot["optimization"])
+            ]
+            return snapshot
+
+        async def propose(request, context):
+            seen.append(request.get("rejections") or {"entries": []})
+
+            async def call():
+                return {"value": [{"score": 0}], "tokens": 40}
+
+            return await context.meter(100, call)
+
+        async def evaluate(input_, _context):
+            return {
+                "cases": [
+                    {"id": row["id"], "baseline": 1, "candidate": 0} for row in input_["examples"]
+                ],
+                "metrics": {"errors": 0},
+                "estimated_serving_cost": 1,
+            }
+
+        self.workflow = replace(self.workflow, dataset=dataset, propose=propose, evaluate=evaluate)
+        result = await self.controller().tick("classification")
+        for _ in range(8):
+            if result["reason"] == "validation_failed":
+                break
+            result = await self.controller().tick("classification")
+        self.assertEqual(result["state"], "no_improvement")
+        self.assertEqual(result["reason"], "validation_failed")
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["entries"], [])
+        proposal_key = rejection_proposal_key({"score": 0})
+        listed = await self.loop.list("coordination", limit=10)
+        target = next(row for row in listed["items"] if str(row["id"]).startswith("target:"))
+        ledger = load_rejection_ledger(target["data"].get("rejections"))
+        self.assertEqual(len(ledger["entries"]), 1)
+        self.assertEqual(ledger["entries"][0]["proposal"], proposal_key)
+        self.assertEqual(ledger["entries"][0]["summary"], "")
+        self.assertEqual(ledger["entries"][0]["reason"], "regression_guard")
+        candidate = await self.loop.get_candidate(result["candidate_ids"][0])
+        self.assertEqual(candidate["evidence"]["proposal_key"], proposal_key)
+
+        again = await self.controller().tick("classification")
+        for _ in range(4):
+            if again["reason"] == "no_proposal":
+                break
+            again = await self.controller().tick("classification")
+        self.assertEqual(again["state"], "no_improvement")
+        self.assertEqual(again["reason"], "no_proposal")
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(ledger_blocks(seen[1], proposal_key))
+        self.assertEqual(again["candidate_ids"], [])
 
     async def test_confidence_waits_instead_of_burning_a_short_sample(self):
         self.setup_workflow({"name": "sparse", "scores": [1], "errors": 0})

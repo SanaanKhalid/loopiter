@@ -578,6 +578,41 @@ class AcceptanceGateTest(unittest.TestCase):
         self.assertTrue(capped["accept"])
         self.assertEqual(capped["required"], 4)
         self.assertGreater(capped["lower"], 0)
+        one_of_three = decide_acceptance(
+            [
+                *self._rows(1, 0, 1),
+                *self._rows(2, 0, 0, start=1),
+                *self._rows(15, 1, 1, start=3),
+            ],
+            parameters=rule,
+        )
+        self.assertEqual(one_of_three["item_count"], 18)
+        self.assertEqual(one_of_three["headroom"], 3)
+        self.assertEqual(one_of_three["decisive"], 1)
+        self.assertEqual(one_of_three["required"], 3)
+        self.assertEqual(one_of_three["outcome"], "insufficient")
+        self.assertIsNone(one_of_three["lower"])
+        solved = decide_acceptance(self._rows(18, 1, 1), parameters=rule)
+        self.assertEqual(solved["headroom"], 0)
+        self.assertEqual(solved["required"], 5)
+        self.assertEqual(solved["outcome"], "insufficient")
+        for fixes in (1, 2):
+            thin = decide_acceptance(
+                [*self._rows(fixes, 0, 1), *self._rows(18 - fixes, 1, 1, start=fixes)],
+                parameters=rule,
+            )
+            self.assertEqual(thin["headroom"], fixes)
+            self.assertEqual(thin["outcome"], "insufficient")
+            self.assertEqual(thin["reason"], "insufficient_decisive")
+            self.assertIsNone(thin["lower"])
+        certified = decide_acceptance(
+            [*self._rows(3, 0, 1), *self._rows(15, 1, 1, start=3)],
+            parameters=rule,
+        )
+        self.assertEqual(certified["item_count"], 18)
+        self.assertEqual(certified["headroom"], 3)
+        self.assertTrue(certified["accept"])
+        self.assertGreater(certified["lower"], 0)
         noisy_rule = {**rule, "max_regressions": 15}
         noisy = decide_acceptance(
             [*self._rows(16, 0, 1), *self._rows(15, 1, 0, start=16)], parameters=noisy_rule
@@ -598,8 +633,55 @@ class AcceptanceGateTest(unittest.TestCase):
         self.assertEqual(guarded["regressions"], 2)
         self.assertGreater(guarded["lower"], 0)
 
+    def test_compare_uses_the_low_end_of_the_range_when_minimizing(self):
+        policy = {
+            "objective": {
+                "metric": "cost",
+                "direction": "minimize",
+                "minimum_improvement": 0,
+                "range": [0, 1],
+                "alpha": 0.05,
+                "acceptance": "confidence",
+                "minimum_effect": 0,
+                "confidence": 0.9,
+                "bootstrap_samples": 500,
+                "bootstrap_seed": 17,
+                "minimum_validation_decisive": 5,
+                "decisive_floor": "headroom",
+                "max_regressions": 1,
+            },
+            "guardrails": [],
+            "minimum_validation_units": 1,
+            "minimum_audit_units": 1,
+            "rollout": {"mode": "immediate"},
+        }
+        gain = [
+            *[{"id": f"down-{index}", "baseline": 1, "candidate": 0} for index in range(12)],
+            *[{"id": f"solved-{index}", "baseline": 0, "candidate": 0} for index in range(48)],
+        ]
+        gained = compare(self.report_of(gain), self.rows_of(gain), policy, False)
+        self.assertTrue(gained["passed"])
+        self.assertEqual(gained["headroom"], 12)
+        self.assertEqual(gained["regressions"], 0)
+        self.assertGreater(gained["lower"], 0)
+        mixed = [
+            *[{"id": f"down-{index}", "baseline": 1, "candidate": 0} for index in range(20)],
+            *[{"id": f"up-{index}", "baseline": 0, "candidate": 1} for index in range(2)],
+            *[{"id": f"solved-{index}", "baseline": 0, "candidate": 0} for index in range(38)],
+        ]
+        regressed = compare(self.report_of(mixed), self.rows_of(mixed), policy, False)
+        self.assertEqual(regressed["outcome"], "rejected")
+        self.assertEqual(regressed["reason"], "regression_guard")
+        self.assertEqual(regressed["regressions"], 2)
+        self.assertEqual(regressed["headroom"], 20)
+
     def test_rejection_ledger_blocks_a_repeated_proposal(self):
         proposal = {"bullets": "try the other order"}
+        proposal_key = "32599281f27efdda33964d5bd0afddc5c66c59df826c0b51569dd1d3fc4d5e3d"
+        self.assertEqual(rejection_proposal_key(proposal), proposal_key)
+        hidden = rejection_edit(proposal, "regression_guard", 0.2, 0.1, 0.3, 12, 5, 2, 60)
+        self.assertEqual(hidden["proposal"], proposal_key)
+        self.assertEqual(hidden["summary"], "")
         edit = rejection_edit(
             proposal,
             "regression_guard",
@@ -610,13 +692,25 @@ class AcceptanceGateTest(unittest.TestCase):
             5,
             2,
             60,
+            include_summary=True,
         )
-        self.assertEqual(edit["proposal"], rejection_proposal_key(proposal))
+        self.assertEqual(edit["proposal"], proposal_key)
         self.assertIn("try the other order", edit["summary"])
         ledger = remember_rejection({"entries": []}, edit)
         self.assertTrue(ledger_blocks(ledger, edit["proposal"]))
         self.assertFalse(ledger_blocks(ledger, rejection_proposal_key({"bullets": "other"})))
-        updated = rejection_edit(proposal, "below_minimum_effect", 0.01, -0.02, 0.04, 31, 5, 15, 31)
+        updated = rejection_edit(
+            proposal,
+            "below_minimum_effect",
+            0.01,
+            -0.02,
+            0.04,
+            31,
+            5,
+            15,
+            31,
+            include_summary=True,
+        )
         ledger = remember_rejection(ledger, updated)
         self.assertEqual(len(ledger["entries"]), 1)
         self.assertEqual(ledger["entries"][0]["reason"], "below_minimum_effect")

@@ -240,8 +240,11 @@ function curatorPrompt(
   rejections: RejectionLedger,
 ): string {
   const body = seeded ? `Current playbook:\n${JSON.stringify(current)}\n\n${lessons}` : lessons;
-  if (rejections.entries.length === 0) return body;
-  const refused = rejections.entries.map((entry) => `${entry.summary} (${entry.reason})`).join("\n");
+  const refused = rejections.entries
+    .filter((entry) => entry.summary.length > 0)
+    .map((entry) => `${entry.summary} (${entry.reason})`)
+    .join("\n");
+  if (refused.length === 0) return body;
   return `${body}\n\nDo not repeat a rejected edit:\n${refused}`;
 }
 

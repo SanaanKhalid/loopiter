@@ -11,6 +11,7 @@ from .acceptance_gate import (
     load_retention_ledger,
     next_best_ever,
     not_measured_retention,
+    rejection_proposal_key,
     remember_rejection,
     remember_retention_decision,
 )
@@ -61,6 +62,7 @@ __all__ = [
     "minimum_certifiable_audit_units",
     "next_best_ever",
     "not_measured_retention",
+    "rejection_proposal_key",
     "verify_eval_lock",
     "prepare_dataset",
     "promotion_retention",

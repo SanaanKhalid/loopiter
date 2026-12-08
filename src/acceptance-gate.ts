@@ -14,7 +14,10 @@ import { hash, stableJson } from "./utils.js";
  * not used. 0 leaves that guard off. `decisiveFloor: "headroom"` caps that
  * count at the items the incumbent has not already solved, which cannot
  * exceed the set size. The sign-test count stays the ceiling, and it stays
- * in force when nothing is left to gain. The lower bound is not relaxed.
+ * in force when nothing is left to gain. With that cap, an omitted or zero
+ * `minimumDecisive` means the sign-test ceiling, not an off guard. If headroom
+ * is below that ceiling and the lower bound does not clear, the result stays
+ * `insufficient`: it is not a rejection. The lower bound is not relaxed.
  * `maxRegressions` rejects a candidate that makes more solved items worse
  * than that count. Omitted, the regression guard is off. Aggregate counts,
  * used only when no paired items are supplied, use a Newcombe interval built
@@ -90,6 +93,8 @@ export interface GateParameters {
    * Paired items whose scores differ. Below this the outcome is insufficient
    * and the interval is not used. 0 or omitted leaves the guard off.
    * With `decisiveFloor: "headroom"` this is the ceiling, not a flat requirement.
+   * Omitted or 0 in that mode uses the sign-test ceiling. In `sign_test` mode,
+   * omitted or 0 leaves the guard off.
    */
   minimumDecisive?: number;
   /**
@@ -102,6 +107,10 @@ export interface GateParameters {
    * Score that already counts as solved. Required for `headroom` and for
    * `maxRegressions`. Maximize treats a lower score as unsolved. Minimize
    * treats a higher score as unsolved.
+   * This should be the far end of the metric range. A value inside the range
+   * counts better-than-that scores as unsolved, so the cap is no longer the
+   * incumbent's failures. `compare` passes the range end. A direct caller
+   * can pass any finite score.
    */
   solvedScore?: number;
   /**
@@ -348,7 +357,39 @@ function decidePaired(
       stats,
     );
   const interval = bootstrapMeanInterval(diffs, parameters);
-  return finish(interval, diffs.length, decisive, required, "paired-bootstrap", noise, stats);
+  return uncertifiedHeadroom(
+    finish(interval, diffs.length, decisive, required, "paired-bootstrap", noise, stats),
+    parameters,
+    headroom,
+  );
+}
+
+/**
+ * A headroom below the sign-test ceiling is too small to certify a gain.
+ * When the lower bound does not clear, that is insufficient evidence, not a
+ * rejection: nothing is deployed, the failure stop is unchanged, and the
+ * proposal is not written to the rejection ledger.
+ */
+function uncertifiedHeadroom(
+  decision: GateDecision,
+  parameters: GateParameters,
+  headroom: number,
+): GateDecision {
+  if (parameters.decisiveFloor !== "headroom" || decision.reason !== "below_minimum_effect")
+    return decision;
+  const ceiling =
+    parameters.minimumDecisive && parameters.minimumDecisive > 0
+      ? parameters.minimumDecisive
+      : minimumDecisiveFloor(parameters.confidence);
+  if (headroom <= 0 || headroom >= ceiling) return decision;
+  return {
+    ...decision,
+    accept: false,
+    outcome: "insufficient",
+    reason: "insufficient_decisive",
+    lower: null,
+    upper: null,
+  };
 }
 
 function requiredDecisive(
@@ -1085,8 +1126,10 @@ export function isRejectionReason(reason: string): reason is RejectionReason {
 
 /**
  * One refused edit. `proposal` is the SHA-256 of the canonical proposal, so a
- * later round can skip that same edit without storing the whole text.
- * `summary` is a short scrubbed excerpt of that proposal.
+ * later round can skip that same edit. `summary` is empty unless the caller
+ * opts in. An opted-in summary is the canonical proposal with ASCII control
+ * characters removed and cut to `REJECTION_SUMMARY_LIMIT` code points. It is
+ * not redaction: a proposal can contain user data, so the default is no text.
  */
 export interface RejectedEdit {
   proposal: string;
@@ -1128,7 +1171,14 @@ export function rejectionSummary(proposal: unknown): string {
 }
 
 export function rejectionEdit(input: {
-  proposal: unknown;
+  proposal?: unknown;
+  /** Use this key instead of hashing `proposal`. Skip and record must share it. */
+  proposalKey?: string;
+  /**
+   * Store a length-capped excerpt of `proposal`. Default false.
+   * The excerpt is not redacted.
+   */
+  includeSummary?: boolean;
   reason: RejectionReason;
   effect: number;
   lower: number | null;
@@ -1144,9 +1194,11 @@ export function rejectionEdit(input: {
     throw new Error("Rejection lower bound must be finite.");
   if (input.upper !== null && !Number.isFinite(input.upper))
     throw new Error("Rejection upper bound must be finite.");
+  const proposal = input.proposalKey ?? (input.proposal !== undefined ? rejectionProposalKey(input.proposal) : "");
+  if (!/^[0-9a-f]{64}$/.test(proposal)) throw new Error("Rejection proposal key must be a SHA-256 hex digest.");
   return {
-    proposal: rejectionProposalKey(input.proposal),
-    summary: rejectionSummary(input.proposal),
+    proposal,
+    summary: input.includeSummary && input.proposal !== undefined ? rejectionSummary(input.proposal) : "",
     reason: input.reason,
     effect: input.effect,
     lower: input.lower,

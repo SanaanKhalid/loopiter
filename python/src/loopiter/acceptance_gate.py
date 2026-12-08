@@ -363,7 +363,39 @@ def _decide_paired(
             stats,
         )
     interval = bootstrap_mean_interval(diffs, parameters)
-    return _finish(interval, len(diffs), decisive, required, "paired-bootstrap", noise, stats)
+    return _uncertified_headroom(
+        _finish(interval, len(diffs), decisive, required, "paired-bootstrap", noise, stats),
+        parameters,
+        headroom,
+    )
+
+
+def _uncertified_headroom(
+    decision: dict[str, Any], parameters: dict[str, Any], headroom: int
+) -> dict[str, Any]:
+    """A short headroom that misses the lower bound stays insufficient.
+
+    It is not a rejection: nothing deploys, the failure stop is unchanged, and
+    the proposal is not written to the rejection ledger.
+    """
+    if (
+        parameters.get("decisive_floor") != "headroom"
+        or decision["reason"] != "below_minimum_effect"
+    ):
+        return decision
+    ceiling = parameters.get("minimum_decisive") or 0
+    if ceiling <= 0:
+        ceiling = minimum_decisive_floor(parameters["confidence"])
+    if headroom <= 0 or headroom >= ceiling:
+        return decision
+    return {
+        **decision,
+        "accept": False,
+        "outcome": "insufficient",
+        "reason": "insufficient_decisive",
+        "lower": None,
+        "upper": None,
+    }
 
 
 def _required_decisive(parameters: dict[str, Any], headroom: int, item_count: int) -> int | None:
@@ -1028,7 +1060,17 @@ def rejection_edit(
     required: int | None,
     regressions: int | None,
     item_count: int,
+    *,
+    include_summary: bool = False,
+    proposal_key: str | None = None,
 ) -> dict[str, Any]:
+    """Build one ledger entry.
+
+    ``summary`` is empty unless ``include_summary`` is true. An excerpt is the
+    canonical proposal with ASCII control characters removed, cut to
+    ``REJECTION_SUMMARY_LIMIT`` code points. It is not redaction.
+    ``proposal_key`` must be the same digest the skip check uses.
+    """
     if not is_rejection_reason(reason):
         raise ValueError("Rejection reason is not recordable.")
     if (
@@ -1039,9 +1081,12 @@ def rejection_edit(
         raise ValueError("Rejection effect must be finite.")
     _finite_or_none(lower, "Rejection lower bound must be finite.")
     _finite_or_none(upper, "Rejection upper bound must be finite.")
+    key = proposal_key if proposal_key is not None else rejection_proposal_key(proposal)
+    if not isinstance(key, str) or re.fullmatch(r"[0-9a-f]{64}", key) is None:
+        raise ValueError("Rejection proposal key must be a SHA-256 hex digest.")
     return {
-        "proposal": rejection_proposal_key(proposal),
-        "summary": rejection_summary(proposal),
+        "proposal": key,
+        "summary": rejection_summary(proposal) if include_summary and proposal is not None else "",
         "reason": reason,
         "effect": effect,
         "lower": lower,

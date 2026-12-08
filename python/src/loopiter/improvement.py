@@ -1229,7 +1229,8 @@ class ImprovementController:
                 v.fail("proposal_limit", "Invalid/oversized proposal batch.")
             ids = list(d["candidate_ids"])
             for proposal in proposals:
-                if ledger_blocks(rejections, rejection_proposal_key(proposal)):
+                proposal_key = rejection_proposal_key(proposal)
+                if ledger_blocks(rejections, proposal_key):
                     continue
                 validate_change(proposal, p["change_schema"])
                 candidate = await self.loop.create_candidate(
@@ -1240,12 +1241,19 @@ class ImprovementController:
                     evidence={
                         "decision_key": d["decision_key"],
                         "dataset_hash": v.fingerprint(d["dataset"]),
+                        "proposal_key": proposal_key,
                     },
                     risk="low",
                     metadata={"run_id": rid, "policy_version": p["version"]},
                 )
                 validate_change(candidate["proposed_change"], p["change_schema"])
-                if candidate["baseline"] != d["baseline"] or candidate["target"] != p["target"]:
+                evidence = candidate.get("evidence")
+                stored_key = evidence.get("proposal_key") if isinstance(evidence, dict) else None
+                if (
+                    candidate["baseline"] != d["baseline"]
+                    or candidate["target"] != p["target"]
+                    or stored_key != proposal_key
+                ):
                     v.fail("integrity_error", "Sanitizer changed candidate identity.")
                 if candidate["id"] not in ids:
                     ids.append(candidate["id"])
@@ -1865,9 +1873,11 @@ class ImprovementController:
             candidate = await self.loop.get_candidate(cid)
             if candidate is None:
                 continue
+            evidence = candidate.get("evidence")
+            stored_key = evidence.get("proposal_key") if isinstance(evidence, dict) else None
             edits.append(
                 rejection_edit(
-                    candidate["proposed_change"],
+                    None,
                     gate["reason"],
                     gate["improvement"],
                     gate["lower"],
@@ -1876,6 +1886,7 @@ class ImprovementController:
                     gate["required"],
                     gate["regressions"],
                     gate["sample_count"],
+                    proposal_key=stored_key or rejection_proposal_key(candidate["proposed_change"]),
                 )
             )
         return edits
