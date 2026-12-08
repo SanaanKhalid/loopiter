@@ -86,6 +86,12 @@ export interface AutonomyPolicy {
      */
     maxRegressions?: number;
     /**
+     * Store a code-point-capped excerpt of each rejected proposal.
+     * Off when omitted. The controller redacts that excerpt with the same
+     * rules as other trace text. Only valid with confidence acceptance.
+     */
+    rejectionSummary?: boolean;
+    /**
      * Re-score the incumbent on the named splits and raise the bar to the
      * observed run-to-run noise. Omitted means the check does not run.
      * Only valid with confidence acceptance.

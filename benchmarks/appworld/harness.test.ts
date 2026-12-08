@@ -464,6 +464,54 @@ test("the curator request shows the current playbook and the lessons", async () 
   ]);
 });
 
+test("a rejected playbook edit is redacted and the next curator is told not to repeat it", async () => {
+  const secret = "sk-rejectionsecretvalue";
+  const ids = {
+    optimization: ["train_000", "train_001", "train_002", "train_003", "train_004"],
+    validation: ["dev_000", "dev_001", "dev_002", "dev_003", "dev_004"],
+    audit: ["dev_028", "dev_029", "dev_030", "dev_031", "dev_032"],
+  };
+  const prompts: string[] = [];
+  const model = () =>
+    new FakeChatModel((messages) => {
+      const blob = messages.map((message) => message.content).join("\n");
+      if (blob.includes("You are the curator")) {
+        prompts.push(messages.find((message) => message.role === "user")?.content ?? "");
+        return JSON.stringify({
+          operations: [{ type: "ADD", section: "lessons", text: `Use ${secret}.` }],
+        });
+      }
+      if (blob.includes("You are the reflector")) return "Paginate list endpoints.";
+      if (blob.includes("Playbook:")) return "```python\nprint(1)\n```";
+      return "```python\napis.supervisor.complete_task()\n```";
+    });
+  const input = {
+    ids,
+    maxSteps: 1,
+    concurrency: 1,
+    baselineMessages: async () => [{ role: "user" as const, content: "baseline" }],
+    perCallTokens: 8_000,
+  };
+  const first = await runPlaybookGate({ env: new FakeEnv(catalog()), model: model(), ...input });
+  assert.equal(first.state, "no_improvement");
+  const entry = first.evidence.decision.rejections.entries[0];
+  assert.ok(entry);
+  assert.ok(entry.summary.length > 0);
+  assert.equal(entry.summary.includes(secret), false);
+  assert.match(entry.summary, /REDACTED|redacted/);
+  assert.equal(prompts.some((prompt) => prompt.includes("Do not repeat a rejected edit")), false);
+  prompts.length = 0;
+  await runPlaybookGate({
+    env: new FakeEnv(catalog()),
+    model: model(),
+    ...input,
+    priorRejections: first.evidence.decision.rejections,
+  });
+  assert.match(prompts[0] ?? "", /Do not repeat a rejected edit/);
+  assert.equal((prompts[0] ?? "").includes(secret), false);
+  assert.match(prompts[0] ?? "", /REDACTED|redacted/);
+});
+
 test("seed bullets survive a curator pass that only adds", async () => {
   const seeds = ["Paginate list calls.", "Read the API docs."];
   const added = "Finish with complete_task.";
@@ -643,6 +691,7 @@ test("a playbook bullet is not bound by the prompt cap", () => {
   assert.equal(policy.objective.acceptance, "confidence");
   assert.equal(policy.objective.decisiveFloor, "headroom");
   assert.equal(policy.objective.maxRegressions, 1);
+  assert.equal(policy.objective.rejectionSummary, true);
   const sized = playbookPolicy({ perCallTokens: 8_000, maxSteps: 1, optimization: 9, validation: 6, audit: 6 });
   assert.equal(policy.minimumValidationUnits, VALIDATION_COUNT);
   assert.equal(policy.minimumAuditUnits, AUDIT_COUNT);

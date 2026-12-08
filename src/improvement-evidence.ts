@@ -182,6 +182,7 @@ export function validatePolicy(p: AutonomyPolicy): void {
     "minimumAuditDecisive",
     "decisiveFloor",
     "maxRegressions",
+    "rejectionSummary",
     "noiseFloor",
     "retention",
   ]);
@@ -228,6 +229,12 @@ export function validatePolicy(p: AutonomyPolicy): void {
     enumeration(p.objective.decisiveFloor, ["sign_test", "headroom"], "decisiveFloor");
   if (p.objective.maxRegressions !== undefined)
     integer(p.objective.maxRegressions, "maxRegressions", 0);
+  if (p.objective.rejectionSummary !== undefined) {
+    if (typeof p.objective.rejectionSummary !== "boolean")
+      fail("invalid_policy", "rejectionSummary must be a boolean.");
+    if (p.objective.rejectionSummary && p.objective.acceptance !== "confidence")
+      fail("invalid_policy", "Rejection summaries require confidence acceptance.");
+  }
   if (
     p.objective.acceptance !== "confidence" &&
     (p.objective.decisiveFloor !== undefined || p.objective.maxRegressions !== undefined)

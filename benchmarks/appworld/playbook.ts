@@ -220,6 +220,7 @@ export function playbookPolicy(input: {
       minimumAuditDecisive: decisive,
       decisiveFloor: "headroom",
       maxRegressions: 1,
+      rejectionSummary: true,
     },
     guardrails: [
       { metric: "accuracy", comparator: "gte", value: 0 },

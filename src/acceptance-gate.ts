@@ -17,7 +17,9 @@ import { hash, stableJson } from "./utils.js";
  * in force when nothing is left to gain. With that cap, an omitted or zero
  * `minimumDecisive` means the sign-test ceiling, not an off guard. If headroom
  * is below that ceiling and the lower bound does not clear, the result stays
- * `insufficient`: it is not a rejection. The lower bound is not relaxed.
+ * `insufficient` only when the bootstrap upper bound is still at or above
+ * `minimumEffect`. That is not a rejection. If the upper bound is below
+ * `minimumEffect`, the result is a rejection. The lower bound is not relaxed.
  * `maxRegressions` rejects a candidate that makes more solved items worse
  * than that count. Omitted, the regression guard is off. Aggregate counts,
  * used only when no paired items are supplied, use a Newcombe interval built
@@ -366,9 +368,11 @@ function decidePaired(
 
 /**
  * A headroom below the sign-test ceiling is too small to certify a gain.
- * When the lower bound does not clear, that is insufficient evidence, not a
- * rejection: nothing is deployed, the failure stop is unchanged, and the
- * proposal is not written to the rejection ledger.
+ * When the lower bound does not clear but the upper bound is still at or
+ * above `minimumEffect`, that is insufficient evidence, not a rejection:
+ * nothing is deployed, the failure stop is unchanged, and the proposal is not
+ * written to the rejection ledger. An upper bound below `minimumEffect` is a
+ * rejection.
  */
 function uncertifiedHeadroom(
   decision: GateDecision,
@@ -382,6 +386,7 @@ function uncertifiedHeadroom(
       ? parameters.minimumDecisive
       : minimumDecisiveFloor(parameters.confidence);
   if (headroom <= 0 || headroom >= ceiling) return decision;
+  if (decision.upper !== null && decision.upper < parameters.minimumEffect) return decision;
   return {
     ...decision,
     accept: false,
@@ -1176,7 +1181,7 @@ export function rejectionEdit(input: {
   proposalKey?: string;
   /**
    * Store a length-capped excerpt of `proposal`. Default false.
-   * The excerpt is not redacted.
+   * This helper does not redact. The controller does when a policy opts in.
    */
   includeSummary?: boolean;
   reason: RejectionReason;
@@ -1251,7 +1256,8 @@ function loadRejectedEdit(value: unknown, index: number): RejectedEdit {
   const decisive = optionalCount(row.decisive, index, "decisive");
   const required = optionalCount(row.required, index, "required");
   const regressions = optionalCount(row.regressions, index, "regressions");
-  if (typeof row.itemCount !== "number" || !Number.isInteger(row.itemCount) || row.itemCount < 0)
+  const itemCount = Object.hasOwn(row, "itemCount") ? row.itemCount : row.item_count;
+  if (typeof itemCount !== "number" || !Number.isInteger(itemCount) || itemCount < 0)
     throw new Error(`Rejection ledger entry ${index} has an invalid item count.`);
   return {
     proposal: row.proposal,
@@ -1263,7 +1269,7 @@ function loadRejectedEdit(value: unknown, index: number): RejectedEdit {
     decisive,
     required,
     regressions,
-    itemCount: row.itemCount,
+    itemCount,
   };
 }
 

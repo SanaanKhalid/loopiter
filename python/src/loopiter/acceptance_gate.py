@@ -11,8 +11,11 @@ differ. Below that count the outcome is ``insufficient`` and the interval is
 not used. 0 leaves that guard off. ``decisive_floor`` of ``headroom`` caps that
 count at the items the incumbent has not already solved, which cannot exceed
 the set size. The sign-test count stays the ceiling, and it stays in force when
-nothing is left to gain. The lower bound is not relaxed. ``max_regressions``
-rejects a candidate that makes more solved items worse than that count.
+nothing is left to gain. If headroom is below that ceiling and the lower bound
+does not clear, the result stays ``insufficient`` when the bootstrap upper bound
+is still at or above ``minimum_effect``. If the upper bound is below
+``minimum_effect``, the result is a rejection. The lower bound is not relaxed.
+``max_regressions`` rejects a candidate that makes more solved items worse than that count.
 Omitted, the regression guard is off. Aggregate counts, used only when no
 paired items are supplied, use a Newcombe interval built from Wilson bounds.
 Those counts have no per-item pass or fail, so neither the headroom cap nor
@@ -373,10 +376,12 @@ def _decide_paired(
 def _uncertified_headroom(
     decision: dict[str, Any], parameters: dict[str, Any], headroom: int
 ) -> dict[str, Any]:
-    """A short headroom that misses the lower bound stays insufficient.
+    """A short headroom stays insufficient unless the whole interval is below the bar.
 
-    It is not a rejection: nothing deploys, the failure stop is unchanged, and
-    the proposal is not written to the rejection ledger.
+    When the upper bound is still at or above ``minimum_effect``, a miss is not
+    a rejection: nothing deploys, the failure stop is unchanged, and the
+    proposal is not written to the rejection ledger. An upper bound below
+    ``minimum_effect`` is a rejection.
     """
     if (
         parameters.get("decisive_floor") != "headroom"
@@ -387,6 +392,13 @@ def _uncertified_headroom(
     if ceiling <= 0:
         ceiling = minimum_decisive_floor(parameters["confidence"])
     if headroom <= 0 or headroom >= ceiling:
+        return decision
+    upper = decision.get("upper")
+    if (
+        not isinstance(upper, bool)
+        and isinstance(upper, (int, float))
+        and upper < parameters["minimum_effect"]
+    ):
         return decision
     return {
         **decision,
@@ -1043,7 +1055,7 @@ def rejection_proposal_key(proposal: Any) -> str:
 
 def rejection_summary(proposal: Any) -> str:
     text = canonical(proposal)
-    cleaned = "".join(char for char in text if 0x20 <= ord(char) != 0x7F)
+    cleaned = "".join(char for char in text if ord(char) >= 0x20 and ord(char) != 0x7F)
     chars = list(cleaned)
     if len(chars) <= REJECTION_SUMMARY_LIMIT:
         return cleaned
@@ -1160,7 +1172,10 @@ def _load_rejected_edit(value: Any, index: int) -> dict[str, Any]:
         "decisive": _optional_count(value.get("decisive"), index, "decisive"),
         "required": _optional_count(value.get("required"), index, "required"),
         "regressions": _optional_count(value.get("regressions"), index, "regressions"),
-        "item_count": _required_count(value.get("item_count"), index),
+        "item_count": _required_count(
+            value["item_count"] if "item_count" in value else value.get("itemCount"),
+            index,
+        ),
     }
 
 
