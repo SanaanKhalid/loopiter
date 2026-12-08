@@ -8,17 +8,25 @@ import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import {
   decideAcceptance,
+  headroomDecisiveRequirement,
+  ledgerBlocks,
+  loadRejectionLedger,
   minimumDecisiveFloor,
   mulberry32,
+  rejectionEdit,
+  rejectionProposalKey,
+  rememberRejection,
+  REJECTION_LEDGER_LIMIT,
   type GateItem,
   type GateParameters,
+  type RejectedEdit,
 } from "../src/acceptance-gate.js";
 import { compare } from "../src/improvement-evidence.js";
 import {
   explainDecisionText,
   formatExplanation,
 } from "../src/decision-explain.js";
-import type { AutonomyPolicy, Comparison } from "../src/improvement-contracts.js";
+import type { AutonomyPolicy, Comparison, DatasetRow } from "../src/improvement-contracts.js";
 import {
   appendRound,
   emptySeedLog,
@@ -593,6 +601,264 @@ test("fewer decisive items than the floor are insufficient, and one more can acc
   assert.equal(unguarded.outcome, "accepted");
   assert.equal(unguarded.required, null);
   assert.equal(unguarded.decisive, 4);
+});
+
+const headroomRule: GateParameters = {
+  ...rule,
+  minimumDecisive: 5,
+  decisiveFloor: "headroom",
+  solvedScore: 1,
+  maxRegressions: 1,
+};
+
+test("an obvious gain on 60 items is accepted and a noisy 15-versus-16 split is rejected", () => {
+  assert.equal(headroomDecisiveRequirement(5, 12, 60), 5);
+  assert.equal(headroomDecisiveRequirement(5, 4, 60), 4);
+  assert.equal(headroomDecisiveRequirement(5, 0, 60), 5);
+  const obvious = decideAcceptance({
+    items: pairs([...repeated(12, [0, 1]), ...repeated(48, [1, 1])]),
+    parameters: headroomRule,
+  });
+  assert.equal(obvious.accept, true);
+  assert.equal(obvious.reason, "accepted");
+  assert.equal(obvious.itemCount, 60);
+  assert.equal(obvious.decisive, 12);
+  assert.equal(obvious.required, 5);
+  assert.equal(obvious.headroom, 12);
+  assert.equal(obvious.regressions, 0);
+  assert.ok((obvious.lower ?? 0) > 0);
+  const capped = decideAcceptance({
+    items: pairs([...repeated(4, [0, 1]), ...repeated(56, [1, 1])]),
+    parameters: headroomRule,
+  });
+  assert.equal(capped.accept, true);
+  assert.equal(capped.outcome, "accepted");
+  assert.equal(capped.required, 4);
+  assert.equal(capped.headroom, 4);
+  assert.ok((capped.lower ?? 0) > 0);
+  const absolute = decideAcceptance({
+    items: pairs([...repeated(4, [0, 1]), ...repeated(56, [1, 1])]),
+    parameters: { ...rule, minimumDecisive: 5 },
+  });
+  assert.equal(absolute.outcome, "insufficient");
+  assert.equal(absolute.required, 5);
+  const noisy = decideAcceptance({
+    items: pairs([...repeated(16, [0, 1]), ...repeated(15, [1, 0])]),
+    parameters: { ...headroomRule, maxRegressions: 15 },
+  });
+  assert.equal(noisy.accept, false);
+  assert.equal(noisy.reason, "below_minimum_effect");
+  assert.equal(noisy.regressions, 15);
+  assert.ok((noisy.lower ?? 1) <= 0);
+});
+
+test("small headroom stays uncertified unless the lower bound clears", () => {
+  const oneOfThree = decideAcceptance({
+    items: pairs([...repeated(1, [0, 1]), ...repeated(2, [0, 0]), ...repeated(15, [1, 1])]),
+    parameters: headroomRule,
+  });
+  assert.equal(oneOfThree.itemCount, 18);
+  assert.equal(oneOfThree.headroom, 3);
+  assert.equal(oneOfThree.decisive, 1);
+  assert.equal(oneOfThree.required, 3);
+  assert.equal(oneOfThree.outcome, "insufficient");
+  assert.equal(oneOfThree.accept, false);
+  assert.equal(oneOfThree.lower, null);
+
+  const solved = decideAcceptance({
+    items: pairs(repeated(18, [1, 1])),
+    parameters: headroomRule,
+  });
+  assert.equal(solved.headroom, 0);
+  assert.equal(solved.required, 5);
+  assert.equal(solved.outcome, "insufficient");
+
+  for (const fixes of [1, 2]) {
+    const thin = decideAcceptance({
+      items: pairs([...repeated(fixes, [0, 1]), ...repeated(18 - fixes, [1, 1])]),
+      parameters: headroomRule,
+    });
+    assert.equal(thin.headroom, fixes);
+    assert.equal(thin.decisive, fixes);
+    assert.equal(thin.required, fixes);
+    assert.equal(thin.outcome, "insufficient");
+    assert.equal(thin.reason, "insufficient_decisive");
+    assert.equal(thin.lower, null);
+  }
+
+  const certified = decideAcceptance({
+    items: pairs([...repeated(3, [0, 1]), ...repeated(15, [1, 1])]),
+    parameters: headroomRule,
+  });
+  assert.equal(certified.itemCount, 18);
+  assert.equal(certified.headroom, 3);
+  assert.equal(certified.outcome, "accepted");
+  assert.ok((certified.lower ?? 0) > 0);
+});
+
+test("the regression guard rejects extra broken passes when the lower bound is positive", () => {
+  const decision = decideAcceptance({
+    items: pairs([...repeated(20, [0, 1]), ...repeated(2, [1, 0]), ...repeated(38, [1, 1])]),
+    parameters: headroomRule,
+  });
+  assert.equal(decision.accept, false);
+  assert.equal(decision.outcome, "rejected");
+  assert.equal(decision.reason, "regression_guard");
+  assert.equal(decision.regressions, 2);
+  assert.equal(decision.regressionLimit, 1);
+  assert.equal(decision.itemCount, 60);
+  assert.ok((decision.lower ?? 0) > 0);
+  const allowed = decideAcceptance({
+    items: pairs([...repeated(20, [0, 1]), ...repeated(1, [1, 0]), ...repeated(39, [1, 1])]),
+    parameters: headroomRule,
+  });
+  assert.equal(allowed.regressions, 1);
+  assert.equal(allowed.accept, true);
+  assert.ok((allowed.lower ?? 0) > 0);
+});
+
+test("compare maps solved score from the range, including minimize", () => {
+  const policy = headroomPolicy("minimize");
+  const gain = [
+    ...Array.from({ length: 12 }, (_, index) => ({ id: `down-${index}`, baseline: 1, candidate: 0 })),
+    ...Array.from({ length: 48 }, (_, index) => ({ id: `solved-${index}`, baseline: 0, candidate: 0 })),
+  ];
+  const gained = compare(reportOf(gain), gain.map((row) => ({ id: row.id })) as DatasetRow[], policy, false);
+  assert.equal(gained.passed, true);
+  assert.equal(gained.outcome, "accepted");
+  assert.equal(gained.headroom, 12);
+  assert.equal(gained.regressions, 0);
+  assert.ok((gained.lower ?? 0) > 0);
+  const mixed = [
+    ...Array.from({ length: 20 }, (_, index) => ({ id: `down-${index}`, baseline: 1, candidate: 0 })),
+    ...Array.from({ length: 2 }, (_, index) => ({ id: `up-${index}`, baseline: 0, candidate: 1 })),
+    ...Array.from({ length: 38 }, (_, index) => ({ id: `solved-${index}`, baseline: 0, candidate: 0 })),
+  ];
+  const regressed = compare(
+    reportOf(mixed),
+    mixed.map((row) => ({ id: row.id })) as DatasetRow[],
+    policy,
+    false,
+  );
+  assert.equal(regressed.outcome, "rejected");
+  assert.equal(regressed.reason, "regression_guard");
+  assert.equal(regressed.regressions, 2);
+  assert.equal(regressed.headroom, 20);
+});
+
+function headroomPolicy(direction: "maximize" | "minimize"): AutonomyPolicy {
+  return {
+    version: "headroom-test",
+    target: { kind: "prompt", key: "headroom" },
+    changeSchema: { type: "object" },
+    objective: {
+      metric: "accuracy",
+      direction,
+      minimumImprovement: 0,
+      range: [0, 1],
+      alpha: 0.05,
+      acceptance: "confidence",
+      minimumEffect: 0,
+      confidence: 0.9,
+      bootstrapSamples: 500,
+      bootstrapSeed: 17,
+      minimumValidationDecisive: 5,
+      decisiveFloor: "headroom",
+      maxRegressions: 1,
+    },
+    guardrails: [],
+    trustedSources: ["verified-human"],
+    minimumNewUnits: 1,
+    minimumValidationUnits: 1,
+    minimumAuditUnits: 1,
+    outcomeMaturityMs: 0,
+    maximumRows: 1000,
+    daily: { modelRequests: 1, tokens: 1, deployments: 1 },
+    callbackReservation: { modelRequests: 1, tokens: 1 },
+    cooldownMs: 0,
+    rollout: { mode: "immediate" },
+    observation: {
+      minimumDurationMs: 0,
+      timeoutMs: 1,
+      minimumUnits: 1,
+      guardrails: [],
+      onTimeout: "rollback",
+      onFailure: "rollback",
+    },
+    onInsufficientEvidence: "wait",
+    onUncertainDeployment: "reconcile",
+  };
+}
+
+test("the rejection ledger keeps a refused edit and blocks that proposal", () => {
+  const proposal = { bullets: "try the other order" };
+  const proposalKey = "32599281f27efdda33964d5bd0afddc5c66c59df826c0b51569dd1d3fc4d5e3d";
+  assert.equal(rejectionProposalKey(proposal), proposalKey);
+  const hidden = rejectionEdit({
+    proposal,
+    reason: "regression_guard",
+    effect: 0.2,
+    lower: 0.1,
+    upper: 0.3,
+    decisive: 12,
+    required: 5,
+    regressions: 2,
+    itemCount: 60,
+  });
+  assert.equal(hidden.proposal, proposalKey);
+  assert.equal(hidden.summary, "");
+  const edit = rejectionEdit({
+    proposal,
+    includeSummary: true,
+    reason: "regression_guard",
+    effect: 0.2,
+    lower: 0.1,
+    upper: 0.3,
+    decisive: 12,
+    required: 5,
+    regressions: 2,
+    itemCount: 60,
+  });
+  assert.equal(edit.proposal, proposalKey);
+  assert.match(edit.summary, /try the other order/);
+  let ledger = rememberRejection({ entries: [] }, edit);
+  assert.equal(ledgerBlocks(ledger, edit.proposal), true);
+  assert.equal(ledgerBlocks(ledger, rejectionProposalKey({ bullets: "other" })), false);
+  const updated = rejectionEdit({
+    proposal,
+    includeSummary: true,
+    reason: "below_minimum_effect",
+    effect: 0.01,
+    lower: -0.02,
+    upper: 0.04,
+    decisive: 31,
+    required: 5,
+    regressions: 15,
+    itemCount: 31,
+  });
+  ledger = rememberRejection(ledger, updated);
+  assert.equal(ledger.entries.length, 1);
+  assert.equal(ledger.entries[0]!.reason, "below_minimum_effect");
+  assert.deepEqual(loadRejectionLedger(JSON.parse(JSON.stringify(ledger))), ledger);
+  assert.throws(() => loadRejectionLedger({ entries: [{ proposal: "nope" }] }), /proposal key/);
+  const many: RejectedEdit[] = Array.from({ length: REJECTION_LEDGER_LIMIT + 3 }, (_, index) =>
+    rejectionEdit({
+      proposal: { id: index },
+      reason: "below_minimum_effect",
+      effect: 0,
+      lower: 0,
+      upper: 0,
+      decisive: 10,
+      required: 5,
+      regressions: null,
+      itemCount: 60,
+    }),
+  );
+  let full = rememberRejection({ entries: [] }, many[0]!);
+  for (const row of many.slice(1)) full = rememberRejection(full, row);
+  assert.equal(full.entries.length, REJECTION_LEDGER_LIMIT);
+  assert.equal(ledgerBlocks(full, many[0]!.proposal), false);
+  assert.equal(ledgerBlocks(full, many.at(-1)!.proposal), true);
 });
 
 test("the python gate matches a node decision", () => {

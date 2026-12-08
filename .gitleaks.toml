@@ -5,10 +5,11 @@ useDefault = true
 
 # Narrow allowlist for known non-secret identifiers.
 [[allowlists]]
-description = "narrow allowlist for known non-secret identifiers"
+description = "narrow allowlist for known non-secret identifiers, including the SHA-256 of the synthetic proposal used by the acceptance-gate tests"
 regexTarget = "line"
 regexes = [
   '''^\s*"decisionKey":\s*"[0-9a-f]{64}",?\s*$''',
+  '''32599281f27efdda33964d5bd0afddc5c66c59df826c0b51569dd1d3fc4d5e3d''',
 ]
 
 [[allowlists]]

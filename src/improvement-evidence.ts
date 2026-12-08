@@ -180,6 +180,8 @@ export function validatePolicy(p: AutonomyPolicy): void {
     "minimumItems",
     "minimumValidationDecisive",
     "minimumAuditDecisive",
+    "decisiveFloor",
+    "maxRegressions",
     "noiseFloor",
     "retention",
   ]);
@@ -222,6 +224,18 @@ export function validatePolicy(p: AutonomyPolicy): void {
     integer(p.objective.minimumValidationDecisive, "minimumValidationDecisive");
   if (p.objective.minimumAuditDecisive !== undefined)
     integer(p.objective.minimumAuditDecisive, "minimumAuditDecisive");
+  if (p.objective.decisiveFloor !== undefined)
+    enumeration(p.objective.decisiveFloor, ["sign_test", "headroom"], "decisiveFloor");
+  if (p.objective.maxRegressions !== undefined)
+    integer(p.objective.maxRegressions, "maxRegressions", 0);
+  if (
+    p.objective.acceptance !== "confidence" &&
+    (p.objective.decisiveFloor !== undefined || p.objective.maxRegressions !== undefined)
+  )
+    fail(
+      "invalid_policy",
+      "The headroom floor and the regression guard require confidence acceptance.",
+    );
   if (
     p.objective.acceptance !== "confidence" &&
     (p.objective.minimumValidationDecisive !== undefined ||
@@ -641,6 +655,16 @@ export function compare(
               ? { minimumItems: p.objective.minimumItems }
               : {}),
             minimumDecisive: confidenceDecisiveMinimum(p.objective, audit),
+            ...(p.objective.decisiveFloor !== undefined
+              ? { decisiveFloor: p.objective.decisiveFloor }
+              : {}),
+            ...((p.objective.decisiveFloor === "headroom" ||
+              p.objective.maxRegressions !== undefined)
+              ? { solvedScore: p.objective.direction === "minimize" ? lo : hi }
+              : {}),
+            ...(p.objective.maxRegressions !== undefined
+              ? { maxRegressions: p.objective.maxRegressions }
+              : {}),
           }),
         )
       : undefined;
@@ -677,15 +701,24 @@ export function compare(
     passesGates(result.metrics, p.guardrails) &&
     marginPassed;
   const reportedLower = confidence ? confidence.lower : Number.isFinite(lower) ? lower : null;
-  return {
-    passed,
-    outcome: confidence
-      ? marginBlocked
-        ? "rejected"
-        : confidence.outcome
+  const outcome = confidence
+    ? marginBlocked
+      ? "rejected"
+      : confidence.outcome
+    : passed
+      ? "accepted"
+      : "rejected";
+  const reason = marginBlocked
+    ? "below_minimum_improvement"
+    : confidence
+      ? confidence.reason
       : passed
         ? "accepted"
-        : "rejected",
+        : "rejected";
+  return {
+    passed,
+    outcome,
+    reason,
     margin,
     marginBlocked,
     baseline: n ? a / n : 0,
@@ -696,6 +729,9 @@ export function compare(
     sampleCount: n,
     decisive: confidence ? confidence.decisive : null,
     required: confidence ? confidence.required : null,
+    regressions: confidence ? confidence.regressions : null,
+    regressionLimit: confidence ? confidence.regressionLimit : null,
+    headroom: confidence ? confidence.headroom : null,
     noiseFloor: confidence
       ? confidence.noiseFloor
       : { value: null, method: "not_measured" as const, items: null, calls: null },

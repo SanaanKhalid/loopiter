@@ -8,8 +8,15 @@ before resampling, so the bound does not depend on input order.
 ``minimum_items`` defaults to 0. A percentile interval on one or two items can
 accept a one-sided difference. ``minimum_decisive`` counts items whose scores
 differ. Below that count the outcome is ``insufficient`` and the interval is
-not used. 0 leaves that guard off. Aggregate counts, used only when no paired
-items are supplied, use a Newcombe interval built from Wilson bounds.
+not used. 0 leaves that guard off. ``decisive_floor`` of ``headroom`` caps that
+count at the items the incumbent has not already solved, which cannot exceed
+the set size. The sign-test count stays the ceiling, and it stays in force when
+nothing is left to gain. The lower bound is not relaxed. ``max_regressions``
+rejects a candidate that makes more solved items worse than that count.
+Omitted, the regression guard is off. Aggregate counts, used only when no
+paired items are supplied, use a Newcombe interval built from Wilson bounds.
+Those counts have no per-item pass or fail, so neither the headroom cap nor
+the regression guard runs.
 An optional ``incumbent_repeat`` (``incumbentRepeat`` is also accepted) on every
 item measures run-to-run jitter.
 The same bootstrap, seed, and id order produce an upper bound on the absolute
@@ -21,7 +28,10 @@ The stream matches the Node gate.
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
+
+from ._validation import canonical, fingerprint
 
 MAX_BOOTSTRAP_SAMPLES = 100_000
 
@@ -67,7 +77,54 @@ def gate_parameters(partial: dict[str, Any] | None = None) -> dict[str, Any]:
                 values[key] = partial[key]
         if partial.get("minimum_decisive") is not None:
             values["minimum_decisive"] = partial["minimum_decisive"]
+        for key in ("decisive_floor", "solved_score", "max_regressions"):
+            if key in partial and partial[key] is not None:
+                values[key] = partial[key]
     return values
+
+
+_NO_PAIR = {"regressions": None, "regression_limit": None, "headroom": None}
+
+
+def headroom_decisive_requirement(sign_test_floor: int, headroom: int, item_count: int) -> int:
+    """Decisive items required when the floor is capped by incumbent headroom.
+
+    ``sign_test_floor`` is the unanimous sign-test count. A non-regressing edit
+    can change at most ``headroom`` items, and headroom cannot exceed
+    ``item_count``. The requirement is the smaller of those when headroom is
+    positive. Headroom 0 keeps the sign-test count. The bootstrap lower bound
+    is unchanged.
+    """
+    if type(sign_test_floor) is not int or sign_test_floor < 1:
+        raise ValueError("Sign-test floor must be a positive integer.")
+    if type(headroom) is not int or headroom < 0:
+        raise ValueError("Headroom must be a non-negative integer.")
+    if type(item_count) is not int or item_count < 0:
+        raise ValueError("Item count must be a non-negative integer.")
+    if headroom == 0:
+        return sign_test_floor
+    return min(sign_test_floor, headroom, item_count)
+
+
+def incumbent_headroom(items: list[dict[str, Any]], direction: str, solved_score: float) -> int:
+    """Items the incumbent has not already solved."""
+    if isinstance(solved_score, bool) or not isinstance(solved_score, (int, float)):
+        raise ValueError("solved_score must be finite.")
+    if not math.isfinite(solved_score):
+        raise ValueError("solved_score must be finite.")
+    count = 0
+    for item in items:
+        score = item["incumbent"]
+        if (
+            isinstance(score, bool)
+            or not isinstance(score, (int, float))
+            or not math.isfinite(score)
+        ):
+            raise ValueError("Paired scores must be finite.")
+        unsolved = score > solved_score if direction == "minimize" else score < solved_score
+        if unsolved:
+            count += 1
+    return count
 
 
 def decide_acceptance(
@@ -82,7 +139,7 @@ def decide_acceptance(
     rows = items or []
     # Paired items take precedence. Unpaired counts are used only when items is empty.
     if rows:
-        return _decide_paired(rows, sign, rule)
+        return _decide_paired(rows, sign, direction, rule)
     if unpaired:
         return _decide_unpaired(unpaired, sign, rule)
     return {
@@ -96,6 +153,7 @@ def decide_acceptance(
         "item_count": 0,
         "decisive": None,
         "required": None,
+        **_NO_PAIR,
         **_noise_fields(_absent_noise(rule["minimum_effect"])),
     }
 
@@ -223,20 +281,75 @@ def observed_noise_floor(items: list[dict[str, Any]], parameters: dict[str, Any]
 
 
 def _decide_paired(
-    items: list[dict[str, Any]], sign: int, parameters: dict[str, Any]
+    items: list[dict[str, Any]], sign: int, direction: str, parameters: dict[str, Any]
 ) -> dict[str, Any]:
     ordered = _ordered_pairs(items)
     noise = _noise_from_repeats(ordered, parameters)
+    headroom_mode = parameters.get("decisive_floor") == "headroom"
+    guard_on = parameters.get("max_regressions") is not None
+    solved = parameters.get("solved_score")
+    if (headroom_mode or guard_on) and (
+        isinstance(solved, bool)
+        or not isinstance(solved, (int, float))
+        or not math.isfinite(solved)
+    ):
+        raise ValueError(
+            "solved_score is required for the headroom floor and the regression guard."
+        )
     diffs = []
     decisive = 0
+    regressions = 0
+    headroom = 0
     for item in ordered:
         if item["candidate"] != item["incumbent"]:
             decisive += 1
-        diffs.append(sign * (item["candidate"] - item["incumbent"]))
-    required = _decisive_requirement(parameters)
+        directed = sign * (item["candidate"] - item["incumbent"])
+        diffs.append(directed)
+        if solved is None:
+            continue
+        unsolved = (
+            item["incumbent"] > solved if direction == "minimize" else item["incumbent"] < solved
+        )
+        if unsolved:
+            headroom += 1
+        passed = (
+            item["incumbent"] <= solved if direction == "minimize" else item["incumbent"] >= solved
+        )
+        if passed and directed < 0:
+            regressions += 1
+    required = _required_decisive(parameters, headroom, len(ordered))
+    stats = {
+        "regressions": regressions if guard_on else None,
+        "regression_limit": parameters.get("max_regressions") if guard_on else None,
+        "headroom": headroom if headroom_mode else None,
+    }
+    # A candidate that breaks too many solved items is a rejection even when
+    # the decisive count would otherwise wait for more evidence.
+    if guard_on and regressions > parameters["max_regressions"]:
+        interval = bootstrap_mean_interval(diffs, parameters)
+        return {
+            "accept": False,
+            "outcome": "rejected",
+            "reason": "regression_guard",
+            "lower": interval["lower"],
+            "upper": interval["upper"],
+            "effect": interval["effect"],
+            "method": "paired-bootstrap",
+            "item_count": len(diffs),
+            "decisive": decisive,
+            "required": required,
+            **stats,
+            **_noise_fields(noise),
+        }
     if required is not None and decisive < required:
         return _insufficient(
-            sum(diffs) / len(diffs), len(diffs), decisive, required, "paired-bootstrap", noise
+            sum(diffs) / len(diffs),
+            len(diffs),
+            decisive,
+            required,
+            "paired-bootstrap",
+            noise,
+            stats,
         )
     if parameters["minimum_items"] > 0 and len(diffs) < parameters["minimum_items"]:
         return _blocked(
@@ -247,9 +360,51 @@ def _decide_paired(
             required,
             "paired-bootstrap",
             noise,
+            stats,
         )
     interval = bootstrap_mean_interval(diffs, parameters)
-    return _finish(interval, len(diffs), decisive, required, "paired-bootstrap", noise)
+    return _uncertified_headroom(
+        _finish(interval, len(diffs), decisive, required, "paired-bootstrap", noise, stats),
+        parameters,
+        headroom,
+    )
+
+
+def _uncertified_headroom(
+    decision: dict[str, Any], parameters: dict[str, Any], headroom: int
+) -> dict[str, Any]:
+    """A short headroom that misses the lower bound stays insufficient.
+
+    It is not a rejection: nothing deploys, the failure stop is unchanged, and
+    the proposal is not written to the rejection ledger.
+    """
+    if (
+        parameters.get("decisive_floor") != "headroom"
+        or decision["reason"] != "below_minimum_effect"
+    ):
+        return decision
+    ceiling = parameters.get("minimum_decisive") or 0
+    if ceiling <= 0:
+        ceiling = minimum_decisive_floor(parameters["confidence"])
+    if headroom <= 0 or headroom >= ceiling:
+        return decision
+    return {
+        **decision,
+        "accept": False,
+        "outcome": "insufficient",
+        "reason": "insufficient_decisive",
+        "lower": None,
+        "upper": None,
+    }
+
+
+def _required_decisive(parameters: dict[str, Any], headroom: int, item_count: int) -> int | None:
+    if parameters.get("decisive_floor") == "headroom":
+        ceiling = parameters.get("minimum_decisive") or 0
+        if ceiling <= 0:
+            ceiling = minimum_decisive_floor(parameters["confidence"])
+        return headroom_decisive_requirement(ceiling, headroom, item_count)
+    return _decisive_requirement(parameters)
 
 
 def _decide_unpaired(
@@ -264,7 +419,9 @@ def _decide_unpaired(
     # Unpaired counts have no per-item scores, so the decisive-item guard does not run.
     noise = _absent_noise(parameters["minimum_effect"])
     if parameters["minimum_items"] > 0 and item_count < parameters["minimum_items"]:
-        return _blocked("minimum_items", effect, item_count, None, None, "newcombe-wilson", noise)
+        return _blocked(
+            "minimum_items", effect, item_count, None, None, "newcombe-wilson", noise, _NO_PAIR
+        )
     interval = newcombe_interval(counts, parameters["confidence"])
     directed = (
         interval
@@ -275,7 +432,7 @@ def _decide_unpaired(
             "upper": -interval["lower"],
         }
     )
-    return _finish(directed, item_count, None, None, "newcombe-wilson", noise)
+    return _finish(directed, item_count, None, None, "newcombe-wilson", noise, _NO_PAIR)
 
 
 def _decisive_requirement(parameters: dict[str, Any]) -> int | None:
@@ -290,6 +447,7 @@ def _finish(
     required: int | None,
     method: str,
     noise: dict[str, Any],
+    stats: dict[str, Any],
 ) -> dict[str, Any]:
     accept = interval["lower"] > noise["bar"]
     return {
@@ -303,6 +461,7 @@ def _finish(
         "item_count": item_count,
         "decisive": decisive,
         "required": required,
+        **stats,
         **_noise_fields(noise),
     }
 
@@ -315,6 +474,7 @@ def _blocked(
     required: int | None,
     method: str,
     noise: dict[str, Any],
+    stats: dict[str, Any],
 ) -> dict[str, Any]:
     return {
         "accept": False,
@@ -327,6 +487,7 @@ def _blocked(
         "item_count": item_count,
         "decisive": decisive,
         "required": required,
+        **stats,
         **_noise_fields(noise),
     }
 
@@ -338,6 +499,7 @@ def _insufficient(
     required: int,
     method: str,
     noise: dict[str, Any],
+    stats: dict[str, Any],
 ) -> dict[str, Any]:
     return {
         "accept": False,
@@ -350,6 +512,7 @@ def _insufficient(
         "item_count": item_count,
         "decisive": decisive,
         "required": required,
+        **stats,
         **_noise_fields(noise),
     }
 
@@ -449,6 +612,23 @@ def _validate_parameters(parameters: dict[str, Any]) -> None:
     decisive = parameters.get("minimum_decisive", 0)
     if type(decisive) is not int or decisive < 0:
         raise ValueError("minimum_decisive must be a non-negative integer.")
+    floor = parameters.get("decisive_floor", "sign_test")
+    if floor not in ("sign_test", "headroom"):
+        raise ValueError("decisive_floor must be sign_test or headroom.")
+    solved = parameters.get("solved_score")
+    if solved is not None and (
+        isinstance(solved, bool)
+        or not isinstance(solved, (int, float))
+        or not math.isfinite(solved)
+    ):
+        raise ValueError("solved_score must be finite.")
+    limit = parameters.get("max_regressions")
+    if limit is not None and (type(limit) is not int or limit < 0):
+        raise ValueError("max_regressions must be a non-negative integer.")
+    if (floor == "headroom" or limit is not None) and solved is None:
+        raise ValueError(
+            "solved_score is required for the headroom floor and the regression guard."
+        )
 
 
 def _validate_counts(counts: dict[str, int]) -> None:
@@ -831,3 +1011,176 @@ def _ordered_scores(items: list[dict[str, Any]], label: str) -> list[dict[str, A
             raise ValueError(f"Retention {label} scores must be finite.")
         cleaned.append({"id": item_id, "score": score})
     return cleaned
+
+
+# How many rejected edits a ledger keeps. Older ones drop off the front.
+REJECTION_LEDGER_LIMIT = 20
+
+# Code points kept from a proposal so the ledger can show what was refused.
+REJECTION_SUMMARY_LIMIT = 240
+
+_REJECTION_REASONS = {
+    "below_minimum_effect",
+    "minimum_items",
+    "empty_sample",
+    "regression_guard",
+    "below_minimum_improvement",
+}
+
+
+def is_rejection_reason(reason: str) -> bool:
+    return reason in _REJECTION_REASONS
+
+
+def empty_rejection_ledger() -> dict[str, Any]:
+    return {"entries": []}
+
+
+def rejection_proposal_key(proposal: Any) -> str:
+    """Identity of a proposal. The same canonical JSON hashes the same in both SDKs."""
+    return fingerprint(proposal)
+
+
+def rejection_summary(proposal: Any) -> str:
+    text = canonical(proposal)
+    cleaned = "".join(char for char in text if 0x20 <= ord(char) != 0x7F)
+    chars = list(cleaned)
+    if len(chars) <= REJECTION_SUMMARY_LIMIT:
+        return cleaned
+    return "".join(chars[:REJECTION_SUMMARY_LIMIT])
+
+
+def rejection_edit(
+    proposal: Any,
+    reason: str,
+    effect: float,
+    lower: float | None,
+    upper: float | None,
+    decisive: int | None,
+    required: int | None,
+    regressions: int | None,
+    item_count: int,
+    *,
+    include_summary: bool = False,
+    proposal_key: str | None = None,
+) -> dict[str, Any]:
+    """Build one ledger entry.
+
+    ``summary`` is empty unless ``include_summary`` is true. An excerpt is the
+    canonical proposal with ASCII control characters removed, cut to
+    ``REJECTION_SUMMARY_LIMIT`` code points. It is not redaction.
+    ``proposal_key`` must be the same digest the skip check uses.
+    """
+    if not is_rejection_reason(reason):
+        raise ValueError("Rejection reason is not recordable.")
+    if (
+        isinstance(effect, bool)
+        or not isinstance(effect, (int, float))
+        or not math.isfinite(effect)
+    ):
+        raise ValueError("Rejection effect must be finite.")
+    _finite_or_none(lower, "Rejection lower bound must be finite.")
+    _finite_or_none(upper, "Rejection upper bound must be finite.")
+    key = proposal_key if proposal_key is not None else rejection_proposal_key(proposal)
+    if not isinstance(key, str) or re.fullmatch(r"[0-9a-f]{64}", key) is None:
+        raise ValueError("Rejection proposal key must be a SHA-256 hex digest.")
+    return {
+        "proposal": key,
+        "summary": rejection_summary(proposal) if include_summary and proposal is not None else "",
+        "reason": reason,
+        "effect": effect,
+        "lower": lower,
+        "upper": upper,
+        "decisive": decisive,
+        "required": required,
+        "regressions": regressions,
+        "item_count": item_count,
+    }
+
+
+def ledger_blocks(ledger: dict[str, Any], proposal_key: str) -> bool:
+    """True when this proposal key was already refused."""
+    return any(entry["proposal"] == proposal_key for entry in ledger["entries"])
+
+
+def remember_rejection(ledger: dict[str, Any], edit: dict[str, Any]) -> dict[str, Any]:
+    """Append a rejection. The same proposal key replaces its earlier entry.
+
+    The list keeps the newest ``REJECTION_LEDGER_LIMIT`` entries.
+    """
+    kept = [entry for entry in ledger["entries"] if entry["proposal"] != edit["proposal"]]
+    return {"entries": [*kept, edit][-REJECTION_LEDGER_LIMIT:]}
+
+
+def load_rejection_ledger(value: Any) -> dict[str, Any]:
+    """Read a stored ledger. Invalid entries throw instead of being kept."""
+    if value is None:
+        return empty_rejection_ledger()
+    if type(value) is not dict:
+        raise ValueError("Rejection ledger must be an object.")
+    entries = value.get("entries")
+    if type(entries) is not list:
+        raise ValueError("Rejection ledger entries must be a list.")
+    return {"entries": [_load_rejected_edit(entry, index) for index, entry in enumerate(entries)]}
+
+
+def _finite_or_none(value: Any, message: str) -> None:
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(message)
+
+
+def _load_rejected_edit(value: Any, index: int) -> dict[str, Any]:
+    if type(value) is not dict:
+        raise ValueError(f"Rejection ledger entry {index} must be an object.")
+    proposal = value.get("proposal")
+    if type(proposal) is not str or re.fullmatch(r"[0-9a-f]{64}", proposal) is None:
+        raise ValueError(f"Rejection ledger entry {index} has an invalid proposal key.")
+    summary = value.get("summary")
+    if type(summary) is not str or len(list(summary)) > REJECTION_SUMMARY_LIMIT:
+        raise ValueError(f"Rejection ledger entry {index} has an invalid summary.")
+    reason = value.get("reason")
+    if type(reason) is not str or not is_rejection_reason(reason):
+        raise ValueError(f"Rejection ledger entry {index} has an unknown reason.")
+    effect = value.get("effect")
+    if (
+        isinstance(effect, bool)
+        or not isinstance(effect, (int, float))
+        or not math.isfinite(effect)
+    ):
+        raise ValueError(f"Rejection ledger entry {index} has a non-finite effect.")
+    return {
+        "proposal": proposal,
+        "summary": summary,
+        "reason": reason,
+        "effect": effect,
+        "lower": _optional_finite(value.get("lower"), index, "lower"),
+        "upper": _optional_finite(value.get("upper"), index, "upper"),
+        "decisive": _optional_count(value.get("decisive"), index, "decisive"),
+        "required": _optional_count(value.get("required"), index, "required"),
+        "regressions": _optional_count(value.get("regressions"), index, "regressions"),
+        "item_count": _required_count(value.get("item_count"), index),
+    }
+
+
+def _optional_finite(value: Any, index: int, name: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"Rejection ledger entry {index} has a non-finite {name}.")
+    return value
+
+
+def _optional_count(value: Any, index: int, name: str) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int or value < 0:
+        raise ValueError(f"Rejection ledger entry {index} has an invalid {name}.")
+    return value
+
+
+def _required_count(value: Any, index: int) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"Rejection ledger entry {index} has an invalid item count.")
+    return value

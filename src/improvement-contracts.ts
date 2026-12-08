@@ -1,4 +1,4 @@
-import type { RetentionDecision } from "./acceptance-gate.js";
+import type { RejectedEdit, RejectionLedger, RetentionDecision } from "./acceptance-gate.js";
 import type {
   ArtifactBaseline,
   CandidateTarget,
@@ -72,6 +72,19 @@ export interface AutonomyPolicy {
     minimumValidationDecisive?: number;
     /** Decisive items required on an audit check. Same default as validation. */
     minimumAuditDecisive?: number;
+    /**
+     * `sign_test` uses the decisive minimum as a flat count.
+     * `headroom` caps it at the items the incumbent has not solved, which
+     * cannot exceed the split size. The sign-test count stays the ceiling.
+     * Omitted means `sign_test`. Only valid with confidence acceptance.
+     */
+    decisiveFloor?: "sign_test" | "headroom";
+    /**
+     * Reject a candidate that makes more than this many solved items worse.
+     * Solved is the far end of `range` in the objective direction.
+     * Omitted leaves the guard off. Only valid with confidence acceptance.
+     */
+    maxRegressions?: number;
     /**
      * Re-score the incumbent on the named splits and raise the bar to the
      * observed run-to-run noise. Omitted means the check does not run.
@@ -199,6 +212,8 @@ export interface ImprovementWorkflow {
       examples: DatasetRow[];
       ordinal: number;
       previousOutcomes: { state: string; reason: string }[];
+      /** Refused edits for this target. Skip a proposal whose key is already here. */
+      rejections?: RejectionLedger;
     },
     context: CallbackContext,
   ): Promise<JsonValue[]>;
@@ -295,6 +310,8 @@ export interface ImprovementRunData {
    * Absent when the policy omits retention. Nulls, never 0, when not measured.
    */
   retention?: RetentionDecision;
+  /** Refused edits recorded on this run. Merged into the target ledger when the run ends. */
+  rejectedEdits?: RejectedEdit[];
   /** Recorded when a confidence check waits instead of rejecting the candidate. */
   acceptance?: {
     split: "validation" | "audit";
