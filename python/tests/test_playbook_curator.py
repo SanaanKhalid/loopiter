@@ -1,0 +1,102 @@
+import json
+import unittest
+from pathlib import Path
+
+from loopiter._validation import LoopiterError
+from loopiter.playbook import (
+    CURATOR_SYSTEM_PROMPT,
+    apply_curator_text,
+    bullet_texts,
+    code_point_length,
+    curator_user_prompt,
+    fit_playbook,
+    load_playbook,
+    merge_playbook,
+    record_bullet_feedback,
+    serialize_playbook,
+)
+
+FIXTURE = json.loads(
+    (Path(__file__).resolve().parents[2] / "test" / "fixtures" / "playbook-curator.json").read_text(
+        encoding="utf-8"
+    )
+)
+
+
+def _load(spec):
+    if "loadOptions" in spec:
+        return load_playbook(spec["input"], spec["loadOptions"])
+    return load_playbook(spec["input"])
+
+
+class PlaybookCuratorTest(unittest.TestCase):
+    def test_prompt_matches_the_shared_fixture(self):
+        prompt = FIXTURE["prompt"]
+        self.assertEqual(CURATOR_SYSTEM_PROMPT, prompt["system"])
+        self.assertEqual(curator_user_prompt(prompt["playbook"], prompt["lessons"]), prompt["user"])
+
+    def test_cases(self):
+        for spec in FIXTURE["cases"]:
+            with self.subTest(spec["name"]):
+                self.run_case(spec)
+
+    def run_case(self, spec):
+        if "error" in spec:
+            with self.assertRaises(LoopiterError) as caught:
+                playbook = _load(spec)
+                if "maxRemovalFraction" in spec or "operations" in spec:
+                    merge_playbook(
+                        playbook,
+                        spec.get("operations", []),
+                        spec.get("maxRemovalFraction"),
+                    )
+            self.assertEqual(caught.exception.code, spec["error"])
+            return
+        playbook = _load(spec)
+        before = serialize_playbook(playbook)
+        if spec.get("kind") == "fit":
+            keep = spec.get("keep", 0)
+            prefix = {
+                "version": 1,
+                "nextId": playbook["nextId"],
+                "bullets": playbook["bullets"][:keep],
+            }
+            width = code_point_length(serialize_playbook(prefix))
+            fitted = fit_playbook(playbook, width)
+            self.assertEqual(bullet_texts(fitted["bullets"]), bullet_texts(prefix["bullets"]))
+            self.assertEqual(fitted["nextId"], playbook["nextId"])
+            shorter = fit_playbook(playbook, width - 1)
+            self.assertEqual(len(shorter["bullets"]), max(0, keep - 1))
+            emptied = fit_playbook(playbook, 0)
+            self.assertEqual(emptied["bullets"], [])
+            self.assertEqual(emptied["nextId"], 1)
+            self.assertEqual(serialize_playbook(playbook), before)
+            return
+        expect = spec["expect"]
+        if spec.get("kind") == "feedback":
+            recorded = record_bullet_feedback(playbook, spec.get("feedback", []))
+            self.assertEqual(recorded["ignored"], expect["ignored"])
+            self.assertEqual(recorded["playbook"]["nextId"], expect["nextId"])
+            self.assertEqual(recorded["playbook"]["bullets"], expect["bullets"])
+            self.assertEqual(serialize_playbook(playbook), before)
+            return
+        if "response" in spec:
+            merged = apply_curator_text(playbook, spec["response"], spec.get("maxRemovalFraction"))
+        else:
+            merged = merge_playbook(
+                playbook, spec.get("operations", []), spec.get("maxRemovalFraction")
+            )
+        self.assertEqual(merged["rejected"], expect["rejected"])
+        self.assertEqual(merged["rejectReason"], expect["rejectReason"])
+        self.assertEqual(merged["applied"], expect["applied"])
+        self.assertEqual(merged["removed"], expect["removed"])
+        self.assertEqual(merged["ignored"], expect["ignored"])
+        self.assertEqual(merged["playbook"]["nextId"], expect["nextId"])
+        self.assertEqual(merged["playbook"]["bullets"], expect["bullets"])
+        if "canonical" in expect:
+            self.assertEqual(serialize_playbook(merged["playbook"]), expect["canonical"])
+        self.assertEqual(serialize_playbook(playbook), before)
+
+
+if __name__ == "__main__":
+    unittest.main()

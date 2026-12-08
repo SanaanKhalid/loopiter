@@ -17,6 +17,18 @@ import {
   ImprovementController,
   InMemoryStore,
 } from "../../src/index.js";
+import {
+  CURATOR_SYSTEM_PROMPT,
+  applyCuratorText,
+  bulletTexts,
+  curatorUserPrompt,
+  fitPlaybook,
+  loadPlaybook,
+  serializePlaybook,
+  type CuratorMerge,
+  type Playbook,
+  type PlaybookBullet,
+} from "../../src/playbook.js";
 import { hash } from "../../src/utils.js";
 import {
   AUDIT_COUNT,
@@ -76,12 +88,19 @@ export type PlaybookIncumbent = "baseline" | "strong";
 
 export interface PlaybookEvidence {
   candidate: {
-    bullets: string[];
+    bullets: PlaybookBullet[];
     reflector: string;
     curator: string;
     /** Null when the candidate started empty. */
     seed: "strong" | null;
     initialBullets: string[];
+    merge: {
+      applied: number;
+      removed: number;
+      rejected: boolean;
+      rejectReason: string | null;
+      ignored: { index: number; reason: string }[];
+    };
   };
   decision: {
     state: string;
@@ -98,7 +117,7 @@ export interface PlaybookEvidence {
 export interface PlaybookGate {
   state: string;
   reason: string;
-  bullets: string[];
+  bullets: PlaybookBullet[];
   servedBaseline: boolean;
   /** When set, held-out copies this arm instead of scoring the candidate again. */
   reuseHeldOutFrom: PlaybookIncumbent | null;
@@ -107,51 +126,48 @@ export interface PlaybookGate {
   evidence: PlaybookEvidence;
 }
 
-/** One bullet per non-empty line, in order. The same list the curator stores as JSON. */
+/** One bullet per non-empty line, in order. Seeds are loaded from this list. */
 export function bulletsFromRules(text: string): string[] {
   return text.split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
 }
 
 export function parseBullets(text: string): string[] {
-  const start = text.indexOf("[");
-  const end = text.lastIndexOf("]");
-  if (start < 0 || end <= start) return [];
-  let parsed: unknown;
   try {
-    parsed = JSON.parse(text.slice(start, end + 1));
+    return bulletTexts(loadPlaybook(text).bullets);
   } catch {
     return [];
   }
-  if (!Array.isArray(parsed)) return [];
-  const bullets: string[] = [];
-  for (const item of parsed) {
-    if (typeof item !== "string") continue;
-    const trimmed = item.trim();
-    if (trimmed) bullets.push(trimmed);
-  }
-  return bullets;
+}
+
+export function encodePlaybook(playbook: Playbook): { bullets: string } {
+  return { bullets: serializePlaybook(fitPlaybook(playbook, PLAYBOOK_BULLETS_MAX)) };
 }
 
 export function encodeBullets(bullets: readonly string[]): { bullets: string } {
-  let chosen = [...bullets];
-  let encoded = JSON.stringify(chosen);
-  while ([...encoded].length > PLAYBOOK_BULLETS_MAX && chosen.length > 0) {
-    chosen = chosen.slice(0, -1);
-    encoded = JSON.stringify(chosen);
-  }
-  if ([...encoded].length > PLAYBOOK_BULLETS_MAX) encoded = "[]";
-  return { bullets: encoded };
+  return encodePlaybook(loadPlaybook([...bullets]));
 }
 
 export function decodeBullets(change: JsonValue): string[] {
-  if (!change || typeof change !== "object" || Array.isArray(change)) return [];
-  const raw = change.bullets;
-  if (typeof raw !== "string") return [];
-  return parseBullets(raw);
+  try {
+    return bulletTexts(loadPlaybook(change).bullets);
+  } catch {
+    return [];
+  }
 }
 
-export function servedIsBaseline(bullets: readonly string[]): boolean {
+export function servedIsBaseline(bullets: readonly PlaybookBullet[]): boolean {
   return bullets.length === 0;
+}
+
+function mergeRecord(merge: CuratorMerge | null): PlaybookEvidence["candidate"]["merge"] {
+  if (!merge) return { applied: 0, removed: 0, rejected: false, rejectReason: null, ignored: [] };
+  return {
+    applied: merge.applied,
+    removed: merge.removed,
+    rejected: merge.rejected,
+    rejectReason: merge.rejectReason,
+    ignored: merge.ignored,
+  };
 }
 
 export function playbookPolicy(input: {
@@ -260,10 +276,10 @@ class PlaybookRegistry {
   private receipts = new Map<string, DeploymentReceipt | null>();
   fingerprint: (artifact: JsonValue) => string = hash;
 
-  constructor(initialBullets: readonly string[] = []) {
-    const initial = encodeBullets(initialBullets);
-    this.version = hash(initial);
-    this.artifacts.set(this.version, initial);
+  constructor(initial: Playbook = loadPlaybook([])) {
+    const initialEncoded = encodePlaybook(initial);
+    this.version = hash(initialEncoded);
+    this.artifacts.set(this.version, initialEncoded);
   }
 
   async current() {
@@ -376,17 +392,21 @@ export async function runPlaybookGate(input: {
   reflectorPromptChars?: number;
   /** Same secret list the harness uses for stored errors. Applied to traces and checks. */
   secrets?: readonly string[];
+  /** Discard a merge that removes more than this share of the current bullets. Default 0.5. */
+  maxRemovalFraction?: number;
 }): Promise<PlaybookGate> {
   const episodes: EpisodeResult[] = [];
   const halted = { cap: false, capReason: "total_cap" as CapStop["reason"] };
   let reflectorText = "";
   let curatorText = "";
-  let proposedBullets: string[] = [];
+  let curatorMerge: CuratorMerge | null = null;
   const incumbent: PlaybookIncumbent = input.seed === "strong" ? "strong" : "baseline";
   const incumbentMessages = input.incumbentMessages ?? input.baselineMessages;
-  const seedBullets = [...(input.initialBullets ?? [])];
+  const seedLines = [...(input.initialBullets ?? [])];
+  const seedPlaybook = loadPlaybook(seedLines, { section: "seed", seeded: true });
+  let proposed = seedPlaybook;
   const referenceScore = new Map<string, number>();
-  const registry = new PlaybookRegistry(seedBullets);
+  const registry = new PlaybookRegistry(seedPlaybook);
   const policy = playbookPolicy({
     perCallTokens: input.perCallTokens,
     maxSteps: input.maxSteps,
@@ -445,33 +465,38 @@ export async function runPlaybookGate(input: {
         ],
         callContext(context, input.signal),
       );
-      const current = decodeBullets((await registry.current()).artifact);
+      const current = loadPlaybook((await registry.current()).artifact);
       const curated = await input.model.complete(
         [
-          {
-            role: "system",
-            content:
-              "You are the curator. Turn the lessons into a JSON array of short imperative strings. Return only the JSON array.",
-          },
-          {
-            role: "user",
-            content:
-              seedBullets.length > 0
-                ? `Current playbook:\n${JSON.stringify(current)}\n\n${lessons.text}`
-                : lessons.text,
-          },
+          { role: "system", content: CURATOR_SYSTEM_PROMPT },
+          { role: "user", content: curatorUserPrompt(current, lessons.text) },
         ],
         callContext(context, input.signal),
       );
+      const merged = applyCuratorText(
+        current,
+        curated.text,
+        input.maxRemovalFraction === undefined ? undefined : { maxRemovalFraction: input.maxRemovalFraction },
+      );
+      const fitted = fitPlaybook(merged.playbook, PLAYBOOK_BULLETS_MAX);
       reflectorText = lessons.text;
       curatorText = curated.text;
-      const encoded = encodeBullets(parseBullets(curated.text));
-      proposedBullets = decodeBullets(encoded);
-      return [encoded];
+      curatorMerge = merged;
+      if (
+        merged.rejected ||
+        merged.applied === 0 ||
+        serializePlaybook(fitted) === serializePlaybook(current)
+      ) {
+        proposed = current;
+        return [];
+      }
+      proposed = fitted;
+      return [encodePlaybook(fitted)];
     },
     evaluationBatchSize: 1,
     evaluateBatch: async (batch, context) => {
-      const bullets = decodeBullets(batch.change);
+      const playbook = loadPlaybook(batch.change);
+      const bullets = bulletTexts(playbook.bullets);
       const extra = playbookBlock(bullets);
       const cases = [];
       for (const example of batch.examples) {
@@ -508,7 +533,7 @@ export async function runPlaybookGate(input: {
             model: input.model,
             taskId,
             runId: input.runId ?? "",
-            candidateHash: sha256Text(JSON.stringify(bullets)),
+            candidateHash: sha256Text(serializePlaybook(playbook)),
             arm: "playbook",
             split: batch.partition,
             maxSteps: input.maxSteps,
@@ -575,27 +600,28 @@ export async function runPlaybookGate(input: {
   const candidateId = result.candidateIds[0];
   if (candidateId) {
     const candidate = await loop.getCandidate(candidateId);
-    if (candidate) proposedBullets = decodeBullets(candidate.proposedChange);
+    if (candidate) proposed = loadPlaybook(candidate.proposedChange);
   }
-  const servedSeed = !halted.cap && !accepted && seedBullets.length > 0;
-  const servedBaseline = !servedSeed && (halted.cap || !accepted || servedIsBaseline(proposedBullets));
+  const servedSeed = !halted.cap && !accepted && seedPlaybook.bullets.length > 0;
+  const servedBaseline = !servedSeed && (halted.cap || !accepted || servedIsBaseline(proposed.bullets));
   const reuseHeldOutFrom: PlaybookIncumbent | null = servedSeed
     ? "strong"
     : servedBaseline
       ? "baseline"
       : null;
-  const servedBullets = servedSeed ? seedBullets : servedBaseline ? [] : proposedBullets;
+  const servedBullets = servedSeed ? seedPlaybook.bullets : servedBaseline ? [] : proposed.bullets;
   const stored = result.runId ? await controller.getRun(result.runId) : undefined;
   const comparisons = stored?.data.comparisons ?? {};
   const validationComparison = candidateId ? comparisons[candidateId] : undefined;
   const acceptance = stored?.data.acceptance;
   const evidence: PlaybookEvidence = {
     candidate: {
-      bullets: proposedBullets,
+      bullets: proposed.bullets,
       reflector: reflectorText,
       curator: curatorText,
       seed: input.seed === "strong" ? "strong" : null,
-      initialBullets: seedBullets,
+      initialBullets: seedLines,
+      merge: mergeRecord(curatorMerge),
     },
     decision: {
       state: halted.cap ? "failed" : result.state,

@@ -1,0 +1,516 @@
+"""Structured playbook bullets and a deterministic curator merge.
+
+The model proposes ADD, EDIT, and REMOVE. This module applies them.
+Dedup compares normalized text. There is no embedding model in the SDK.
+Playbook JSON uses the same keys in both SDKs.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import unicodedata
+from typing import Any
+
+from . import _validation as v
+
+PLAYBOOK_VERSION = 1
+DEFAULT_MAX_REMOVAL_FRACTION = 0.5
+SECTION_MAX_CODE_POINTS = 80
+_MAX_COUNTER = 2**53 - 1
+_ID_RE = re.compile(r"^b-(\d+)$")
+
+CURATOR_SYSTEM_PROMPT = (
+    "You are the curator. Return only a JSON object with an operations array. "
+    "Do not return the playbook. "
+    "Each operation is ADD, EDIT, or REMOVE. "
+    'ADD is {"type":"ADD","section":"...","text":"..."}. '
+    'EDIT is {"type":"EDIT","id":"...","text":"..."} and may also include section. '
+    'REMOVE is {"type":"REMOVE","id":"..."}. '
+    "Use an existing bullet's id. Add a lesson only when the playbook does not already state it."
+)
+
+
+def empty_playbook() -> dict[str, Any]:
+    return {"version": PLAYBOOK_VERSION, "nextId": 1, "bullets": []}
+
+
+def normalize_bullet_text(text: str) -> str:
+    collapsed = re.sub(r"\s+", " ", unicodedata.normalize("NFC", text))
+    return collapsed.strip().lower()
+
+
+def bullet_texts(bullets: list[dict[str, Any]]) -> list[str]:
+    return [bullet["text"] for bullet in bullets]
+
+
+def curator_user_prompt(playbook: dict[str, Any], lessons: str) -> str:
+    shown = [
+        {
+            "id": bullet["id"],
+            "section": bullet["section"],
+            "text": bullet["text"],
+            "helpful": bullet["helpful"],
+            "harmful": bullet["harmful"],
+        }
+        for bullet in playbook["bullets"]
+    ]
+    return f"Current playbook:\n{json.dumps(shown, ensure_ascii=False, separators=(',', ':'))}\n\nLessons:\n{lessons}"
+
+
+def serialize_playbook(playbook: dict[str, Any]) -> str:
+    payload = {
+        "version": PLAYBOOK_VERSION,
+        "nextId": playbook["nextId"],
+        "bullets": [
+            {
+                "id": bullet["id"],
+                "section": bullet["section"],
+                "text": bullet["text"],
+                "helpful": bullet["helpful"],
+                "harmful": bullet["harmful"],
+                "seeded": bullet["seeded"],
+            }
+            for bullet in playbook["bullets"]
+        ],
+    }
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def code_point_length(value: str) -> int:
+    return len(value)
+
+
+def fit_playbook(playbook: dict[str, Any], max_code_points: int) -> dict[str, Any]:
+    if type(max_code_points) is not int or max_code_points < 0:
+        v.fail("invalid_input", "Invalid playbook length.")
+    current = _clone(playbook)
+    while code_point_length(serialize_playbook(current)) > max_code_points and current["bullets"]:
+        current = {**current, "bullets": current["bullets"][:-1]}
+    if code_point_length(serialize_playbook(current)) > max_code_points:
+        return empty_playbook()
+    return current
+
+
+def load_playbook(value: Any, options: dict[str, Any] | None = None) -> dict[str, Any]:
+    parsed = _parse_json_text(value) if type(value) is str else value
+    return _interpret(parsed, options)
+
+
+def merge_playbook(
+    playbook: dict[str, Any],
+    operations: list[Any],
+    max_removal_fraction: float | None = None,
+) -> dict[str, Any]:
+    fraction = (
+        DEFAULT_MAX_REMOVAL_FRACTION if max_removal_fraction is None else max_removal_fraction
+    )
+    _assert_fraction(fraction)
+    source = _clone(playbook)
+    bullets = [dict(bullet) for bullet in source["bullets"]]
+    next_id = source["nextId"]
+    ignored: list[dict[str, Any]] = []
+    applied = 0
+    incumbent_ids = {bullet["id"] for bullet in source["bullets"]}
+    removed_ids: set[str] = set()
+
+    for index, raw in enumerate(operations):
+        parsed = _parse_operation(raw)
+        if not parsed["ok"]:
+            ignored.append({"index": index, "reason": parsed["reason"]})
+            continue
+        operation = parsed["operation"]
+        if operation["type"] == "ADD":
+            key = normalize_bullet_text(operation["text"])
+            if key in _text_owners(bullets):
+                ignored.append({"index": index, "reason": "duplicate"})
+                continue
+            allocated = _allocate_id(next_id, bullets)
+            next_id = allocated["nextId"]
+            bullets.append(
+                {
+                    "id": allocated["id"],
+                    "section": operation["section"],
+                    "text": operation["text"],
+                    "helpful": 0,
+                    "harmful": 0,
+                    "seeded": False,
+                }
+            )
+            applied += 1
+            continue
+        if operation["type"] == "EDIT":
+            bullet = next((item for item in bullets if item["id"] == operation["id"]), None)
+            if bullet is None:
+                ignored.append({"index": index, "reason": "unknown_id"})
+                continue
+            key = normalize_bullet_text(operation["text"])
+            owner = _text_owners(bullets).get(key)
+            if owner is not None and owner != bullet["id"]:
+                ignored.append({"index": index, "reason": "duplicate"})
+                continue
+            bullet["text"] = operation["text"]
+            if "section" in operation:
+                bullet["section"] = operation["section"]
+            applied += 1
+            continue
+        at = next((i for i, item in enumerate(bullets) if item["id"] == operation["id"]), -1)
+        if at < 0:
+            ignored.append({"index": index, "reason": "unknown_id"})
+            continue
+        removed = bullets.pop(at)
+        if removed["id"] in incumbent_ids:
+            removed_ids.add(removed["id"])
+        applied += 1
+
+    removed = len(removed_ids)
+    share = 0 if not source["bullets"] else removed / len(source["bullets"])
+    if share > fraction:
+        return {
+            "playbook": source,
+            "applied": 0,
+            "removed": removed,
+            "rejected": True,
+            "rejectReason": "max_removal",
+            "ignored": ignored,
+        }
+    return {
+        "playbook": {"version": PLAYBOOK_VERSION, "nextId": next_id, "bullets": bullets},
+        "applied": applied,
+        "removed": removed,
+        "rejected": False,
+        "rejectReason": None,
+        "ignored": ignored,
+    }
+
+
+def apply_curator_text(
+    playbook: dict[str, Any],
+    text: str,
+    max_removal_fraction: float | None = None,
+) -> dict[str, Any]:
+    try:
+        operations = _operations_from_text(text)
+    except (v.LoopiterError, json.JSONDecodeError, TypeError, ValueError):
+        operations = None
+    if operations is None:
+        return {
+            "playbook": _clone(playbook),
+            "applied": 0,
+            "removed": 0,
+            "rejected": False,
+            "rejectReason": None,
+            "ignored": [{"index": -1, "reason": "malformed_response"}],
+        }
+    return merge_playbook(playbook, operations, max_removal_fraction)
+
+
+def record_bullet_feedback(playbook: dict[str, Any], marks: list[Any]) -> dict[str, Any]:
+    nxt = _clone(playbook)
+    ignored: list[dict[str, Any]] = []
+    for index, raw in enumerate(marks):
+        mark = _parse_feedback(raw)
+        if mark is None:
+            ignored.append({"index": index, "reason": "malformed"})
+            continue
+        bullet = next((item for item in nxt["bullets"] if item["id"] == mark["id"]), None)
+        if bullet is None:
+            ignored.append({"index": index, "reason": "unknown_id"})
+            continue
+        helpful = (
+            bullet["helpful"] if "helpful" not in mark else bullet["helpful"] + mark["helpful"]
+        )
+        harmful = (
+            bullet["harmful"] if "harmful" not in mark else bullet["harmful"] + mark["harmful"]
+        )
+        if helpful > _MAX_COUNTER or harmful > _MAX_COUNTER:
+            ignored.append({"index": index, "reason": "malformed"})
+            continue
+        bullet["helpful"] = helpful
+        bullet["harmful"] = harmful
+    return {"playbook": nxt, "ignored": ignored}
+
+
+def _clone(playbook: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "version": PLAYBOOK_VERSION,
+        "nextId": playbook["nextId"],
+        "bullets": [dict(bullet) for bullet in playbook["bullets"]],
+    }
+
+
+def _assert_fraction(fraction: Any) -> None:
+    if isinstance(fraction, bool) or type(fraction) not in (int, float):
+        v.fail("invalid_input", "Invalid max removal fraction.")
+    if fraction != fraction or fraction < 0 or fraction > 1:
+        v.fail("invalid_input", "Invalid max removal fraction.")
+
+
+def _text_owners(bullets: list[dict[str, Any]]) -> dict[str, str]:
+    return {normalize_bullet_text(bullet["text"]): bullet["id"] for bullet in bullets}
+
+
+def _format_id(value: int) -> str:
+    return f"b-{value:05d}"
+
+
+def _allocate_id(next_id: int, bullets: list[dict[str, Any]]) -> dict[str, int | str]:
+    taken = {bullet["id"] for bullet in bullets}
+    cursor = next_id if type(next_id) is int and next_id >= 1 else 1
+    identifier = _format_id(cursor)
+    while identifier in taken:
+        cursor += 1
+        identifier = _format_id(cursor)
+    return {"id": identifier, "nextId": cursor + 1}
+
+
+def _parse_operation(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {"ok": False, "reason": "malformed"}
+    kind = value.get("type")
+    if kind == "ADD":
+        section = _section_of(value.get("section"))
+        text = _text_of(value.get("text"))
+        if not section or not text:
+            return {"ok": False, "reason": "malformed"}
+        return {"ok": True, "operation": {"type": "ADD", "section": section, "text": text}}
+    if kind == "EDIT":
+        identifier = _id_of(value.get("id"))
+        text = _text_of(value.get("text"))
+        if not identifier or not text:
+            return {"ok": False, "reason": "malformed"}
+        operation: dict[str, Any] = {"type": "EDIT", "id": identifier, "text": text}
+        if "section" in value:
+            section = _section_of(value.get("section"))
+            if not section:
+                return {"ok": False, "reason": "malformed"}
+            operation["section"] = section
+        return {"ok": True, "operation": operation}
+    if kind == "REMOVE":
+        identifier = _id_of(value.get("id"))
+        if not identifier:
+            return {"ok": False, "reason": "malformed"}
+        return {"ok": True, "operation": {"type": "REMOVE", "id": identifier}}
+    return {"ok": False, "reason": "malformed"}
+
+
+def _parse_feedback(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    identifier = _id_of(value.get("id"))
+    if not identifier:
+        return None
+    mark: dict[str, Any] = {"id": identifier}
+    if "helpful" in value:
+        helpful = _counter_delta(value.get("helpful"))
+        if helpful is None:
+            return None
+        mark["helpful"] = helpful
+    if "harmful" in value:
+        harmful = _counter_delta(value.get("harmful"))
+        if harmful is None:
+            return None
+        mark["harmful"] = harmful
+    if "helpful" not in mark and "harmful" not in mark:
+        return None
+    return mark
+
+
+def _section_of(value: Any) -> str | None:
+    if type(value) is not str:
+        return None
+    section = value.strip()
+    if not section or "\0" in section or len(section) > SECTION_MAX_CODE_POINTS:
+        return None
+    return section
+
+
+def _text_of(value: Any) -> str | None:
+    if type(value) is not str:
+        return None
+    text = value.strip()
+    if not text or "\0" in text:
+        return None
+    return text
+
+
+def _id_of(value: Any) -> str | None:
+    if type(value) is not str:
+        return None
+    identifier = value.strip()
+    if not identifier or "\0" in identifier:
+        return None
+    return identifier
+
+
+def _counter_delta(value: Any) -> int | None:
+    number = _whole(value)
+    if number is None or number < 0 or number > _MAX_COUNTER:
+        return None
+    return number
+
+
+def _operations_from_text(text: str) -> list[Any] | None:
+    parsed = _parse_json_text(text)
+    if isinstance(parsed, list):
+        return parsed
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("operations"), list):
+        return None
+    return parsed["operations"]
+
+
+def _parse_json_text(text: str) -> Any:
+    start_object = text.find("{")
+    start_array = text.find("[")
+    start = -1
+    end = -1
+    if start_object >= 0 and (start_array < 0 or start_object < start_array):
+        start = start_object
+        end = text.rfind("}")
+    elif start_array >= 0:
+        start = start_array
+        end = text.rfind("]")
+    if start < 0 or end < start:
+        v.fail("invalid_playbook", "Playbook text is not JSON.")
+    return json.loads(text[start : end + 1])
+
+
+def _interpret(value: Any, options: dict[str, Any] | None) -> dict[str, Any]:
+    if isinstance(value, list):
+        return _from_list(value, options)
+    if not isinstance(value, dict):
+        v.fail("invalid_playbook", "Playbook is not an object.")
+    keys = list(value.keys())
+    if keys == ["bullets"]:
+        return _interpret_bullets_field(value["bullets"], options)
+    allowed = {"version", "nextId", "bullets"}
+    if any(key not in allowed for key in keys) or "bullets" not in value:
+        v.fail("invalid_playbook", "Playbook has an unknown field.")
+    if "version" in value and value["version"] != PLAYBOOK_VERSION:
+        v.fail("invalid_playbook", "Unsupported playbook version.")
+    if not isinstance(value["bullets"], list):
+        v.fail("invalid_playbook", "Playbook bullets are not a list.")
+    return _from_list(value["bullets"], options, value.get("nextId", _MISSING))
+
+
+def _interpret_bullets_field(value: Any, options: dict[str, Any] | None) -> dict[str, Any]:
+    if type(value) is str:
+        return _interpret(_parse_json_text(value), options)
+    if not isinstance(value, list):
+        v.fail("invalid_playbook", "Playbook bullets are not a list.")
+    return _from_list(value, options)
+
+
+_MISSING = object()
+
+
+def _from_list(
+    items: list[Any], options: dict[str, Any] | None, next_id: Any = _MISSING
+) -> dict[str, Any]:
+    if all(type(item) is str for item in items):
+        return _migrate_strings(items, options, next_id)
+    if any(type(item) is str for item in items):
+        v.fail("invalid_playbook", "Playbook mixes strings and bullets.")
+    bullets = [_structured_bullet(item) for item in items]
+    seen: set[str] = set()
+    for bullet in bullets:
+        if bullet["id"] in seen:
+            v.fail("invalid_playbook", "Playbook bullet id is duplicated.")
+        seen.add(bullet["id"])
+    return {
+        "version": PLAYBOOK_VERSION,
+        "nextId": _reconcile_next_id(bullets, next_id),
+        "bullets": bullets,
+    }
+
+
+def _migrate_strings(
+    items: list[Any], options: dict[str, Any] | None, next_id: Any
+) -> dict[str, Any]:
+    raw_section = "general" if options is None or "section" not in options else options["section"]
+    section = _section_of(raw_section)
+    if not section:
+        v.fail("invalid_input", "Invalid playbook section.")
+    seeded = bool(options and options.get("seeded") is True)
+    bullets: list[dict[str, Any]] = []
+    for item in items:
+        text = _text_of(item)
+        if not text:
+            continue
+        bullets.append(
+            {
+                "id": _format_id(len(bullets) + 1),
+                "section": section,
+                "text": text,
+                "helpful": 0,
+                "harmful": 0,
+                "seeded": seeded,
+            }
+        )
+    return {
+        "version": PLAYBOOK_VERSION,
+        "nextId": _reconcile_next_id(bullets, next_id),
+        "bullets": bullets,
+    }
+
+
+def _structured_bullet(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        v.fail("invalid_playbook", "Playbook bullet is not an object.")
+    allowed = {"id", "section", "text", "helpful", "harmful", "seeded"}
+    if any(key not in allowed for key in value):
+        v.fail("invalid_playbook", "Playbook bullet has an unknown field.")
+    identifier = _id_of(value.get("id"))
+    section = _section_of(value.get("section"))
+    text = _text_of(value.get("text"))
+    helpful = _counter_of(value.get("helpful"))
+    harmful = _counter_of(value.get("harmful"))
+    if not identifier or not section or not text or helpful is None or harmful is None:
+        v.fail("invalid_playbook", "Playbook bullet is incomplete.")
+    if "seeded" in value and type(value["seeded"]) is not bool:
+        v.fail("invalid_playbook", "Playbook bullet seed flag is invalid.")
+    return {
+        "id": identifier,
+        "section": section,
+        "text": text,
+        "helpful": helpful,
+        "harmful": harmful,
+        "seeded": value.get("seeded") is True,
+    }
+
+
+def _whole(value: Any) -> int | None:
+    if type(value) is bool:
+        return None
+    if type(value) is int:
+        return value
+    if type(value) is float and value.is_integer():
+        return int(value)
+    return None
+
+
+def _counter_of(value: Any) -> int | None:
+    number = _whole(value)
+    if number is None or number < 0 or number > _MAX_COUNTER:
+        return None
+    return number
+
+
+def _reconcile_next_id(bullets: list[dict[str, Any]], next_id: Any) -> int:
+    cursor = 1
+    if next_id is not _MISSING and next_id is not None:
+        number = _whole(next_id)
+        if number is None or number < 1 or number > _MAX_COUNTER:
+            v.fail("invalid_playbook", "Invalid playbook next id.")
+        cursor = number
+    for bullet in bullets:
+        match = _ID_RE.match(bullet["id"])
+        if not match:
+            continue
+        parsed = int(match.group(1))
+        if parsed <= _MAX_COUNTER:
+            cursor = max(cursor, parsed + 1)
+    taken = {bullet["id"] for bullet in bullets}
+    while _format_id(cursor) in taken:
+        cursor += 1
+    return cursor
