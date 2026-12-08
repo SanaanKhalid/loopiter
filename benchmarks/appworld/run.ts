@@ -52,6 +52,7 @@ import {
   usdToMicro,
   type ChatModel,
 } from "./model.js";
+import { bulletTexts } from "../../src/playbook.js";
 import { bulletsFromRules, runPlaybookGate, type PlaybookGate } from "./playbook.js";
 import {
   armReport,
@@ -374,6 +375,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
               curator: "",
               seed: savedGate.incumbent === "strong" ? "strong" : null,
               initialBullets: [],
+              merge: { applied: 0, removed: 0, rejected: false, rejectReason: null, ignored: [] },
             },
             decision: {
               state: savedGate.state,
@@ -429,7 +431,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
       } else if (playbook.reuseHeldOutFrom) {
         finishedArms.add("playbook");
         const source = playbook.reuseHeldOutFrom;
-        const reusedHash = sha256Text(JSON.stringify(playbook.bullets));
+        const reusedHash = savedGate?.candidateHash ?? sha256Text(JSON.stringify(playbook.bullets));
         const reused = (heldOut.get(source) ?? []).map((episode) => ({
           ...episode,
           arm: "playbook" as const,
@@ -441,7 +443,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
         }
         heldOut.set("playbook", reused);
       } else {
-        const messagesFor = await messagesForArm(options, "playbook", [], playbook.bullets);
+        const messagesFor = await messagesForArm(options, "playbook", [], bulletTexts(playbook.bullets));
         const armEpisodes: EpisodeResult[] = [];
         heldOut.set("playbook", armEpisodes);
         const episodes = await runPool({
@@ -456,7 +458,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
           runId,
           done,
           sink: armEpisodes,
-          candidateHash: sha256Text(JSON.stringify(playbook.bullets)),
+          candidateHash: savedGate?.candidateHash ?? sha256Text(JSON.stringify(playbook.bullets)),
           onEpisode: async () => {
             await publish(false);
           },

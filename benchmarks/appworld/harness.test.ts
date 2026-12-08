@@ -43,6 +43,7 @@ import {
   worstCaseUse,
   type ChatModel,
 } from "./model.js";
+import { CURATOR_SYSTEM_PROMPT, curatorUserPrompt, emptyPlaybook } from "../../src/playbook.js";
 import { bulletsFromRules, decodeBullets, encodeBullets, parseBullets, playbookPolicy, runPlaybookGate } from "./playbook.js";
 import { runEpisode, type EpisodeResult } from "./react.js";
 import { armReport, closeWarningSummary, readEpisodes } from "./report.js";
@@ -85,7 +86,9 @@ function bulletModel(accept: boolean): FakeChatModel {
   return new FakeChatModel((messages) => {
     const blob = messages.map((message) => message.content).join("\n");
     if (blob.includes("You are the curator"))
-      return accept ? JSON.stringify(["Always paginate list calls."]) : "[]";
+      return accept
+        ? JSON.stringify({ operations: [{ type: "ADD", section: "lessons", text: "Always paginate list calls." }] })
+        : "{\"operations\":[]}";
     if (blob.includes("You are the reflector")) return "Paginate list endpoints.";
     if (blob.includes("Always paginate list calls."))
       return "```python\napis.supervisor.complete_task()\n```";
@@ -277,7 +280,8 @@ test("a rejected playbook candidate is kept beside the report and survives resum
   const directory = await mkdtemp(join(tmpdir(), "appworld-evidence-"));
   const model = new FakeChatModel((messages) => {
     const blob = messages.map((message) => message.content).join("\n");
-    if (blob.includes("You are the curator")) return JSON.stringify(["Never paginate."]);
+    if (blob.includes("You are the curator"))
+      return JSON.stringify({ operations: [{ type: "ADD", section: "lessons", text: "Never paginate." }] });
     if (blob.includes("You are the reflector")) return "Lists were truncated.";
     return "```python\nprint(1)\n```";
   });
@@ -300,13 +304,20 @@ test("a rejected playbook candidate is kept beside the report and survives resum
     decision: "playbook-decision.json",
   });
   const candidate = JSON.parse(await readFile(join(directory, "playbook-candidate.json"), "utf8")) as {
-    bullets: string[];
+    bullets: { id: string; text: string; helpful: number; harmful: number }[];
     reflector: string;
     curator: string;
   };
-  assert.deepEqual(candidate.bullets, ["Never paginate."]);
+  assert.equal(candidate.bullets.length, 1);
+  assert.equal(candidate.bullets[0]?.text, "Never paginate.");
+  assert.equal(candidate.bullets[0]?.id, "b-00001");
+  assert.equal(candidate.bullets[0]?.helpful, 0);
+  assert.equal(candidate.bullets[0]?.harmful, 0);
   assert.equal(candidate.reflector, "Lists were truncated.");
-  assert.equal(candidate.curator, JSON.stringify(["Never paginate."]));
+  assert.equal(
+    candidate.curator,
+    JSON.stringify({ operations: [{ type: "ADD", section: "lessons", text: "Never paginate." }] }),
+  );
   const decision = JSON.parse(await readFile(join(directory, "playbook-decision.json"), "utf8")) as {
     state: string;
     servedBaseline: boolean;
@@ -417,7 +428,7 @@ test("a seeded playbook is gated against the strong arm", async () => {
   assert.ok(playbookHeld.every((line) => line.reused));
 });
 
-test("an unseeded curator request is only the lessons", async () => {
+test("the curator request shows the current playbook and the lessons", async () => {
   const lessons = "Lists were truncated.";
   const curator: { role: string; content: string }[][] = [];
   const model = new FakeChatModel((messages) => {
@@ -445,14 +456,97 @@ test("an unseeded curator request is only the lessons", async () => {
   assert.equal(gate.state === "waiting_for_evidence" && gate.reason === "query_limit", false);
   assert.deepEqual(curator, [
     [
-      {
-        role: "system",
-        content:
-          "You are the curator. Turn the lessons into a JSON array of short imperative strings. Return only the JSON array.",
-      },
-      { role: "user", content: lessons },
+      { role: "system", content: CURATOR_SYSTEM_PROMPT },
+      { role: "user", content: curatorUserPrompt(emptyPlaybook(), lessons) },
     ],
   ]);
+});
+
+test("seed bullets survive a curator pass that only adds", async () => {
+  const seeds = ["Paginate list calls.", "Read the API docs."];
+  const added = "Finish with complete_task.";
+  const ids = {
+    optimization: ["train_000", "train_001", "train_002", "train_003", "train_004"],
+    validation: ["dev_000", "dev_001", "dev_002", "dev_003", "dev_004"],
+    audit: ["dev_028", "dev_029", "dev_030", "dev_031", "dev_032"],
+  };
+  const addedGate = await runPlaybookGate({
+    env: new FakeEnv(catalog()),
+    model: new FakeChatModel((messages) => {
+      const blob = messages.map((message) => message.content).join("\n");
+      if (blob.includes("You are the curator"))
+        return JSON.stringify({ operations: [{ type: "ADD", section: "lessons", text: added }] });
+      if (blob.includes("You are the reflector")) return "Lists were truncated.";
+      return "```python\nprint(1)\n```";
+    }),
+    ids,
+    maxSteps: 1,
+    concurrency: 1,
+    baselineMessages: async () => [{ role: "user", content: "baseline" }],
+    perCallTokens: 8_000,
+    seed: "strong",
+    initialBullets: seeds,
+  });
+  assert.deepEqual(
+    addedGate.evidence.candidate.bullets.map((bullet) => bullet.text),
+    [...seeds, added],
+  );
+  assert.deepEqual(
+    addedGate.evidence.candidate.bullets.map((bullet) => bullet.seeded),
+    [true, true, false],
+  );
+  assert.equal(addedGate.evidence.candidate.merge.applied, 1);
+  assert.equal(addedGate.evidence.candidate.merge.rejected, false);
+  const rewritten = await runPlaybookGate({
+    env: new FakeEnv(catalog()),
+    model: new FakeChatModel((messages) => {
+      const blob = messages.map((message) => message.content).join("\n");
+      if (blob.includes("You are the curator")) return JSON.stringify(["Only the new list."]);
+      if (blob.includes("You are the reflector")) return "Lists were truncated.";
+      return "```python\nprint(1)\n```";
+    }),
+    ids,
+    maxSteps: 1,
+    concurrency: 1,
+    baselineMessages: async () => [{ role: "user", content: "baseline" }],
+    perCallTokens: 8_000,
+    seed: "strong",
+    initialBullets: seeds,
+  });
+  assert.deepEqual(
+    rewritten.evidence.candidate.bullets.map((bullet) => bullet.text),
+    seeds,
+  );
+  assert.equal(rewritten.evidence.candidate.merge.applied, 0);
+  const removed = await runPlaybookGate({
+    env: new FakeEnv(catalog()),
+    model: new FakeChatModel((messages) => {
+      const blob = messages.map((message) => message.content).join("\n");
+      if (blob.includes("You are the curator"))
+        return JSON.stringify({
+          operations: [
+            { type: "REMOVE", id: "b-00001" },
+            { type: "REMOVE", id: "b-00002" },
+          ],
+        });
+      if (blob.includes("You are the reflector")) return "Lists were truncated.";
+      return "```python\nprint(1)\n```";
+    }),
+    ids,
+    maxSteps: 1,
+    concurrency: 1,
+    baselineMessages: async () => [{ role: "user", content: "baseline" }],
+    perCallTokens: 8_000,
+    seed: "strong",
+    initialBullets: seeds,
+    maxRemovalFraction: 0.5,
+  });
+  assert.equal(removed.evidence.candidate.merge.rejected, true);
+  assert.equal(removed.evidence.candidate.merge.rejectReason, "max_removal");
+  assert.deepEqual(
+    removed.evidence.candidate.bullets.map((bullet) => bullet.text),
+    seeds,
+  );
 });
 
 test("a seeded resume does not rescore logged rows", async () => {

@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { LivePrices } from "../kb-qa/live.js";
 import { DROPPED_ATTEMPT_OUTPUT_TOKENS, type TaskSource } from "./constants.js";
+import { loadPlaybook, type PlaybookBullet } from "../../src/playbook.js";
 import type { PlaybookGate } from "./playbook.js";
 
 export interface RunFingerprint {
@@ -29,7 +30,7 @@ export interface SavedGate {
   complete: boolean;
   state: string;
   reason: string;
-  bullets: string[];
+  bullets: PlaybookBullet[];
   candidateHash: string;
   servedBaseline: boolean;
   incumbent?: "baseline" | "strong";
@@ -99,7 +100,11 @@ export async function readSavedGate(path: string): Promise<SavedGate | null> {
     const text = await readFile(path, "utf8");
     const parsed = JSON.parse(text) as SavedGate;
     if (!parsed || parsed.complete !== true || !Array.isArray(parsed.bullets)) return null;
-    return parsed;
+    try {
+      return { ...parsed, bullets: loadPlaybook(parsed.bullets).bullets };
+    } catch {
+      return null;
+    }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     return null;

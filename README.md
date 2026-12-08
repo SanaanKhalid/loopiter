@@ -9,6 +9,10 @@ live in the separate `loopiter-platform` repository (local sibling `../loopiter-
 Its HTTP client calls the platform; it is distinct from these standalone libraries.
 The marketing website and SDK documentation remain here.
 
+## Playbook curator
+
+The package root exports a playbook merge. Bullets are `{id, section, text, helpful, harmful, seeded}`. The curator proposes ADD, EDIT, and REMOVE. The merge applies those operations and does not replace the list. A list of strings still loads. Duplicate text, after Unicode NFC, case folding, and collapsed whitespace, is skipped. A merge that removes more than `maxRemovalFraction` of the current bullets (default one half) is discarded. Python exposes the same functions on `loopiter.playbook`. See [Playbook curator](docs/playbook-curator.md).
+
 ## Optional framework integrations
 
 Capture serving calls with `loopiter/integrations/openai` (OpenAI Node 6/7),
