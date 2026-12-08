@@ -4,6 +4,9 @@ import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { DEFAULT_BRIDGE_TIMEOUT_MS, assertAllowedSplit, type AllowedSplit, type TaskSource } from "./constants.js";
 import type { ChatMessage, DemoExample, TaskView } from "./messages.js";
+import type { ReflectorCheck } from "./reflector.js";
+
+export type RequirementCheck = ReflectorCheck;
 
 export interface ExecResult {
   output: string;
@@ -19,6 +22,8 @@ export interface TaskScore {
   scenarioId: string;
   /** Set when evaluation finished and closing the task still reported an error. */
   closeWarning?: string;
+  /** Present when the bridge returned per-requirement checks. */
+  checks?: RequirementCheck[];
 }
 
 export interface EnvClient {
@@ -285,6 +290,7 @@ export class PythonEnv implements EnvClient {
         "close",
       );
       const closeWarning = typeof result.close_warning === "string" ? result.close_warning : "";
+      const checks = checksOf(result.checks);
       return {
         success: result.success === true,
         passCount: numberField(result.pass_count),
@@ -293,6 +299,7 @@ export class PythonEnv implements EnvClient {
         difficulty: typeof result.difficulty === "number" ? result.difficulty : null,
         scenarioId: session.scenarioId,
         ...(closeWarning ? { closeWarning } : {}),
+        ...(checks ? { checks } : {}),
       };
     } finally {
       this.sessions.delete(sessionId);
@@ -445,6 +452,24 @@ function numberField(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
+function checksOf(value: unknown): RequirementCheck[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw new Error("Requirement checks were not a list.");
+  return value.map((item) => {
+    const record = asRecord(item, "check");
+    const requirement = asString(record.requirement, "requirement");
+    if (typeof record.passed !== "boolean") throw new Error("Check passed was not a boolean.");
+    const message = typeof record.message === "string" ? record.message : "";
+    const label = typeof record.label === "string" && record.label ? record.label : undefined;
+    return {
+      requirement,
+      passed: record.passed,
+      message,
+      ...(label ? { label } : {}),
+    };
+  });
+}
+
 export interface FakeTask {
   instruction: string;
   successOnComplete: boolean;
@@ -544,6 +569,9 @@ export class FakeEnv implements EnvClient {
       numTests: 1,
       difficulty: 1,
       scenarioId: session.taskId.slice(0, Math.max(0, session.taskId.lastIndexOf("_"))) || session.taskId,
+      checks: success
+        ? [{ requirement: "task completed", passed: true, message: "" }]
+        : [{ requirement: "task completed", passed: false, message: "agent did not finish the task" }],
     };
   }
 

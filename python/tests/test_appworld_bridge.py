@@ -124,6 +124,19 @@ class Tracker:
         self.difficulty = 1
 
 
+class TrackerWithChecks(Tracker):
+    def __init__(self):
+        super().__init__(success=False)
+        self.passes = [{"requirement": "inbox was updated", "label": "no_op_fail"}]
+        self.failures = [
+            {
+                "requirement": "answer matches",
+                "trace": "HEAD" + ("z" * 20_000) + "TAIL",
+                "label": "no_op_fail",
+            }
+        ]
+
+
 class FakeWorld:
     def __init__(self, evaluate_error=None, close_error=None, success=True):
         self.evaluate_error = evaluate_error
@@ -237,7 +250,53 @@ class BridgeBaseDbAndCloseTest(unittest.TestCase):
         self.assertEqual(result["pass_count"], 2)
         self.assertEqual(result["fail_count"], 1)
         self.assertIn("Operation not permitted", result["close_warning"])
+        self.assertNotIn("checks", result)
         self.assertNotIn("world", self.bridge.worker_state)
+
+    def test_close_returns_requirement_checks(self):
+        world = FakeWorld()
+        world.evaluate = lambda: TrackerWithChecks()
+        self.bridge.worker_state["world"] = world
+        result = self.bridge.worker_close()
+        self.assertTrue(world.closed)
+        checks = result["checks"]
+        self.assertEqual(checks[0]["requirement"], "inbox was updated")
+        self.assertTrue(checks[0]["passed"])
+        self.assertEqual(checks[0]["message"], "")
+        self.assertEqual(checks[0]["label"], "no_op_fail")
+        failed = checks[1]
+        self.assertEqual(failed["requirement"], "answer matches")
+        self.assertFalse(failed["passed"])
+        self.assertEqual(failed["label"], "no_op_fail")
+        self.assertTrue(failed["message"].startswith("HEAD"))
+        self.assertTrue(failed["message"].endswith("TAIL"))
+        self.assertLessEqual(len(failed["message"]), self.bridge.CHECK_TEXT_LIMIT)
+        self.assertNotIn("z" * 20_000, failed["message"])
+        self.assertIn("[...omitted...]", failed["message"])
+
+    def test_head_tail_with_an_empty_tail_stays_within_the_limit(self):
+        marker = "\n[...omitted...]\n"
+        limit = len(marker) + 1
+        text = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        fitted = self.bridge.head_tail(text, limit)
+        self.assertLessEqual(len(fitted), limit)
+        self.assertTrue(fitted.startswith("A"))
+        self.assertNotIn(text, fitted)
+        self.assertIn("[...omitted...]", fitted)
+        self.assertNotIn("Z", fitted)
+
+    def test_check_labels_are_capped(self):
+        world = FakeWorld()
+        tracker = Tracker()
+        tracker.passes = [{"requirement": "inbox was updated", "label": "L" + ("q" * 20_000)}]
+        tracker.failures = []
+        world.evaluate = lambda: tracker
+        self.bridge.worker_state["world"] = world
+        result = self.bridge.worker_close()
+        label = result["checks"][0]["label"]
+        self.assertLessEqual(len(label), self.bridge.CHECK_TEXT_LIMIT)
+        self.assertTrue(label.startswith("L"))
+        self.assertNotIn("q" * 20_000, label)
 
     def test_close_keeps_a_failed_score_when_close_fails(self):
         world = FakeWorld(close_error=PermissionError(1, "Operation not permitted"), success=False)

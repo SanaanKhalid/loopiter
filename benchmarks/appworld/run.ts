@@ -118,6 +118,8 @@ export interface RunOptions {
   challengeSizes?: ChallengeScenarioSizes;
   /** When strong, the playbook starts from that arm's rules and the gate uses it. */
   playbookSeed?: "strong" | null;
+  /** Provider secrets. Train traces and requirement checks are redacted with this list. */
+  secrets?: readonly string[];
   /** Stable hash of the invocation. A resume with a different hash is refused. */
   configFingerprint?: string;
 }
@@ -409,6 +411,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
           ...(options.stepTimeoutMs === undefined ? {} : { stepTimeoutMs: options.stepTimeoutMs }),
           ...(options.signal ? { signal: options.signal } : {}),
           runId,
+          ...(options.secrets ? { secrets: options.secrets } : {}),
           onEpisode: async (episode) => {
             addSpend(spend, episode, options.prices);
             await queueEpisode(jsonlPath, episode);
@@ -572,6 +575,7 @@ async function runPool(input: {
   done: Map<string, EpisodeResult>;
   sink: EpisodeResult[];
   candidateHash: string;
+  secrets?: readonly string[];
   signal?: AbortSignal;
   onEpisode?: () => Promise<void>;
   onProgress?: (line: string) => void;
@@ -612,6 +616,7 @@ async function runPool(input: {
         messagesFor: input.messagesFor,
         runId: input.runId,
         candidateHash: input.candidateHash,
+        ...(input.secrets ? { secrets: input.secrets } : {}),
         ...(input.signal ? { context: { signal: input.signal } } : {}),
       });
       addSpend(input.spend, episode, input.prices);
@@ -882,6 +887,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
           concurrency: positiveInt(option(argv, "--concurrency") ?? String(DEFAULT_CONCURRENCY), "--concurrency", 8),
           runId,
           source,
+          secrets: [apiKey, ...secrets],
           ...(challengeSizes ? { challengeSizes } : {}),
         });
         return capped ? 1 : 0;
@@ -915,6 +921,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
         reasoning: reasoningEffort ?? "",
         sandbox: sandbox.enabled,
         ...(playbookSeed ? { playbookSeed } : {}),
+        secrets: [apiKey, ...secrets],
         onProgress: (line) => process.stderr.write(`${redactSecrets(line, [apiKey])}\n`),
       });
       process.stdout.write(`${result.report.complete ? "complete" : "incomplete"} ${join(reportDir, "report.json")}\n`);
@@ -946,6 +953,7 @@ async function calibrate(input: {
   concurrency: number;
   runId: string;
   source: TaskSource;
+  secrets: readonly string[];
   challengeSizes?: ChallengeScenarioSizes;
 }): Promise<boolean> {
   const loaded = await loadPlan(input.world, input.source, input.seed, input.challengeSizes);
@@ -970,6 +978,7 @@ async function calibrate(input: {
     done: new Map(),
     sink,
     candidateHash: sha256Text("calibrate"),
+    secrets: input.secrets,
   });
   const episodes = pool.episodes;
   const inputTokens = sum(episodes, (episode) => episode.inputTokens);

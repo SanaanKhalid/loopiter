@@ -7,6 +7,7 @@ import {
   VALIDATION_COUNT,
   type ArmName,
 } from "./constants.js";
+import { DEFAULT_REFLECTOR_PROMPT_CHARS } from "./reflector.js";
 
 export interface EstimatePlan {
   seedCount: number;
@@ -171,16 +172,26 @@ export function renderEstimate(input: {
   ];
   for (const profile of profiles) {
     const episodes = profileMicro(profile, input.prices, input.plan.episodeCount);
+    const reflectorInput = Math.ceil(DEFAULT_REFLECTOR_PROMPT_CHARS / 4);
     const extras =
-      (input.plan.reflectorCalls + input.plan.curatorCalls) *
-      liveCostMicroUsd(
-        {
-          input: 8_000,
-          output: profile.outputTokens,
-          cached: Math.min(8_000, Math.floor(8_000 * profile.cacheRate)),
-        },
-        input.prices,
-      );
+      input.plan.reflectorCalls *
+        liveCostMicroUsd(
+          {
+            input: reflectorInput,
+            output: profile.outputTokens,
+            cached: Math.min(reflectorInput, Math.floor(reflectorInput * profile.cacheRate)),
+          },
+          input.prices,
+        ) +
+      input.plan.curatorCalls *
+        liveCostMicroUsd(
+          {
+            input: 8_000,
+            output: profile.outputTokens,
+            cached: Math.min(8_000, Math.floor(8_000 * profile.cacheRate)),
+          },
+          input.prices,
+        );
     lines.push(
       `${profile.name}: ${profile.steps} steps, ${formatUsd(episodes + extras)} USD`,
     );

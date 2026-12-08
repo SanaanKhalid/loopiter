@@ -36,7 +36,17 @@ import {
 import type { EnvClient } from "./env.js";
 import { appendSystem, playbookBlock, type ChatMessage, type TaskView } from "./messages.js";
 import { CapStop, type ChatModel, type ModelCallContext } from "./model.js";
+import { redactSecrets } from "../kb-qa/live.js";
 import { runEpisode, type EpisodeResult, type EpisodeSplit } from "./react.js";
+import {
+  assembleReflectorPrompt,
+  DEFAULT_REFLECTOR_PROMPT_CHARS,
+  fitText,
+  STORED_TRACE_FIELD_CHARS,
+  type ReflectorCheck,
+  type ReflectorStep,
+  type ReflectorTask,
+} from "./reflector.js";
 
 function sha256Text(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -326,6 +336,34 @@ class PlaybookRegistry {
   }
 }
 
+function reflectorTask(episode: EpisodeResult, secrets: readonly string[]): ReflectorTask {
+  return {
+    taskId: episode.taskId,
+    success: episode.success,
+    steps: episode.steps,
+    ...(episode.trace ? { trace: episode.trace.map((step) => redactStep(step, secrets)) } : {}),
+    ...(episode.checks ? { checks: episode.checks.map((check) => redactCheck(check, secrets)) } : {}),
+  };
+}
+
+function redactStep(step: ReflectorStep, secrets: readonly string[]): ReflectorStep {
+  return { action: storedText(step.action, secrets), output: storedText(step.output, secrets) };
+}
+
+function redactCheck(check: ReflectorCheck, secrets: readonly string[]): ReflectorCheck {
+  const label = check.label ? storedText(check.label, secrets) : "";
+  return {
+    requirement: storedText(check.requirement, secrets),
+    passed: check.passed,
+    message: storedText(check.message, secrets),
+    ...(label ? { label } : {}),
+  };
+}
+
+function storedText(text: string, secrets: readonly string[]): string {
+  return fitText(redactSecrets(text, secrets), STORED_TRACE_FIELD_CHARS);
+}
+
 function priorEpisode(
   episodes: readonly EpisodeResult[],
   arm: ArmName,
@@ -362,6 +400,10 @@ export async function runPlaybookGate(input: {
   /** Rejected edits from an earlier decision file. The same proposal is not submitted again. */
   priorRejections?: RejectionLedger;
   onEpisode?: (episode: EpisodeResult) => Promise<void> | void;
+  /** Unicode code points for the reflector system text plus the user text. */
+  reflectorPromptChars?: number;
+  /** Same secret list the harness uses for stored errors. Applied to traces and checks. */
+  secrets?: readonly string[];
 }): Promise<PlaybookGate> {
   const episodes: EpisodeResult[] = [];
   const halted = { cap: false, capReason: "total_cap" as CapStop["reason"] };
@@ -398,7 +440,7 @@ export async function runPlaybookGate(input: {
       throw new Error("Playbook experiment mode does not observe a production split.");
     },
     propose: async (_proposal, context) => {
-      const summaries: string[] = [];
+      const tasks: ReflectorTask[] = [];
       await mapPool(input.ids.optimization, input.concurrency, async (taskId) => {
         const prior = priorEpisode(input.priorEpisodes ?? [], "baseline", "train", taskId);
         const episode = prior ?? await scoreTask(
@@ -413,25 +455,22 @@ export async function runPlaybookGate(input: {
             maxSteps: input.maxSteps,
             messagesFor: input.baselineMessages,
             context: callContext(context, input.signal),
+            ...(input.secrets ? { secrets: input.secrets } : {}),
           },
           episodes,
           halted,
           input.onEpisode,
         );
-        // The first cycle tells the reflector only the id, success bit, and step count.
-        // A later cycle that adds trajectories must keep them on these optimization ids.
-        summaries.push(
-          `${episode.taskId} success=${episode.success ? 1 : 0} steps=${episode.steps}`,
-        );
+        // Trajectories stay on these optimization ids. Held-out rows are not included.
+        tasks.push(reflectorTask(episode, input.secrets ?? []));
+      });
+      const prompt = assembleReflectorPrompt(tasks, {
+        maxChars: input.reflectorPromptChars ?? DEFAULT_REFLECTOR_PROMPT_CHARS,
       });
       const lessons = await input.model.complete(
         [
-          {
-            role: "system",
-            content:
-              "You are the reflector. Read the task outcomes and write short lessons about failures and successes. Plain text only.",
-          },
-          { role: "user", content: summaries.join("\n") },
+          { role: "system", content: prompt.system },
+          { role: "user", content: prompt.user },
         ],
         callContext(context, input.signal),
       );
@@ -482,6 +521,7 @@ export async function runPlaybookGate(input: {
               maxSteps: input.maxSteps,
               messagesFor: incumbentMessages,
               context: callContext(context, input.signal),
+              ...(input.secrets ? { secrets: input.secrets } : {}),
             },
             episodes,
             halted,
@@ -504,6 +544,7 @@ export async function runPlaybookGate(input: {
             maxSteps: input.maxSteps,
             messagesFor: async (task) => appendSystem(await input.baselineMessages(task), extra),
             context: callContext(context, input.signal),
+            ...(input.secrets ? { secrets: input.secrets } : {}),
           },
           episodes,
           halted,
@@ -670,6 +711,7 @@ async function scoreTask(
     context?: ModelCallContext;
     runId?: string;
     candidateHash?: string;
+    secrets?: readonly string[];
   },
   episodes: EpisodeResult[],
   halted: { cap: boolean; capReason: CapStop["reason"] },

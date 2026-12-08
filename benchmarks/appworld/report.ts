@@ -9,6 +9,7 @@ import {
 import type { ArmName } from "./constants.js";
 import { loadRejectionLedger } from "../../src/acceptance-gate.js";
 import type { PlaybookEvidence } from "./playbook.js";
+import type { ReflectorCheck, ReflectorStep } from "./reflector.js";
 import type { EpisodeResult } from "./react.js";
 
 export interface PairedComparison {
@@ -258,6 +259,8 @@ function countOrNull(value: unknown): number | null {
 }
 
 function normalizeEpisode(row: Partial<EpisodeResult>): EpisodeResult {
+  const trace = stepsOf(row.trace);
+  const checks = checksOf(row.checks);
   return {
     taskId: row.taskId ?? "",
     scenarioId: row.scenarioId ?? "",
@@ -281,7 +284,41 @@ function normalizeEpisode(row: Partial<EpisodeResult>): EpisodeResult {
     numTests: countOrNull(row.numTests),
     difficulty: countOrNull(row.difficulty),
     ...(typeof row.closeWarning === "string" && row.closeWarning ? { closeWarning: row.closeWarning } : {}),
+    ...(trace ? { trace } : {}),
+    ...(checks ? { checks } : {}),
   };
+}
+
+function stepsOf(value: unknown): ReflectorStep[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const steps: ReflectorStep[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object") return undefined;
+    const action = (item as { action?: unknown }).action;
+    const output = (item as { output?: unknown }).output;
+    if (typeof action !== "string" || typeof output !== "string") return undefined;
+    steps.push({ action, output });
+  }
+  return steps;
+}
+
+function checksOf(value: unknown): ReflectorCheck[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const checks: ReflectorCheck[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object") return undefined;
+    const record = item as { requirement?: unknown; passed?: unknown; message?: unknown; label?: unknown };
+    if (typeof record.requirement !== "string" || typeof record.passed !== "boolean") return undefined;
+    if (record.message !== undefined && typeof record.message !== "string") return undefined;
+    const label = typeof record.label === "string" && record.label ? record.label : undefined;
+    checks.push({
+      requirement: record.requirement,
+      passed: record.passed,
+      message: typeof record.message === "string" ? record.message : "",
+      ...(label ? { label } : {}),
+    });
+  }
+  return checks;
 }
 
 function evaluationDetail(episodes: readonly EpisodeResult[]): ArmReport["evaluation"] {
