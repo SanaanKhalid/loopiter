@@ -37,7 +37,7 @@ The model returns a JSON object:
 - The first operation after the first 128 is ignored with reason `too_many`. Later operations are not recorded.
 - Bullet text longer than 4000 code points is ignored with reason `too_long`.
 
-Those two limits can be set on the merge. Matching uses Unicode NFC, lowercasing, and collapsed whitespace. It is not full case folding. Both SDKs use one whitespace set, including U+0085, U+FEFF, and U+001C through U+001F. The stored text keeps that trimmed spelling.
+Those two limits can be set on the merge. Matching uses Unicode NFC and lowercasing, then collapses whitespace. Both SDKs use one whitespace set, including U+0085, U+FEFF, and U+001C through U+001F. The stored text keeps that trimmed spelling.
 
 If shortening a playbook so it fits leaves the same bullets it started with, the next id stays the one it started with. The AppWorld gate then does not propose that playbook.
 

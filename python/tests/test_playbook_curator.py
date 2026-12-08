@@ -2,6 +2,7 @@ import json
 import unittest
 from pathlib import Path
 
+import loopiter
 from loopiter._validation import LoopiterError
 from loopiter.playbook import (
     CURATOR_SYSTEM_PROMPT,
@@ -43,6 +44,10 @@ class PlaybookCuratorTest(unittest.TestCase):
         prompt = FIXTURE["prompt"]
         self.assertEqual(CURATOR_SYSTEM_PROMPT, prompt["system"])
         self.assertEqual(curator_user_prompt(prompt["playbook"], prompt["lessons"]), prompt["user"])
+        self.assertEqual(loopiter.PLAYBOOK_VERSION, 1)
+        self.assertEqual(loopiter.SECTION_MAX_CODE_POINTS, 80)
+        self.assertIn("PLAYBOOK_VERSION", loopiter.__all__)
+        self.assertIn("SECTION_MAX_CODE_POINTS", loopiter.__all__)
 
     def test_cases(self):
         for spec in FIXTURE["cases"]:
