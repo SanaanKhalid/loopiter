@@ -93,6 +93,26 @@ class PlaybookCuratorTest(unittest.TestCase):
             self.assertEqual(serialize_playbook(fitted), before)
             self.assertEqual(serialize_playbook(playbook), before)
             return
+        if spec.get("kind") == "fit-keep":
+            merged = merge_playbook(
+                playbook,
+                spec.get("operations", []),
+                spec.get("maxRemovalFraction"),
+                **_limits(spec),
+            )
+            kept = {
+                "version": 1,
+                "nextId": merged["playbook"]["nextId"],
+                "bullets": merged["playbook"]["bullets"][:-1],
+            }
+            fitted = fit_playbook(
+                merged["playbook"], code_point_length(serialize_playbook(kept)), playbook
+            )
+            self.assertEqual(bullet_texts(fitted["bullets"]), bullet_texts(kept["bullets"]))
+            self.assertEqual(fitted["nextId"], merged["playbook"]["nextId"])
+            self.assertNotEqual(serialize_playbook(fitted), serialize_playbook(playbook))
+            self.assertEqual(serialize_playbook(playbook), before)
+            return
         if spec.get("kind") == "repeat-add":
             count = spec.get("repeatAdd", 0)
             operations = [
@@ -148,6 +168,8 @@ class PlaybookCuratorTest(unittest.TestCase):
             self.assertEqual(serialize_playbook(merged["playbook"]), expect["canonical"])
         if spec.get("unchanged"):
             self.assertEqual(serialize_playbook(merged["playbook"]), before)
+        if spec.get("changed"):
+            self.assertNotEqual(serialize_playbook(merged["playbook"]), before)
         self.assertEqual(serialize_playbook(playbook), before)
 
 

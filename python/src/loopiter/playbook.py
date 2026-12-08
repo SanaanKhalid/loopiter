@@ -24,7 +24,7 @@ _MAX_COUNTER = 2**53 - 1
 _ID_RE = re.compile(r"^b-(\d+)$")
 # Same set as Node, including U+FEFF and U+001C through U+001F.
 _SPACE = frozenset(
-    "\t\n\v\f\r \u001c\u001d\u001e\u001f\u00a0\u1680"
+    "\t\n\v\f\r \u001c\u001d\u001e\u001f\u0085\u00a0\u1680"
     "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
     "\u2028\u2029\u202f\u205f\u3000\ufeff"
 )
@@ -161,7 +161,7 @@ def merge_playbook(
     for index, raw in enumerate(operations):
         if index >= operation_limit:
             ignored.append({"index": index, "reason": "too_many"})
-            continue
+            break
         parsed = _parse_operation(raw)
         if not parsed["ok"]:
             ignored.append({"index": index, "reason": parsed["reason"]})

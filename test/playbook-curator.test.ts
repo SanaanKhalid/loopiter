@@ -31,7 +31,7 @@ interface Expectation {
 
 interface FixtureCase {
   name: string;
-  kind?: "feedback" | "fit" | "fit-noop" | "repeat-add" | "deep-nest";
+  kind?: "feedback" | "fit" | "fit-noop" | "fit-keep" | "repeat-add" | "deep-nest";
   input: unknown;
   loadOptions?: LoadPlaybookOptions;
   operations?: unknown[];
@@ -44,6 +44,7 @@ interface FixtureCase {
   repeatAdd?: number;
   nest?: number;
   unchanged?: boolean;
+  changed?: boolean;
   error?: string;
   expect?: Expectation;
 }
@@ -110,6 +111,20 @@ function run(spec: FixtureCase): void {
     assert.equal(serializePlaybook(playbook), before);
     return;
   }
+  if (spec.kind === "fit-keep") {
+    const merged = mergePlaybook(playbook, spec.operations ?? [], limits(spec));
+    const kept = {
+      version: 1 as const,
+      nextId: merged.playbook.nextId,
+      bullets: merged.playbook.bullets.slice(0, -1),
+    };
+    const fitted = fitPlaybook(merged.playbook, codePointLength(serializePlaybook(kept)), playbook);
+    assert.deepEqual(bulletTexts(fitted.bullets), bulletTexts(kept.bullets));
+    assert.equal(fitted.nextId, merged.playbook.nextId);
+    assert.notEqual(serializePlaybook(fitted), serializePlaybook(playbook));
+    assert.equal(serializePlaybook(playbook), before);
+    return;
+  }
   if (spec.kind === "repeat-add") {
     const count = spec.repeatAdd ?? 0;
     const operations = Array.from({ length: count }, (_, index) => ({
@@ -157,6 +172,7 @@ function run(spec: FixtureCase): void {
   assert.deepEqual(merged.playbook.bullets, expect.bullets);
   if (expect.canonical) assert.equal(serializePlaybook(merged.playbook), expect.canonical);
   if (spec.unchanged) assert.equal(serializePlaybook(merged.playbook), before);
+  if (spec.changed) assert.notEqual(serializePlaybook(merged.playbook), before);
   assert.equal(serializePlaybook(playbook), before);
 }
 
