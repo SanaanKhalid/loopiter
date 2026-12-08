@@ -9,7 +9,7 @@ import {
   type TaskView,
 } from "./messages.js";
 import { redactSecrets } from "../kb-qa/live.js";
-import { AuthStop, CapStop, type ChatModel, type ModelCallContext } from "./model.js";
+import { AuthStop, CapStop, secretValues, type ChatModel, type ModelCallContext } from "./model.js";
 import {
   fitText,
   STORED_TRACE_FIELD_CHARS,
@@ -74,7 +74,8 @@ export async function runEpisode(input: {
     const credential = taskCredentialValue(value);
     return credential ? [credential] : [];
   });
-  const secrets = [...new Set([...(input.secrets ?? []), ...taskSecrets])];
+  const configured = input.secrets ?? secretValues(process.env);
+  const secrets = [...new Set([...configured, ...taskSecrets])];
   const deliver = (episode: EpisodeResult, checks?: RequirementCheck[]): EpisodeResult => {
     if (!recordTrace) return episode;
     const stored = checks?.map((check) => storedCheck(check, secrets));
@@ -153,7 +154,7 @@ export async function runEpisode(input: {
         difficulty: score.difficulty,
         incomplete: false,
         stopReason: completed ? "completed" : "step_cap",
-        ...(score.closeWarning ? { closeWarning: score.closeWarning } : {}),
+        ...(score.closeWarning ? { closeWarning: redactStoredText(score.closeWarning, secrets) } : {}),
       },
       score.checks,
     );
@@ -168,8 +169,19 @@ export async function runEpisode(input: {
 /** Same shape as the failure-detail JWT rule. Values next to ordinary words are left alone. */
 const STORED_JWT = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
 
+/** Raw value plus its URL-encoded and JSON-escaped spellings. */
+function secretSpellings(secret: string): string[] {
+  if (secret.length < 4) return [];
+  const forms = [secret];
+  const encoded = encodeURIComponent(secret);
+  if (encoded !== secret) forms.push(encoded);
+  const escaped = JSON.stringify(secret).slice(1, -1);
+  if (escaped !== secret) forms.push(escaped);
+  return forms;
+}
+
 export function redactStoredText(text: string, secrets: readonly string[]): string {
-  return redactSecrets(text, secrets).replace(STORED_JWT, "[redacted]");
+  return redactSecrets(text, secrets.flatMap(secretSpellings)).replace(STORED_JWT, "[redacted]");
 }
 
 function storedText(text: string, secrets: readonly string[]): string {

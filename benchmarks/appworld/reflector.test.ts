@@ -4,10 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { FakeEnv } from "./env.js";
-import { plainMessages } from "./messages.js";
+import { plainMessages, taskCredentialValue } from "./messages.js";
 import { FakeChatModel } from "./model.js";
 import { runPlaybookGate } from "./playbook.js";
-import { runEpisode, type EpisodeResult } from "./react.js";
+import { redactStoredText, runEpisode, type EpisodeResult } from "./react.js";
 import { appendEpisode, readEpisodes } from "./report.js";
 import {
   assembleReflectorPrompt,
@@ -291,18 +291,19 @@ test("stored train traces and checks redact harness secrets and cap labels", asy
 
 test("a task credential in the trace is redacted in the episode and the reflector prompt", async () => {
   const credential = "synthetic-app-password-9f3a";
-  const token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzcG90aWZ5In0.signaturevalue";
-  const ordinary = "welcome";
+  const lettersOnly = "welcomepass";
+  const token = ["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiJzcG90aWZ5In0", "signaturevalue"].join(".");
+  const ordinary = "checklist";
   const env = new FakeEnv(splits, () => ({
     instruction: "Complete the task.",
     successOnComplete: false,
-    credentials: [credential, ordinary],
+    credentials: [credential, lettersOnly],
   }));
   const exec = env.exec.bind(env);
   const liveOutputs: string[] = [];
   env.exec = async (sessionId, code) => {
     const result = await exec(sessionId, code);
-    const output = `${result.output}\n${credential}\n${ordinary}\n${token}`;
+    const output = `${result.output}\n${credential}\n${lettersOnly}\n${ordinary}\n${token}`;
     liveOutputs.push(output);
     return { ...result, output };
   };
@@ -349,15 +350,145 @@ test("a task credential in the trace is redacted in the episode and the reflecto
   assert.ok(train.length > 0);
   const stored = JSON.stringify(train);
   assert.equal(stored.includes(credential), false);
+  assert.equal(stored.includes(lettersOnly), false);
   assert.equal(stored.includes(token), false);
   assert.match(stored, /\[redacted\]/);
-  assert.match(stored, /welcome/);
+  assert.match(stored, /checklist/);
   assert.equal(seen.length, 1);
   const prompt = seen[0] ?? "";
   assert.equal(prompt.includes(credential), false);
+  assert.equal(prompt.includes(lettersOnly), false);
   assert.equal(prompt.includes(token), false);
   assert.match(prompt, /\[redacted\]/);
-  assert.match(prompt, /welcome/);
+  assert.match(prompt, /checklist/);
+});
+
+test("declared credentials use a minimum length and encoded spellings are redacted", () => {
+  assert.equal(taskCredentialValue("welcome"), "welcome");
+  assert.equal(taskCredentialValue("pass"), "pass");
+  assert.equal(taskCredentialValue("ada"), null);
+  const secret = 'p"ss\\word';
+  const encoded = encodeURIComponent(secret);
+  const escaped = JSON.stringify(secret).slice(1, -1);
+  const text = redactStoredText(`raw ${secret} url ${encoded} json ${escaped} keep`, [secret]);
+  assert.equal(text.includes(secret), false);
+  assert.equal(text.includes(encoded), false);
+  assert.equal(text.includes(escaped), false);
+  assert.match(text, /\[redacted\]/);
+  assert.match(text, /keep/);
+});
+
+test("runEpisode and runPlaybookGate redact a harness secret when secrets is omitted", async () => {
+  const secret = "sk-direct-configured-secret";
+  const previous = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = secret;
+  try {
+    const env = new FakeEnv(splits);
+    const exec = env.exec.bind(env);
+    env.exec = async (sessionId, code) => {
+      const result = await exec(sessionId, code);
+      return { ...result, output: `${result.output}\n${secret}` };
+    };
+    const close = env.close.bind(env);
+    env.close = async (sessionId) => {
+      const score = await close(sessionId);
+      return { ...score, closeWarning: `closed ${secret}` };
+    };
+    const episode = await runEpisode({
+      env,
+      model: new FakeChatModel(() => `\`\`\`python\nprint("${secret}")\n\`\`\``),
+      taskId: "train_000",
+      arm: "baseline",
+      split: "train",
+      maxSteps: 1,
+      messagesFor: () => [{ role: "user", content: "Task" }],
+    });
+    const stored = JSON.stringify({
+      trace: episode.trace,
+      checks: episode.checks,
+      closeWarning: episode.closeWarning,
+    });
+    assert.equal(stored.includes(secret), false);
+    assert.match(stored, /\[redacted\]/);
+    assert.match(episode.closeWarning ?? "", /\[redacted\]/);
+
+    const seen: string[] = [];
+    const gateEnv = new FakeEnv(splits);
+    const gateExec = gateEnv.exec.bind(gateEnv);
+    gateEnv.exec = async (sessionId, code) => {
+      const result = await gateExec(sessionId, code);
+      return { ...result, output: `${result.output}\n${secret}` };
+    };
+    const gate = await runPlaybookGate({
+      env: gateEnv,
+      model: new FakeChatModel((messages) => {
+        const blob = messages.map((message) => message.content).join("\n");
+        if (blob.includes("You are the reflector")) {
+          seen.push(blob);
+          return "Paginate list calls.";
+        }
+        if (blob.includes("You are the curator")) return "[]";
+        return `\`\`\`python\nprint("${secret}")\n\`\`\``;
+      }),
+      ids: {
+        optimization: ["train_000", "train_001", "train_002", "train_003", "train_004"],
+        validation: ["dev_000", "dev_001", "dev_002", "dev_003", "dev_004"],
+        audit: ["dev_028", "dev_029", "dev_030", "dev_031", "dev_032"],
+      },
+      maxSteps: 1,
+      concurrency: 1,
+      baselineMessages: async () => [{ role: "user", content: "baseline" }],
+      perCallTokens: 8_000,
+    });
+    const train = JSON.stringify(gate.episodes.filter((row) => row.split === "train"));
+    assert.equal(train.includes(secret), false);
+    assert.match(train, /\[redacted\]/);
+    assert.equal(seen.length, 1);
+    assert.equal((seen[0] ?? "").includes(secret), false);
+    assert.match(seen[0] ?? "", /\[redacted\]/);
+  } finally {
+    if (previous === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = previous;
+  }
+});
+
+test("a reused train row is redacted with that task's credentials", async () => {
+  const credential = "synthetic-app-password-9f3a";
+  const seen: string[] = [];
+  const model = new FakeChatModel((messages) => {
+    const blob = messages.map((message) => message.content).join("\n");
+    if (blob.includes("You are the reflector")) {
+      seen.push(blob);
+      return "Paginate list calls.";
+    }
+    if (blob.includes("You are the curator")) return "[]";
+    return "```python\nprint(1)\n```";
+  });
+  const optimization = ["train_000", "train_001", "train_002", "train_003", "train_004"];
+  const env = new FakeEnv(splits, () => ({
+    instruction: "Complete the task.",
+    successOnComplete: false,
+    credentials: [credential],
+  }));
+  await runPlaybookGate({
+    env,
+    model,
+    ids: {
+      optimization,
+      validation: ["dev_000", "dev_001", "dev_002", "dev_003", "dev_004"],
+      audit: ["dev_028", "dev_029", "dev_030", "dev_031", "dev_032"],
+    },
+    maxSteps: 1,
+    concurrency: 1,
+    baselineMessages: async () => [{ role: "user", content: "baseline" }],
+    perCallTokens: 8_000,
+    priorEpisodes: optimization.map((taskId) => priorWithSecret(taskId, credential)),
+  });
+  assert.equal(seen.length, 1);
+  const prompt = seen[0] ?? "";
+  assert.equal(prompt.includes(credential), false);
+  assert.match(prompt, /\[redacted\]/);
+  assert.equal(env.closeAttempts.includes("train_000"), false);
 });
 
 test("a reused train row is redacted before it reaches the reflector", async () => {

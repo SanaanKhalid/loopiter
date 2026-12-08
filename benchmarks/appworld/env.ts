@@ -31,6 +31,8 @@ export interface EnvClient {
   open(taskId: string, experimentName?: string): Promise<TaskView & { sessionId: string }>;
   exec(sessionId: string, code: string): Promise<ExecResult>;
   close(sessionId: string): Promise<TaskScore>;
+  /** Known task credentials. Does not start or score an episode. */
+  credentials(taskId: string): Promise<readonly string[]>;
   solution(taskId: string): Promise<DemoExample>;
   render(sessionId: string, promptPath: string): Promise<ChatMessage[]>;
   closeAll(): Promise<void>;
@@ -308,6 +310,21 @@ export class PythonEnv implements EnvClient {
     }
   }
 
+  async credentials(taskId: string): Promise<readonly string[]> {
+    return this.withProcess(async (process) => {
+      const result = asRecord(
+        await process.request({
+          op: "credentials",
+          task_id: taskId,
+          experiment_name: "loopiter-credential-read",
+          source: this.source,
+        }),
+        "credentials",
+      );
+      return credentialList(result.credentials);
+    });
+  }
+
   async solution(taskId: string): Promise<DemoExample> {
     return this.withProcess(async (process) => {
       const result = asRecord(await process.request({ op: "solution", task_id: taskId }), "solution");
@@ -428,13 +445,17 @@ function supervisorOf(value: unknown): TaskView["supervisor"] {
   };
 }
 
-function credentialFields(value: unknown): { credentials: string[] } | Record<string, never> {
-  if (!Array.isArray(value)) return {};
-  const credentials = value.flatMap((item) => {
+function credentialList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item) => {
     if (typeof item !== "string") return [];
     const credential = taskCredentialValue(item);
     return credential ? [credential] : [];
   });
+}
+
+function credentialFields(value: unknown): { credentials: string[] } | Record<string, never> {
+  const credentials = credentialList(value);
   return credentials.length > 0 ? { credentials } : {};
 }
 
@@ -587,6 +608,21 @@ export class FakeEnv implements EnvClient {
         ? [{ requirement: "task completed", passed: true, message: "" }]
         : [{ requirement: "task completed", passed: false, message: "agent did not finish the task" }],
     };
+  }
+
+  async credentials(taskId: string): Promise<readonly string[]> {
+    const admitted =
+      this.mode === "test_challenge"
+        ? this.challengeIds
+        : [...this.splits.train, ...this.splits.dev, ...this.splits.test_normal];
+    if (!admitted.includes(taskId)) {
+      throw new Error(
+        this.mode === "test_challenge"
+          ? "Task is not in test_challenge."
+          : "Task is not in train, dev, or test_normal.",
+      );
+    }
+    return credentialList(this.tasks(taskId).credentials);
   }
 
   async solution(taskId: string): Promise<DemoExample> {

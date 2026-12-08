@@ -550,7 +550,7 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
         self.assertNotIn("spotify", found)
 
         class PlainTask:
-            supervisor = {"password": "welcome", "first_name": "Ada"}
+            supervisor = {"password": "ada", "first_name": "Ada"}
             ground_truth = None
 
         class PlainWorld:
@@ -559,9 +559,59 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
 
         self.assertEqual(self.bridge.task_credentials(PlainWorld()), [])
 
+        class LettersTask:
+            supervisor = {"password": "welcome"}
+            ground_truth = None
+
+        class LettersWorld:
+            task = LettersTask()
+            models = None
+
+        self.assertIn("welcome", self.bridge.task_credentials(LettersWorld()))
+
+        class NestedTask:
+            supervisor = {
+                "access_token": ["synthetic-token-91ab"],
+                "password": {"current": "synthetic-nested-pass-7k"},
+            }
+            ground_truth = None
+
+        class NestedWorld:
+            task = NestedTask()
+            models = None
+
+        nested = self.bridge.task_credentials(NestedWorld())
+        self.assertIn("synthetic-token-91ab", nested)
+        self.assertIn("synthetic-nested-pass-7k", nested)
+
+    def test_declared_credentials_use_a_minimum_length_and_encoded_spellings(self):
+        self.assertEqual(self.bridge._credential_text("welcome"), "welcome")
+        self.assertEqual(self.bridge._credential_text("pass"), "pass")
+        self.assertIsNone(self.bridge._credential_text("ada"))
+        secret = 'p"ss\\word'
+        encoded = self.bridge._secret_spellings(secret)
+        text = " ".join(["raw", secret, "url", encoded[1], "json", encoded[2], "keep"])
+        redacted = self.bridge.redact_trace(text, [secret])
+        self.assertNotIn(secret, redacted)
+        self.assertNotIn(encoded[1], redacted)
+        self.assertNotIn(encoded[2], redacted)
+        self.assertIn("[redacted]", redacted)
+        self.assertIn("keep", redacted)
+
+    def test_release_does_not_score_the_task(self):
+        world = FakeWorld()
+        called = []
+        world.evaluate = lambda: called.append(True)
+        self.bridge.worker_state["world"] = world
+        result = self.bridge.worker_release()
+        self.assertEqual(result["released"], True)
+        self.assertEqual(called, [])
+        self.assertTrue(world.closed)
+        self.assertNotIn("world", self.bridge.worker_state)
+
     def test_check_trace_redacts_task_credentials_and_tokens(self):
         credential = "synthetic-app-password-9f3a"
-        token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzcG90aWZ5In0.signaturevalue"
+        token = ".".join(("eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiJzcG90aWZ5In0", "signaturevalue"))
         self.bridge.worker_state["credentials"] = [credential, "welcome"]
         world = FakeWorld()
         tracker = Tracker()
@@ -569,7 +619,7 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
         tracker.failures = [
             {
                 "requirement": f"answer matches {credential}",
-                "trace": f"HEAD {credential} {token} welcome TAIL",
+                "trace": f"HEAD {credential} {token} welcome checklist TAIL",
                 "label": credential,
             }
         ]
@@ -588,7 +638,8 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
         self.assertNotIn(credential, blob)
         self.assertNotIn(token, blob)
         self.assertIn("[redacted]", blob)
-        self.assertIn("welcome", failed["message"])
+        self.assertNotIn("welcome", failed["message"])
+        self.assertIn("checklist", failed["message"])
         self.assertIn("HEAD", failed["message"])
         self.assertIn("TAIL", failed["message"])
         self.assertNotIn("credentials", self.bridge.worker_state)

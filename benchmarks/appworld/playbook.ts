@@ -28,7 +28,7 @@ import {
 } from "./constants.js";
 import type { EnvClient } from "./env.js";
 import { appendSystem, playbookBlock, type ChatMessage, type TaskView } from "./messages.js";
-import { CapStop, type ChatModel, type ModelCallContext } from "./model.js";
+import { CapStop, secretValues, type ChatModel, type ModelCallContext } from "./model.js";
 import { redactStoredText, runEpisode, type EpisodeResult, type EpisodeSplit } from "./react.js";
 import {
   assembleReflectorPrompt,
@@ -337,6 +337,15 @@ function storedText(text: string, secrets: readonly string[]): string {
   return fitText(redactStoredText(text, secrets), STORED_TRACE_FIELD_CHARS);
 }
 
+async function secretsForReusedRow(
+  env: EnvClient,
+  taskId: string,
+  secrets: readonly string[],
+): Promise<string[]> {
+  const extra = await env.credentials(taskId);
+  return [...new Set([...secrets, ...extra])];
+}
+
 function priorEpisode(
   episodes: readonly EpisodeResult[],
   arm: ArmName,
@@ -373,9 +382,10 @@ export async function runPlaybookGate(input: {
   onEpisode?: (episode: EpisodeResult) => Promise<void> | void;
   /** Unicode code points for the reflector system text plus the user text. */
   reflectorPromptChars?: number;
-  /** Same secret list the harness uses for stored errors. Applied to traces and checks. */
+  /** Provider secrets. Omitted means the harness secret list. An explicit list replaces that default. */
   secrets?: readonly string[];
 }): Promise<PlaybookGate> {
+  const harnessSecrets = input.secrets ?? secretValues(process.env);
   const episodes: EpisodeResult[] = [];
   const halted = { cap: false, capReason: "total_cap" as CapStop["reason"] };
   let reflectorText = "";
@@ -425,14 +435,19 @@ export async function runPlaybookGate(input: {
             maxSteps: input.maxSteps,
             messagesFor: input.baselineMessages,
             context: callContext(context, input.signal),
-            ...(input.secrets ? { secrets: input.secrets } : {}),
+            secrets: harnessSecrets,
           },
           episodes,
           halted,
           input.onEpisode,
         );
+        // A row stored earlier does not carry this task's credentials. Read them
+        // again, without scoring, before the reflector sees the trace.
+        const secrets = prior
+          ? await secretsForReusedRow(input.env, taskId, harnessSecrets)
+          : harnessSecrets;
         // Trajectories stay on these optimization ids. Held-out rows are not included.
-        tasks.push(reflectorTask(episode, input.secrets ?? []));
+        tasks.push(reflectorTask(episode, secrets));
       });
       const prompt = assembleReflectorPrompt(tasks, {
         maxChars: input.reflectorPromptChars ?? DEFAULT_REFLECTOR_PROMPT_CHARS,
@@ -490,7 +505,7 @@ export async function runPlaybookGate(input: {
               maxSteps: input.maxSteps,
               messagesFor: incumbentMessages,
               context: callContext(context, input.signal),
-              ...(input.secrets ? { secrets: input.secrets } : {}),
+              secrets: harnessSecrets,
             },
             episodes,
             halted,
@@ -513,7 +528,7 @@ export async function runPlaybookGate(input: {
             maxSteps: input.maxSteps,
             messagesFor: async (task) => appendSystem(await input.baselineMessages(task), extra),
             context: callContext(context, input.signal),
-            ...(input.secrets ? { secrets: input.secrets } : {}),
+            secrets: harnessSecrets,
           },
           episodes,
           halted,

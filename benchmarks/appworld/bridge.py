@@ -112,20 +112,6 @@ _SECRET_KEYS = frozenset(
         "password_reset_code",
     }
 )
-_CREDENTIAL_PLACEHOLDERS = frozenset(
-    {
-        "string",
-        "password",
-        "token",
-        "none",
-        "null",
-        "true",
-        "false",
-        "integer",
-        "number",
-        "boolean",
-    }
-)
 # Same JWT shape the failure-detail rules use. Ordinary words are not matched.
 _JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
 
@@ -138,18 +124,28 @@ def _secret_key(key: object) -> bool:
 
 
 def _credential_text(value: object) -> str | None:
-    """Keep a task credential when it is unlikely to be an ordinary word."""
+    """A declared task credential. Values shorter than 4 characters are left alone."""
     if not isinstance(value, str):
         return None
     text = value.strip()
-    if len(text) < 6 or text.lower() in _CREDENTIAL_PLACEHOLDERS:
-        return None
-    letter = any(char.isalpha() for char in text)
-    digit = any(char.isdigit() for char in text)
-    symbol = any(not char.isalnum() for char in text)
-    if not letter or not (digit or symbol):
+    if len(text) < 4:
         return None
     return text
+
+
+def _secret_spellings(secret: str) -> list[str]:
+    """Raw value plus its URL-encoded and JSON-escaped spellings."""
+    from urllib.parse import quote
+
+    forms = [secret]
+    # quote leaves letters, digits, and _.- unescaped. The safe set matches encodeURIComponent.
+    encoded = quote(secret, safe="!~*'()")
+    if encoded != secret:
+        forms.append(encoded)
+    escaped = json.dumps(secret, ensure_ascii=False)[1:-1]
+    if escaped != secret and escaped not in forms:
+        forms.append(escaped)
+    return forms
 
 
 def _add_secret(value: object, found: set[str]) -> None:
@@ -158,19 +154,25 @@ def _add_secret(value: object, found: set[str]) -> None:
         found.add(text)
 
 
-def _walk_secrets(value: object, found: set[str], depth: int) -> None:
-    if depth > 6 or value is None or isinstance(value, str):
+def _walk_secrets(value: object, found: set[str], depth: int, secret: bool = False) -> None:
+    if depth > 6 or value is None:
+        return
+    if isinstance(value, str):
+        if secret:
+            _add_secret(value, found)
         return
     if isinstance(value, dict):
         for key, item in value.items():
-            if _secret_key(key):
-                _add_secret(item, found)
+            nested = secret or _secret_key(key)
+            if isinstance(item, str):
+                if nested:
+                    _add_secret(item, found)
             else:
-                _walk_secrets(item, found, depth + 1)
+                _walk_secrets(item, found, depth + 1, nested)
         return
     if isinstance(value, (list, tuple)):
         for item in value:
-            _walk_secrets(item, found, depth + 1)
+            _walk_secrets(item, found, depth + 1, secret)
         return
     to_dict = getattr(value, "to_dict", None)
     if callable(to_dict):
@@ -179,7 +181,7 @@ def _walk_secrets(value: object, found: set[str], depth: int) -> None:
         except Exception:
             data = None
         if isinstance(data, dict):
-            _walk_secrets(data, found, depth + 1)
+            _walk_secrets(data, found, depth + 1, secret)
             return
     keys = getattr(value, "keys", None)
     if callable(keys):
@@ -188,14 +190,17 @@ def _walk_secrets(value: object, found: set[str], depth: int) -> None:
         except Exception:
             data = None
         if isinstance(data, dict):
-            _walk_secrets(data, found, depth + 1)
+            _walk_secrets(data, found, depth + 1, secret)
             return
     for key in _SECRET_KEYS:
         try:
             item = getattr(value, key)
         except Exception:
             continue
-        _add_secret(item, found)
+        if isinstance(item, str):
+            _add_secret(item, found)
+        else:
+            _walk_secrets(item, found, depth + 1, True)
 
 
 def _model_rows(model: object) -> list[object]:
@@ -263,10 +268,10 @@ def redact_trace(text: str, secrets: object) -> str:
         for item in secrets:
             credential = _credential_text(item)
             if credential:
-                values.append(credential)
-    values.sort(key=len, reverse=True)
+                values.extend(_secret_spellings(credential))
+    ordered = sorted(set(values), key=len, reverse=True)
     redacted = text
-    for secret in values:
+    for secret in ordered:
         redacted = redacted.replace(secret, "[redacted]")
     return _JWT.sub("[redacted]", redacted)
 
@@ -462,6 +467,42 @@ def exec_code(session: str, code: str) -> dict:
     return worker.call({"op": "exec", "code": "" if code is None else str(code)})
 
 
+def credentials_for(task_id: str, experiment_name: str, source: object = "official") -> dict:
+    """Read task credentials and drop the world without scoring."""
+    require_task(task_id, source)
+    worker = SessionWorker()
+    try:
+        opened = worker.call(
+            {
+                "op": "open",
+                "task_id": task_id,
+                "experiment_name": sanitize_experiment_name(experiment_name),
+            }
+        )
+        creds = opened.get("credentials")
+        try:
+            worker.call({"op": "release"})
+        except Exception:
+            pass
+        if not isinstance(creds, list):
+            creds = []
+        return {"credentials": [item for item in creds if isinstance(item, str)]}
+    finally:
+        worker.close()
+
+
+def release_world(session: str) -> dict:
+    """Drop a session without scoring it. Used when only credentials were read."""
+    worker = SESSIONS.pop(session, None)
+    if not isinstance(worker, SessionWorker):
+        raise RuntimeError("Unknown environment session.")
+    try:
+        result = worker.call({"op": "release"})
+    finally:
+        worker.close()
+    return result if isinstance(result, dict) else {"released": True}
+
+
 def close_world(session: str) -> dict:
     worker = SESSIONS.pop(session, None)
     if not isinstance(worker, SessionWorker):
@@ -567,6 +608,22 @@ def handle(request: dict) -> None:
         return
     if op == "close":
         emit({"id": request_id, "ok": True, "result": close_world(str(request.get("session", "")))})
+        return
+    if op == "release":
+        emit({"id": request_id, "ok": True, "result": release_world(str(request.get("session", "")))})
+        return
+    if op == "credentials":
+        emit(
+            {
+                "id": request_id,
+                "ok": True,
+                "result": credentials_for(
+                    str(request.get("task_id", "")),
+                    str(request.get("experiment_name", "")),
+                    request.get("source", "official"),
+                ),
+            }
+        )
         return
     if op == "solution":
         emit({"id": request_id, "ok": True, "result": solution_for(str(request.get("task_id", "")))})
@@ -843,6 +900,17 @@ def worker_close() -> dict:
         _remove_task_base_dbs(base_dbs)
 
 
+def worker_release() -> dict:
+    """Close the world without evaluation so a credential read does not score the task."""
+    world = worker_state.pop("world", None)
+    base_dbs = worker_state.pop("base_dbs", None)
+    worker_state.pop("credentials", None)
+    if world is not None:
+        _close_world(world)
+    _remove_task_base_dbs(base_dbs)
+    return {"released": True}
+
+
 def worker_probe() -> dict:
     if os.environ.get("LOOPITER_BRIDGE_TEST") != "1":
         raise RuntimeError("Unknown bridge operation.")
@@ -972,6 +1040,8 @@ def worker_main() -> None:
                 result = worker_exec(str(request.get("code", "")))
             elif op == "close":
                 result = worker_close()
+            elif op == "release":
+                result = worker_release()
             elif op == "render":
                 world = worker_state.get("world")
                 if world is None:
