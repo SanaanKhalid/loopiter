@@ -78,7 +78,7 @@ class PlaybookCuratorTest(unittest.TestCase):
             self.assertEqual(len(shorter["bullets"]), max(0, keep - 1))
             emptied = fit_playbook(playbook, 0)
             self.assertEqual(emptied["bullets"], [])
-            self.assertEqual(emptied["nextId"], 1)
+            self.assertEqual(emptied["nextId"], playbook["nextId"])
             self.assertEqual(serialize_playbook(playbook), before)
             return
         if spec.get("kind") == "fit-noop":

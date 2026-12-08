@@ -99,7 +99,7 @@ function run(spec: FixtureCase): void {
     assert.equal(shorter.bullets.length, Math.max(0, keep - 1));
     const emptied = fitPlaybook(playbook, 0);
     assert.deepEqual(emptied.bullets, []);
-    assert.equal(emptied.nextId, 1);
+    assert.equal(emptied.nextId, playbook.nextId);
     assert.equal(serializePlaybook(playbook), before);
     return;
   }

@@ -123,7 +123,7 @@ def fit_playbook(
     while code_point_length(serialize_playbook(current)) > max_code_points and current["bullets"]:
         current = {**current, "bullets": current["bullets"][:-1]}
     if code_point_length(serialize_playbook(current)) > max_code_points:
-        current = empty_playbook()
+        current = {"version": PLAYBOOK_VERSION, "nextId": playbook["nextId"], "bullets": []}
     if baseline is not None and _same_bullets(current["bullets"], baseline["bullets"]):
         return _clone(baseline)
     return current

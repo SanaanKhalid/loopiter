@@ -168,7 +168,8 @@ export function fitPlaybook(playbook: Playbook, maxCodePoints: number, baseline?
   let current = clonePlaybook(playbook);
   while (codePointLength(serializePlaybook(current)) > maxCodePoints && current.bullets.length > 0)
     current = { ...current, bullets: current.bullets.slice(0, -1) };
-  if (codePointLength(serializePlaybook(current)) > maxCodePoints) current = emptyPlaybook();
+  if (codePointLength(serializePlaybook(current)) > maxCodePoints)
+    current = { version: PLAYBOOK_VERSION, nextId: playbook.nextId, bullets: [] };
   if (baseline && sameBullets(current.bullets, baseline.bullets)) return clonePlaybook(baseline);
   return current;
 }
