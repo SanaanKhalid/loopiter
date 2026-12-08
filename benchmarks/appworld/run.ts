@@ -52,6 +52,7 @@ import {
   usdToMicro,
   type ChatModel,
 } from "./model.js";
+import { emptyRejectionLedger } from "../../src/acceptance-gate.js";
 import { bulletsFromRules, runPlaybookGate, type PlaybookGate } from "./playbook.js";
 import {
   armReport,
@@ -381,10 +382,12 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
               required: null,
               validation: null,
               audit: null,
+              rejections: emptyRejectionLedger(),
             },
           },
         };
       } else {
+        const earlier = await readPlaybookEvidence(options.reportDir);
         playbook = await runPlaybookGate({
           env: options.env,
           model: options.model,
@@ -402,6 +405,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
           perCallTokens: options.perCallTokens ?? 500_000,
           ...(seeded ? { seed: "strong" as const, initialBullets: bulletsFromRules(STRONG_PROMPT) } : {}),
           priorEpisodes: traces,
+          ...(earlier ? { priorRejections: earlier.decision.rejections } : {}),
           ...(options.stepTimeoutMs === undefined ? {} : { stepTimeoutMs: options.stepTimeoutMs }),
           ...(options.signal ? { signal: options.signal } : {}),
           runId,

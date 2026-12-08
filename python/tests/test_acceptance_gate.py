@@ -7,7 +7,17 @@ import unittest
 from pathlib import Path
 
 from loopiter import LoopiterError
-from loopiter.acceptance_gate import decide_acceptance, minimum_decisive_floor
+from loopiter.acceptance_gate import (
+    REJECTION_LEDGER_LIMIT,
+    decide_acceptance,
+    headroom_decisive_requirement,
+    ledger_blocks,
+    load_rejection_ledger,
+    minimum_decisive_floor,
+    rejection_edit,
+    rejection_proposal_key,
+    remember_rejection,
+)
 from loopiter.decision_explain import (
     explain_decision_text,
     format_explanation,
@@ -537,6 +547,98 @@ class AcceptanceGateTest(unittest.TestCase):
         }
         with self.assertRaises(LoopiterError):
             compare(missing, rows, confidence, False)
+
+    def test_headroom_floor_accepts_a_real_gain_and_rejects_noise(self):
+        self.assertEqual(headroom_decisive_requirement(5, 12, 60), 5)
+        self.assertEqual(headroom_decisive_requirement(5, 4, 60), 4)
+        self.assertEqual(headroom_decisive_requirement(5, 0, 60), 5)
+        rule = {
+            "minimum_effect": 0,
+            "confidence": 0.9,
+            "samples": 500,
+            "seed": 17,
+            "minimum_items": 0,
+            "minimum_decisive": 5,
+            "decisive_floor": "headroom",
+            "solved_score": 1,
+            "max_regressions": 1,
+        }
+        obvious = decide_acceptance(
+            [*self._rows(12, 0, 1), *self._rows(48, 1, 1, start=12)], parameters=rule
+        )
+        self.assertTrue(obvious["accept"])
+        self.assertEqual(obvious["reason"], "accepted")
+        self.assertEqual(obvious["item_count"], 60)
+        self.assertEqual(obvious["headroom"], 12)
+        self.assertEqual(obvious["regressions"], 0)
+        self.assertGreater(obvious["lower"], 0)
+        capped = decide_acceptance(
+            [*self._rows(4, 0, 1), *self._rows(56, 1, 1, start=4)], parameters=rule
+        )
+        self.assertTrue(capped["accept"])
+        self.assertEqual(capped["required"], 4)
+        self.assertGreater(capped["lower"], 0)
+        noisy_rule = {**rule, "max_regressions": 15}
+        noisy = decide_acceptance(
+            [*self._rows(16, 0, 1), *self._rows(15, 1, 0, start=16)], parameters=noisy_rule
+        )
+        self.assertFalse(noisy["accept"])
+        self.assertEqual(noisy["reason"], "below_minimum_effect")
+        self.assertLessEqual(noisy["lower"], 0)
+        guarded = decide_acceptance(
+            [
+                *self._rows(20, 0, 1),
+                *self._rows(2, 1, 0, start=20),
+                *self._rows(38, 1, 1, start=22),
+            ],
+            parameters=rule,
+        )
+        self.assertFalse(guarded["accept"])
+        self.assertEqual(guarded["reason"], "regression_guard")
+        self.assertEqual(guarded["regressions"], 2)
+        self.assertGreater(guarded["lower"], 0)
+
+    def test_rejection_ledger_blocks_a_repeated_proposal(self):
+        proposal = {"bullets": "try the other order"}
+        edit = rejection_edit(
+            proposal,
+            "regression_guard",
+            0.2,
+            0.1,
+            0.3,
+            12,
+            5,
+            2,
+            60,
+        )
+        self.assertEqual(edit["proposal"], rejection_proposal_key(proposal))
+        self.assertIn("try the other order", edit["summary"])
+        ledger = remember_rejection({"entries": []}, edit)
+        self.assertTrue(ledger_blocks(ledger, edit["proposal"]))
+        self.assertFalse(ledger_blocks(ledger, rejection_proposal_key({"bullets": "other"})))
+        updated = rejection_edit(proposal, "below_minimum_effect", 0.01, -0.02, 0.04, 31, 5, 15, 31)
+        ledger = remember_rejection(ledger, updated)
+        self.assertEqual(len(ledger["entries"]), 1)
+        self.assertEqual(ledger["entries"][0]["reason"], "below_minimum_effect")
+        self.assertEqual(load_rejection_ledger(json.loads(json.dumps(ledger))), ledger)
+        with self.assertRaises(ValueError):
+            load_rejection_ledger({"entries": [{"proposal": "nope"}]})
+        rows = [
+            rejection_edit({"id": index}, "below_minimum_effect", 0, 0, 0, 10, 5, None, 60)
+            for index in range(REJECTION_LEDGER_LIMIT + 3)
+        ]
+        full = {"entries": []}
+        for row in rows:
+            full = remember_rejection(full, row)
+        self.assertEqual(len(full["entries"]), REJECTION_LEDGER_LIMIT)
+        self.assertFalse(ledger_blocks(full, rows[0]["proposal"]))
+        self.assertTrue(ledger_blocks(full, rows[-1]["proposal"]))
+
+    def _rows(self, count, incumbent, candidate, start=0):
+        return [
+            {"id": f"item-{start + index}", "incumbent": incumbent, "candidate": candidate}
+            for index in range(count)
+        ]
 
     def policy(self):
         return {

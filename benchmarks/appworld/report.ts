@@ -7,6 +7,7 @@ import {
   type PairedBootstrapInterval,
 } from "../public/analysis.js";
 import type { ArmName } from "./constants.js";
+import { loadRejectionLedger } from "../../src/acceptance-gate.js";
 import type { PlaybookEvidence } from "./playbook.js";
 import type { EpisodeResult } from "./react.js";
 
@@ -122,6 +123,7 @@ export async function readPlaybookEvidence(directory: string): Promise<PlaybookE
     const candidate = JSON.parse(await readFile(join(directory, PLAYBOOK_CANDIDATE_FILE), "utf8")) as PlaybookEvidence["candidate"];
     const decision = JSON.parse(await readFile(join(directory, PLAYBOOK_DECISION_FILE), "utf8")) as PlaybookEvidence["decision"];
     if (!candidate || !Array.isArray(candidate.bullets) || !decision) return null;
+    decision.rejections = loadRejectionLedger(decision.rejections);
     return { candidate, decision };
   } catch {
     return null;

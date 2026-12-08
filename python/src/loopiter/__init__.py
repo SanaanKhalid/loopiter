@@ -3,10 +3,15 @@
 from ._validation import LoopiterError, fingerprint
 from .acceptance_gate import (
     decide_retention,
+    empty_rejection_ledger,
     empty_retention_ledger,
+    headroom_decisive_requirement,
+    ledger_blocks,
+    load_rejection_ledger,
     load_retention_ledger,
     next_best_ever,
     not_measured_retention,
+    remember_rejection,
     remember_retention_decision,
 )
 from .client import DeploymentAdapter, FeedbackLoop
@@ -46,7 +51,11 @@ __all__ = [
     "check_eval_leakage",
     "compare",
     "decide_retention",
+    "empty_rejection_ledger",
     "empty_retention_ledger",
+    "headroom_decisive_requirement",
+    "ledger_blocks",
+    "load_rejection_ledger",
     "load_retention_ledger",
     "lock_eval_set",
     "minimum_certifiable_audit_units",
@@ -55,6 +64,7 @@ __all__ = [
     "verify_eval_lock",
     "prepare_dataset",
     "promotion_retention",
+    "remember_rejection",
     "remember_retention_decision",
     "validate_change",
     "validate_policy",

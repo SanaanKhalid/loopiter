@@ -1,5 +1,12 @@
 import { createHash } from "node:crypto";
-import { minimumDecisiveFloor } from "../../src/acceptance-gate.js";
+import {
+  emptyRejectionLedger,
+  ledgerBlocks,
+  loadRejectionLedger,
+  rejectionProposalKey,
+  type RejectionLedger,
+  minimumDecisiveFloor,
+} from "../../src/acceptance-gate.js";
 import type {
   AutonomyPolicy,
   CallbackContext,
@@ -82,6 +89,8 @@ export interface PlaybookEvidence {
     required: number | null;
     validation: PlaybookSplitDecision | null;
     audit: PlaybookSplitDecision | null;
+    /** Refused edits, including those loaded from an earlier decision file. */
+    rejections: RejectionLedger;
   };
 }
 
@@ -184,6 +193,8 @@ export function playbookPolicy(input: {
       minimumItems: 0,
       minimumValidationDecisive: decisive,
       minimumAuditDecisive: decisive,
+      decisiveFloor: "headroom",
+      maxRegressions: 1,
     },
     guardrails: [
       { metric: "accuracy", comparator: "gte", value: 0 },
@@ -220,6 +231,18 @@ export function playbookPolicy(input: {
     maximumProposalCalls: 1,
     maximumConsecutiveFailures: 3,
   };
+}
+
+function curatorPrompt(
+  current: readonly string[],
+  lessons: string,
+  seeded: boolean,
+  rejections: RejectionLedger,
+): string {
+  const body = seeded ? `Current playbook:\n${JSON.stringify(current)}\n\n${lessons}` : lessons;
+  if (rejections.entries.length === 0) return body;
+  const refused = rejections.entries.map((entry) => `${entry.summary} (${entry.reason})`).join("\n");
+  return `${body}\n\nDo not repeat a rejected edit:\n${refused}`;
 }
 
 function row(taskId: string, occurredAt: string): DatasetRow {
@@ -333,6 +356,8 @@ export async function runPlaybookGate(input: {
   initialBullets?: readonly string[];
   /** Episodes already scored in this run. Propose and the gate reuse matching rows. */
   priorEpisodes?: readonly EpisodeResult[];
+  /** Rejected edits from an earlier decision file. The same proposal is not submitted again. */
+  priorRejections?: RejectionLedger;
   onEpisode?: (episode: EpisodeResult) => Promise<void> | void;
 }): Promise<PlaybookGate> {
   const episodes: EpisodeResult[] = [];
@@ -343,6 +368,7 @@ export async function runPlaybookGate(input: {
   const incumbent: PlaybookIncumbent = input.seed === "strong" ? "strong" : "baseline";
   const incumbentMessages = input.incumbentMessages ?? input.baselineMessages;
   const seedBullets = [...(input.initialBullets ?? [])];
+  const priorRejections = input.priorRejections ?? emptyRejectionLedger();
   const referenceScore = new Map<string, number>();
   const registry = new PlaybookRegistry(seedBullets);
   const policy = playbookPolicy({
@@ -416,10 +442,7 @@ export async function runPlaybookGate(input: {
           },
           {
             role: "user",
-            content:
-              seedBullets.length > 0
-                ? `Current playbook:\n${JSON.stringify(current)}\n\n${lessons.text}`
-                : lessons.text,
+            content: curatorPrompt(current, lessons.text, seedBullets.length > 0, priorRejections),
           },
         ],
         callContext(context, input.signal),
@@ -427,6 +450,10 @@ export async function runPlaybookGate(input: {
       reflectorText = lessons.text;
       curatorText = curated.text;
       const encoded = encodeBullets(parseBullets(curated.text));
+      if (ledgerBlocks(priorRejections, rejectionProposalKey(encoded))) {
+        proposedBullets = [];
+        return [];
+      }
       proposedBullets = decodeBullets(encoded);
       return [encoded];
     },
@@ -510,11 +537,27 @@ export async function runPlaybookGate(input: {
     },
   };
   registry.fingerprint = () => hash(configuration);
+  const clock = input.clock ?? (() => new Date("2026-04-15T12:00:00.000Z"));
   const loop = new FeedbackLoop({
     store: new InMemoryStore(),
     namespace: "appworld-playbook",
-    clock: input.clock ?? (() => new Date("2026-04-15T12:00:00.000Z")),
+    clock,
   });
+  if (priorRejections.entries.length > 0) {
+    const now = clock().toISOString();
+    const targetKey = `target:${hash(policy.target)}`;
+    await loop.store.transaction("appworld-playbook", async (tx) => {
+      await tx.insert("coordination", {
+        id: targetKey,
+        namespace: "appworld-playbook",
+        revision: 1,
+        createdAt: now,
+        updatedAt: now,
+        format: 1,
+        data: { rejections: priorRejections as unknown as JsonValue },
+      });
+    });
+  }
   const stepTimeoutMs = input.stepTimeoutMs ?? 120_000;
   const controller = new ImprovementController(loop, {
     mode: "experiment",
@@ -548,6 +591,11 @@ export async function runPlaybookGate(input: {
   const comparisons = stored?.data.comparisons ?? {};
   const validationComparison = candidateId ? comparisons[candidateId] : undefined;
   const acceptance = stored?.data.acceptance;
+  const targetKey = `target:${hash(policy.target)}`;
+  const coordination = await loop.store.transaction("appworld-playbook", (tx) =>
+    tx.get("coordination", targetKey),
+  );
+  const rejections = loadRejectionLedger(coordination?.data.rejections ?? priorRejections);
   const evidence: PlaybookEvidence = {
     candidate: {
       bullets: proposedBullets,
@@ -572,6 +620,7 @@ export async function runPlaybookGate(input: {
         policy.objective.minimumAuditDecisive ?? null,
         acceptance?.split === "audit" ? acceptance : undefined,
       ),
+      rejections,
     },
   };
   return {

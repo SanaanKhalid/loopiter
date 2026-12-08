@@ -435,6 +435,18 @@ class ImprovementTests(unittest.IsolatedAsyncioTestCase):
             validate_policy(bad_flag)
         self.assertEqual(flag_error.exception.code, "invalid_policy")
         validate_policy(deepcopy(FIXTURES["policy"]))
+        headroom = deepcopy(base)
+        headroom["objective"] = {
+            **headroom["objective"],
+            "decisive_floor": "headroom",
+            "max_regressions": 1,
+        }
+        validate_policy(headroom)
+        fixed_guard = deepcopy(FIXTURES["policy"])
+        fixed_guard["objective"] = {**fixed_guard["objective"], "max_regressions": 1}
+        with self.assertRaises(LoopiterError) as guard_error:
+            validate_policy(fixed_guard)
+        self.assertEqual(guard_error.exception.code, "invalid_policy")
         kept = deepcopy(base)
         kept["objective"] = {**kept["objective"], "retention": {"margin": 0.02}}
         validate_policy(kept)

@@ -1,3 +1,5 @@
+import { hash, stableJson } from "./utils.js";
+
 /**
  * Acceptance rule for a candidate versus the incumbent on the same items.
  * The lower bound of a two-sided interval must clear `minimumEffect`.
@@ -9,8 +11,15 @@
  * accept a one-sided difference; callers that need a floor set `minimumItems`
  * or the policy unit counts. `minimumDecisive` counts items whose scores
  * differ. Below that count the outcome is `insufficient` and the interval is
- * not used. 0 leaves that guard off. Aggregate counts, used only when no
- * paired items are supplied, use a Newcombe interval built from Wilson bounds.
+ * not used. 0 leaves that guard off. `decisiveFloor: "headroom"` caps that
+ * count at the items the incumbent has not already solved, which cannot
+ * exceed the set size. The sign-test count stays the ceiling, and it stays
+ * in force when nothing is left to gain. The lower bound is not relaxed.
+ * `maxRegressions` rejects a candidate that makes more solved items worse
+ * than that count. Omitted, the regression guard is off. Aggregate counts,
+ * used only when no paired items are supplied, use a Newcombe interval built
+ * from Wilson bounds. Those counts have no per-item pass or fail, so neither
+ * the headroom cap nor the regression guard runs.
  * An optional second incumbent score on every item measures run-to-run jitter.
  * The same bootstrap, seed, and id order produce an upper bound on the absolute
  * mean of that pair. The candidate must clear the larger of `minimumEffect`
@@ -80,8 +89,26 @@ export interface GateParameters {
   /**
    * Paired items whose scores differ. Below this the outcome is insufficient
    * and the interval is not used. 0 or omitted leaves the guard off.
+   * With `decisiveFloor: "headroom"` this is the ceiling, not a flat requirement.
    */
   minimumDecisive?: number;
+  /**
+   * `sign_test` uses `minimumDecisive` as a flat count.
+   * `headroom` caps that count at the incumbent's unsolved items.
+   * Omitted means `sign_test`.
+   */
+  decisiveFloor?: "sign_test" | "headroom";
+  /**
+   * Score that already counts as solved. Required for `headroom` and for
+   * `maxRegressions`. Maximize treats a lower score as unsolved. Minimize
+   * treats a higher score as unsolved.
+   */
+  solvedScore?: number;
+  /**
+   * Reject when more than this many solved incumbent items get worse.
+   * Omitted leaves the guard off. 0 rejects every such item.
+   */
+  maxRegressions?: number;
 }
 
 export const DEFAULT_GATE: GateParameters = {
@@ -97,7 +124,16 @@ export type GateReason =
   | "below_minimum_effect"
   | "minimum_items"
   | "insufficient_decisive"
-  | "empty_sample";
+  | "empty_sample"
+  | "regression_guard";
+
+/** Reasons a ledger keeps. Insufficient evidence is not one of them. */
+export type RejectionReason =
+  | "below_minimum_effect"
+  | "minimum_items"
+  | "empty_sample"
+  | "regression_guard"
+  | "below_minimum_improvement";
 
 export type GateOutcome = "accepted" | "rejected" | "insufficient";
 
@@ -114,6 +150,17 @@ export interface GateDecision {
   decisive: number | null;
   /** Decisive items required. Null when that guard did not run. Never 0 for "off". */
   required: number | null;
+  /**
+   * Solved incumbent items the candidate made worse.
+   * Null when the regression guard did not run.
+   */
+  regressions: number | null;
+  /** Configured regression cap. Null when the guard did not run. */
+  regressionLimit: number | null;
+  /**
+   * Items the incumbent has not solved. Null when the floor is not the headroom cap.
+   */
+  headroom: number | null;
   /** Run-to-run bound. `not_measured` and nulls when the incumbent was not re-scored. */
   noiseFloor: NoiseFloorRecord;
   /** max(minimumEffect, noiseFloor). Null when the noise check did not run. */
@@ -150,7 +197,59 @@ export function gateParameters(
     ...(partial?.minimumDecisive !== undefined
       ? { minimumDecisive: partial.minimumDecisive }
       : {}),
+    ...(partial?.decisiveFloor !== undefined ? { decisiveFloor: partial.decisiveFloor } : {}),
+    ...(partial?.solvedScore !== undefined ? { solvedScore: partial.solvedScore } : {}),
+    ...(partial?.maxRegressions !== undefined ? { maxRegressions: partial.maxRegressions } : {}),
   };
+}
+
+interface PairStats {
+  regressions: number | null;
+  regressionLimit: number | null;
+  headroom: number | null;
+}
+
+const NO_PAIR: PairStats = { regressions: null, regressionLimit: null, headroom: null };
+
+/**
+ * Decisive items required when the floor is capped by incumbent headroom.
+ * `signTestFloor` is the unanimous sign-test count. A non-regressing edit can
+ * change at most `headroom` items, and headroom cannot exceed `itemCount`.
+ * The requirement is the smaller of those when headroom is positive, so a
+ * small unsolved set can still show a gain. Headroom 0 keeps the sign-test
+ * count: the incumbent has nothing left to gain. This does not change the
+ * bootstrap lower bound.
+ */
+export function headroomDecisiveRequirement(
+  signTestFloor: number,
+  headroom: number,
+  itemCount: number,
+): number {
+  if (!Number.isInteger(signTestFloor) || signTestFloor < 1)
+    throw new Error("Sign-test floor must be a positive integer.");
+  if (!Number.isInteger(headroom) || headroom < 0)
+    throw new Error("Headroom must be a non-negative integer.");
+  if (!Number.isInteger(itemCount) || itemCount < 0)
+    throw new Error("Item count must be a non-negative integer.");
+  if (headroom === 0) return signTestFloor;
+  return Math.min(signTestFloor, headroom, itemCount);
+}
+
+/** Items the incumbent has not already solved. */
+export function incumbentHeadroom(
+  items: readonly { incumbent: number }[],
+  direction: "maximize" | "minimize",
+  solvedScore: number,
+): number {
+  if (!Number.isFinite(solvedScore)) throw new Error("solvedScore must be finite.");
+  let count = 0;
+  for (const item of items) {
+    if (!Number.isFinite(item.incumbent)) throw new Error("Paired scores must be finite.");
+    const unsolved =
+      direction === "minimize" ? item.incumbent > solvedScore : item.incumbent < solvedScore;
+    if (unsolved) count += 1;
+  }
+  return count;
 }
 
 export function decideAcceptance(input: {
@@ -165,7 +264,7 @@ export function decideAcceptance(input: {
   const sign = direction === "maximize" ? 1 : -1;
   const items = input.items ?? [];
   // Paired items take precedence. Unpaired counts are used only when no items are passed.
-  if (items.length > 0) return decidePaired(items, sign, parameters);
+  if (items.length > 0) return decidePaired(items, sign, direction, parameters);
   if (input.unpaired) return decideUnpaired(input.unpaired, sign, parameters);
   return {
     accept: false,
@@ -178,6 +277,7 @@ export function decideAcceptance(input: {
     itemCount: 0,
     decisive: null,
     required: null,
+    ...NO_PAIR,
     ...noiseFields(absentNoise(parameters.minimumEffect)),
   };
 }
@@ -185,23 +285,85 @@ export function decideAcceptance(input: {
 function decidePaired(
   items: readonly GateItem[],
   sign: number,
+  direction: "maximize" | "minimize",
   parameters: GateParameters,
 ): GateDecision {
   const ordered = orderPairedItems(items);
   const noise = noiseFromRepeats(ordered, parameters);
+  const headroomMode = parameters.decisiveFloor === "headroom";
+  const guardOn = parameters.maxRegressions !== undefined;
+  const solved = parameters.solvedScore;
+  if ((headroomMode || guardOn) && (solved === undefined || !Number.isFinite(solved)))
+    throw new Error("solvedScore is required for the headroom floor and the regression guard.");
   const diffs: number[] = [];
   let decisive = 0;
+  let regressions = 0;
+  let headroom = 0;
   for (const item of ordered) {
     if (item.candidate !== item.incumbent) decisive += 1;
-    diffs.push(sign * (item.candidate - item.incumbent));
+    const directed = sign * (item.candidate - item.incumbent);
+    diffs.push(directed);
+    if (solved === undefined) continue;
+    const unsolved = direction === "minimize" ? item.incumbent > solved : item.incumbent < solved;
+    if (unsolved) headroom += 1;
+    const passed = direction === "minimize" ? item.incumbent <= solved : item.incumbent >= solved;
+    if (passed && directed < 0) regressions += 1;
   }
-  const required = decisiveRequirement(parameters);
+  const required = requiredDecisive(parameters, headroom, ordered.length);
+  const stats: PairStats = {
+    regressions: guardOn ? regressions : null,
+    regressionLimit: guardOn ? parameters.maxRegressions! : null,
+    headroom: headroomMode ? headroom : null,
+  };
+  // A candidate that breaks too many solved items is a rejection even when
+  // the decisive count would otherwise wait for more evidence.
+  if (guardOn && regressions > parameters.maxRegressions!) {
+    const interval = bootstrapMeanInterval(diffs, parameters);
+    return {
+      accept: false,
+      outcome: "rejected",
+      reason: "regression_guard",
+      lower: interval.lower,
+      upper: interval.upper,
+      effect: interval.effect,
+      method: "paired-bootstrap",
+      itemCount: diffs.length,
+      decisive,
+      required,
+      ...stats,
+      ...noiseFields(noise),
+    };
+  }
   if (required !== null && decisive < required)
-    return insufficient(meanOf(diffs), diffs.length, decisive, required, "paired-bootstrap", noise);
+    return insufficient(meanOf(diffs), diffs.length, decisive, required, "paired-bootstrap", noise, stats);
   if (parameters.minimumItems > 0 && diffs.length < parameters.minimumItems)
-    return blocked("minimum_items", meanOf(diffs), diffs.length, decisive, required, "paired-bootstrap", noise);
+    return blocked(
+      "minimum_items",
+      meanOf(diffs),
+      diffs.length,
+      decisive,
+      required,
+      "paired-bootstrap",
+      noise,
+      stats,
+    );
   const interval = bootstrapMeanInterval(diffs, parameters);
-  return finish(interval, diffs.length, decisive, required, "paired-bootstrap", noise);
+  return finish(interval, diffs.length, decisive, required, "paired-bootstrap", noise, stats);
+}
+
+function requiredDecisive(
+  parameters: GateParameters,
+  headroom: number,
+  itemCount: number,
+): number | null {
+  if (parameters.decisiveFloor === "headroom") {
+    const ceiling =
+      parameters.minimumDecisive && parameters.minimumDecisive > 0
+        ? parameters.minimumDecisive
+        : minimumDecisiveFloor(parameters.confidence);
+    return headroomDecisiveRequirement(ceiling, headroom, itemCount);
+  }
+  return decisiveRequirement(parameters);
 }
 
 function decideUnpaired(
@@ -225,6 +387,7 @@ function decideUnpaired(
       null,
       "newcombe-wilson",
       absentNoise(parameters.minimumEffect),
+      NO_PAIR,
     );
   }
   const interval = newcombeInterval(counts, parameters.confidence);
@@ -239,6 +402,7 @@ function decideUnpaired(
     null,
     "newcombe-wilson",
     absentNoise(parameters.minimumEffect),
+    NO_PAIR,
   );
 }
 
@@ -254,6 +418,7 @@ function finish(
   required: number | null,
   method: GateDecision["method"],
   noise: AppliedNoise,
+  stats: PairStats,
 ): GateDecision {
   const accept = interval.lower > noise.bar;
   return {
@@ -267,6 +432,7 @@ function finish(
     itemCount,
     decisive,
     required,
+    ...stats,
     ...noiseFields(noise),
   };
 }
@@ -279,6 +445,7 @@ function blocked(
   required: number | null,
   method: GateDecision["method"],
   noise: AppliedNoise,
+  stats: PairStats,
 ): GateDecision {
   return {
     accept: false,
@@ -291,6 +458,7 @@ function blocked(
     itemCount,
     decisive,
     required,
+    ...stats,
     ...noiseFields(noise),
   };
 }
@@ -302,6 +470,7 @@ function insufficient(
   required: number,
   method: GateDecision["method"],
   noise: AppliedNoise,
+  stats: PairStats,
 ): GateDecision {
   return {
     accept: false,
@@ -314,6 +483,7 @@ function insufficient(
     itemCount,
     decisive,
     required,
+    ...stats,
     ...noiseFields(noise),
   };
 }
@@ -503,6 +673,24 @@ function validateParameters(parameters: GateParameters): void {
     (!Number.isInteger(parameters.minimumDecisive) || parameters.minimumDecisive < 0)
   )
     throw new Error("minimumDecisive must be a non-negative integer.");
+  if (
+    parameters.decisiveFloor !== undefined &&
+    parameters.decisiveFloor !== "sign_test" &&
+    parameters.decisiveFloor !== "headroom"
+  )
+    throw new Error("decisiveFloor must be sign_test or headroom.");
+  if (parameters.solvedScore !== undefined && !Number.isFinite(parameters.solvedScore))
+    throw new Error("solvedScore must be finite.");
+  if (
+    parameters.maxRegressions !== undefined &&
+    (!Number.isInteger(parameters.maxRegressions) || parameters.maxRegressions < 0)
+  )
+    throw new Error("maxRegressions must be a non-negative integer.");
+  if (
+    (parameters.decisiveFloor === "headroom" || parameters.maxRegressions !== undefined) &&
+    parameters.solvedScore === undefined
+  )
+    throw new Error("solvedScore is required for the headroom floor and the regression guard.");
 }
 
 function validateCounts(counts: UnpairedCounts): void {
@@ -875,4 +1063,168 @@ function orderedScores(
       throw new Error(`Retention ${label} scores must be finite.`);
   }
   return ordered;
+}
+
+/** How many rejected edits a ledger keeps. Older ones drop off the front. */
+export const REJECTION_LEDGER_LIMIT = 20;
+
+/** Code points kept from a proposal so the ledger can show what was refused. */
+export const REJECTION_SUMMARY_LIMIT = 240;
+
+const REJECTION_REASONS = new Set<RejectionReason>([
+  "below_minimum_effect",
+  "minimum_items",
+  "empty_sample",
+  "regression_guard",
+  "below_minimum_improvement",
+]);
+
+export function isRejectionReason(reason: string): reason is RejectionReason {
+  return REJECTION_REASONS.has(reason as RejectionReason);
+}
+
+/**
+ * One refused edit. `proposal` is the SHA-256 of the canonical proposal, so a
+ * later round can skip that same edit without storing the whole text.
+ * `summary` is a short scrubbed excerpt of that proposal.
+ */
+export interface RejectedEdit {
+  proposal: string;
+  summary: string;
+  reason: RejectionReason;
+  effect: number;
+  lower: number | null;
+  upper: number | null;
+  decisive: number | null;
+  required: number | null;
+  regressions: number | null;
+  itemCount: number;
+}
+
+export interface RejectionLedger {
+  entries: RejectedEdit[];
+}
+
+export function emptyRejectionLedger(): RejectionLedger {
+  return { entries: [] };
+}
+
+/** Identity of a proposal. The same canonical JSON hashes the same in both SDKs. */
+export function rejectionProposalKey(proposal: unknown): string {
+  return hash(proposal);
+}
+
+export function rejectionSummary(proposal: unknown): string {
+  const text = stableJson(proposal);
+  let cleaned = "";
+  for (const char of text) {
+    const code = char.codePointAt(0)!;
+    if (code >= 0x20 && code !== 0x7f) cleaned += char;
+  }
+  const chars = [...cleaned];
+  return chars.length <= REJECTION_SUMMARY_LIMIT
+    ? cleaned
+    : chars.slice(0, REJECTION_SUMMARY_LIMIT).join("");
+}
+
+export function rejectionEdit(input: {
+  proposal: unknown;
+  reason: RejectionReason;
+  effect: number;
+  lower: number | null;
+  upper: number | null;
+  decisive: number | null;
+  required: number | null;
+  regressions: number | null;
+  itemCount: number;
+}): RejectedEdit {
+  if (!isRejectionReason(input.reason)) throw new Error("Rejection reason is not recordable.");
+  if (!Number.isFinite(input.effect)) throw new Error("Rejection effect must be finite.");
+  if (input.lower !== null && !Number.isFinite(input.lower))
+    throw new Error("Rejection lower bound must be finite.");
+  if (input.upper !== null && !Number.isFinite(input.upper))
+    throw new Error("Rejection upper bound must be finite.");
+  return {
+    proposal: rejectionProposalKey(input.proposal),
+    summary: rejectionSummary(input.proposal),
+    reason: input.reason,
+    effect: input.effect,
+    lower: input.lower,
+    upper: input.upper,
+    decisive: input.decisive,
+    required: input.required,
+    regressions: input.regressions,
+    itemCount: input.itemCount,
+  };
+}
+
+/** True when this proposal key was already refused. */
+export function ledgerBlocks(ledger: RejectionLedger, proposalKey: string): boolean {
+  return ledger.entries.some((entry) => entry.proposal === proposalKey);
+}
+
+/**
+ * Append a rejection. The same proposal key replaces its earlier entry and
+ * moves to the end. The list keeps the newest `REJECTION_LEDGER_LIMIT` entries.
+ */
+export function rememberRejection(ledger: RejectionLedger, edit: RejectedEdit): RejectionLedger {
+  const kept = ledger.entries.filter((entry) => entry.proposal !== edit.proposal);
+  return { entries: [...kept, edit].slice(-REJECTION_LEDGER_LIMIT) };
+}
+
+/** Read a stored ledger. Invalid entries throw instead of being kept. */
+export function loadRejectionLedger(value: unknown): RejectionLedger {
+  if (value === undefined || value === null) return emptyRejectionLedger();
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new Error("Rejection ledger must be an object.");
+  const record = value as { entries?: unknown };
+  if (!Array.isArray(record.entries)) throw new Error("Rejection ledger entries must be a list.");
+  return { entries: record.entries.map((entry, index) => loadRejectedEdit(entry, index)) };
+}
+
+function loadRejectedEdit(value: unknown, index: number): RejectedEdit {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new Error(`Rejection ledger entry ${index} must be an object.`);
+  const row = value as Record<string, unknown>;
+  if (typeof row.proposal !== "string" || !/^[0-9a-f]{64}$/.test(row.proposal))
+    throw new Error(`Rejection ledger entry ${index} has an invalid proposal key.`);
+  if (typeof row.summary !== "string" || [...row.summary].length > REJECTION_SUMMARY_LIMIT)
+    throw new Error(`Rejection ledger entry ${index} has an invalid summary.`);
+  if (typeof row.reason !== "string" || !isRejectionReason(row.reason))
+    throw new Error(`Rejection ledger entry ${index} has an unknown reason.`);
+  if (typeof row.effect !== "number" || !Number.isFinite(row.effect))
+    throw new Error(`Rejection ledger entry ${index} has a non-finite effect.`);
+  const lower = optionalFinite(row.lower, index, "lower");
+  const upper = optionalFinite(row.upper, index, "upper");
+  const decisive = optionalCount(row.decisive, index, "decisive");
+  const required = optionalCount(row.required, index, "required");
+  const regressions = optionalCount(row.regressions, index, "regressions");
+  if (typeof row.itemCount !== "number" || !Number.isInteger(row.itemCount) || row.itemCount < 0)
+    throw new Error(`Rejection ledger entry ${index} has an invalid item count.`);
+  return {
+    proposal: row.proposal,
+    summary: row.summary,
+    reason: row.reason,
+    effect: row.effect,
+    lower,
+    upper,
+    decisive,
+    required,
+    regressions,
+    itemCount: row.itemCount,
+  };
+}
+
+function optionalFinite(value: unknown, index: number, name: string): number | null {
+  if (value == null) return null;
+  if (typeof value !== "number" || !Number.isFinite(value))
+    throw new Error(`Rejection ledger entry ${index} has a non-finite ${name}.`);
+  return value;
+}
+
+function optionalCount(value: unknown, index: number, name: string): number | null {
+  if (value == null) return null;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0)
+    throw new Error(`Rejection ledger entry ${index} has an invalid ${name}.`);
+  return value;
 }

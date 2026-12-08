@@ -132,6 +132,16 @@ def _explain_decision(value: Any, rule: Any, seed: int, round_: int) -> dict[str
         "threshold": _rule_threshold(rule, seed, round_),
         "decisive": _count_or_null(value, "decisive", seed, round_),
         "required": _count_or_null(value, "required", seed, round_),
+        **(
+            {"regressions": _optional_count(value.get("regressions"), seed, round_, "regressions")}
+            if "regressions" in value
+            else {}
+        ),
+        **(
+            {"headroom": _optional_count(value.get("headroom"), seed, round_, "headroom")}
+            if "headroom" in value
+            else {}
+        ),
         "noiseFloor": _read_noise(value.get("noiseFloor"), seed, round_),
         "effectiveThreshold": _read_effective(value.get("effectiveThreshold"), seed, round_),
         "bindingThreshold": _read_binding(value.get("bindingThreshold"), seed, round_),
@@ -154,6 +164,14 @@ def _number_or_null(value: Any, seed: int, round_: int, name: str) -> int | floa
         raise ValueError(f"Seed {seed} round {round_} has a non-finite {name}.")
     if value != value or value in (float("inf"), float("-inf")):
         raise ValueError(f"Seed {seed} round {round_} has a non-finite {name}.")
+    return value
+
+
+def _optional_count(value: Any, seed: int, round_: int, name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or type(value) is not int or value < 0:
+        raise ValueError(f"Seed {seed} round {round_} has an invalid {name} count.")
     return value
 
 
@@ -266,6 +284,12 @@ def _format_check(seed: int, candidate_id: str, split: str, check: dict[str, Any
             f"calls {_show(check['noiseFloor']['calls'])}",
             f"effective {_show(check['effectiveThreshold'])}",
             f"binding {binding}",
+            *(
+                [f"regressions {check['regressions']}"]
+                if type(check.get("regressions")) is int
+                else []
+            ),
+            *([f"headroom {check['headroom']}"] if type(check.get("headroom")) is int else []),
             f"retention {check['retention']['outcome']}",
             f"retentionReason {_show_text(check['retention']['reason'])}",
             "bestEver "

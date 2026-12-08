@@ -8,6 +8,7 @@
 
 ### Minor
 
+- Confidence acceptance can cap the decisive-item requirement at the items the incumbent has not solved. Set `decisiveFloor` (`decisive_floor` in Python) to `headroom`. The sign-test count stays the ceiling when enough items are unsolved, and it stays in force when nothing is left to gain. The paired bootstrap lower bound still has to clear `minimumEffect`. `maxRegressions` (`max_regressions`) rejects a candidate that makes more solved items worse than that count. Leave it unset to skip that guard. Rejected edits are kept in a bounded ledger beside the retention record. An entry stores the proposal key, a short excerpt, the reason, and the effect, bounds, and counts. The next propose call receives the ledger and skips a proposal already listed. The playbook decision file stores the same ledger.
 - An AppWorld playbook can start from the strong arm's rules. The gate compares that candidate with the strong arm, a rejected candidate keeps the strong arm's held-out result, and propose reuses optimization episodes the baseline arm already ran.
 - Failures that provably happen before a request is sent are not charged. Connection drops mid-request are charged a conservative estimate. Any request that receives a response is charged as before.
 - AppWorld model calls use their own short-lived connection pool. A retry after a dropped connection opens a fresh socket, and the pool closes when the run ends.

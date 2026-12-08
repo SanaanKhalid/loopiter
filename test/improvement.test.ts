@@ -755,6 +755,15 @@ test("confidence policies reject a short partition and a non-integer decisive fl
   const extraRetention = structuredClone(base);
   Object.assign(extraRetention.objective, { retention: { margin: 0.1, samples: 10 } });
   assert.throws(() => validatePolicy(extraRetention));
+  const headroom = structuredClone(base);
+  headroom.objective = { ...headroom.objective, decisiveFloor: "headroom", maxRegressions: 1 };
+  assert.doesNotThrow(() => validatePolicy(headroom));
+  const fixedGuard = structuredClone(fixtures.policy) as AutonomyPolicy;
+  fixedGuard.objective = { ...fixedGuard.objective, maxRegressions: 1 };
+  assert.throws(() => validatePolicy(fixedGuard), { code: "invalid_policy" });
+  const negativeRegressions = structuredClone(base);
+  negativeRegressions.objective = { ...negativeRegressions.objective, maxRegressions: -1 };
+  assert.throws(() => validatePolicy(negativeRegressions), { code: "invalid_input" });
   assert.doesNotThrow(() => validatePolicy(structuredClone(fixtures.policy)));
 });
 
