@@ -12,7 +12,7 @@ export const SECTION_MAX_CODE_POINTS = 80;
 const DEFAULT_MAX_OPERATIONS = 128;
 const DEFAULT_MAX_TEXT_LENGTH = 4_000;
 const MAX_JSON_DEPTH = 32;
-/** Shared with Python. Includes U+FEFF and U+001C through U+001F. */
+/** Shared with Python. Includes U+0085, U+FEFF, and U+001C through U+001F. */
 const PLAYBOOK_SPACE = new Set(
   "\t\n\v\f\r \u001c\u001d\u001e\u001f\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff",
 );
