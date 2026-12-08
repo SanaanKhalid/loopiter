@@ -16,6 +16,20 @@ export interface TaskView {
   };
   appDescriptions: Record<string, string>;
   scenarioId: string;
+  /**
+   * Account passwords and tokens the task already exposes.
+   * Stored traces use these. The model prompt does not.
+   */
+  credentials?: readonly string[];
+}
+
+/**
+ * A declared task credential long enough to redact.
+ * Values shorter than 4 characters are left alone, matching the harness secret list.
+ */
+export function taskCredentialValue(value: string): string | null {
+  const text = value.trim();
+  return text.length >= 4 ? text : null;
 }
 
 export interface DemoExample {

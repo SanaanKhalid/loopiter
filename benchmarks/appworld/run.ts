@@ -119,7 +119,10 @@ export interface RunOptions {
   challengeSizes?: ChallengeScenarioSizes;
   /** When strong, the playbook starts from that arm's rules and the gate uses it. */
   playbookSeed?: "strong" | null;
-  /** Provider secrets. Train traces and requirement checks are redacted with this list. */
+  /**
+   * Provider secrets. Train traces and requirement checks are redacted with this list.
+   * Omitted means the harness secret list. An explicit list replaces that default.
+   */
   secrets?: readonly string[];
   /** Stable hash of the invocation. A resume with a different hash is refused. */
   configFingerprint?: string;
@@ -148,6 +151,7 @@ export async function bindRunCap(
 }
 
 export async function runArms(options: RunOptions): Promise<RunResult> {
+  const secrets = options.secrets ?? secretValues(process.env);
   if (!options.arms.includes("baseline"))
     throw new Error("The baseline arm is required.");
   const runId = options.runId ?? randomBytes(8).toString("hex");
@@ -273,6 +277,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
       const sink: EpisodeResult[] = [];
       const scored = await runPool({
         ...options,
+        secrets,
         taskIds: named.taskIds,
         arm: named.arm,
         split: named.split,
@@ -333,6 +338,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
       heldOut.set(arm, armEpisodes);
       const episodes = await runPool({
         ...options,
+        secrets,
         taskIds: plan.heldOut,
         arm,
         split: "held-out",
@@ -413,7 +419,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
           ...(options.stepTimeoutMs === undefined ? {} : { stepTimeoutMs: options.stepTimeoutMs }),
           ...(options.signal ? { signal: options.signal } : {}),
           runId,
-          ...(options.secrets ? { secrets: options.secrets } : {}),
+          secrets,
           onEpisode: async (episode) => {
             addSpend(spend, episode, options.prices);
             await queueEpisode(jsonlPath, episode);
@@ -452,6 +458,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
         heldOut.set("playbook", armEpisodes);
         const episodes = await runPool({
           ...options,
+          secrets,
           taskIds: plan.heldOut,
           arm: "playbook",
           split: "held-out",

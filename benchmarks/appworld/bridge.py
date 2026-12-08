@@ -103,6 +103,179 @@ def plain_supervisor(value: object) -> dict:
     return data
 
 
+_SECRET_KEYS = frozenset(
+    {
+        "password",
+        "access_token",
+        "refresh_token",
+        "api_key",
+        "password_reset_code",
+    }
+)
+# Same JWT shape the failure-detail rules use. Ordinary words are not matched.
+_JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
+
+
+def _secret_key(key: object) -> bool:
+    name = str(key).strip().lower()
+    if name in _SECRET_KEYS:
+        return True
+    return name.endswith(("_password", "_token", "_secret"))
+
+
+def _credential_text(value: object) -> str | None:
+    """A declared task credential. Values shorter than 4 characters are left alone."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if len(text) < 4:
+        return None
+    return text
+
+
+def _secret_spellings(secret: str) -> list[str]:
+    """Raw value plus its URL-encoded and JSON-escaped spellings."""
+    from urllib.parse import quote
+
+    forms = [secret]
+    # quote leaves letters, digits, and _.- unescaped. The safe set matches encodeURIComponent.
+    encoded = quote(secret, safe="!~*'()")
+    if encoded != secret:
+        forms.append(encoded)
+    escaped = json.dumps(secret, ensure_ascii=False)[1:-1]
+    if escaped != secret and escaped not in forms:
+        forms.append(escaped)
+    return forms
+
+
+def _add_secret(value: object, found: set[str]) -> None:
+    text = _credential_text(value)
+    if text:
+        found.add(text)
+
+
+def _walk_secrets(value: object, found: set[str], depth: int, secret: bool = False) -> None:
+    if depth > 6 or value is None:
+        return
+    if isinstance(value, str):
+        if secret:
+            _add_secret(value, found)
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            nested = secret or _secret_key(key)
+            if isinstance(item, str):
+                if nested:
+                    _add_secret(item, found)
+            else:
+                _walk_secrets(item, found, depth + 1, nested)
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _walk_secrets(item, found, depth + 1, secret)
+        return
+    to_dict = getattr(value, "to_dict", None)
+    if callable(to_dict):
+        try:
+            data = to_dict()
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            _walk_secrets(data, found, depth + 1, secret)
+            return
+    keys = getattr(value, "keys", None)
+    if callable(keys):
+        try:
+            data = dict(value)  # type: ignore[arg-type]
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            _walk_secrets(data, found, depth + 1, secret)
+            return
+    for key in _SECRET_KEYS:
+        try:
+            item = getattr(value, key)
+        except Exception:
+            continue
+        if isinstance(item, str):
+            _add_secret(item, found)
+        else:
+            _walk_secrets(item, found, depth + 1, True)
+
+
+def _model_rows(model: object) -> list[object]:
+    read = getattr(model, "all", None)
+    if not callable(read):
+        return []
+    try:
+        rows = read()
+    except Exception:
+        return []
+    if rows is None:
+        return []
+    if isinstance(rows, list):
+        return rows
+    try:
+        return list(rows)
+    except Exception:
+        return []
+
+
+def task_credentials(world: object) -> list[str]:
+    """Passwords and tokens already on the task, supervisor, or app models."""
+    found: set[str] = set()
+    try:
+        task = getattr(world, "task", None)
+        if task is not None:
+            _walk_secrets(getattr(task, "supervisor", None), found, 0)
+            ground = getattr(task, "ground_truth", None)
+            if ground is not None:
+                _walk_secrets(getattr(ground, "private_data", None), found, 0)
+        models = getattr(world, "models", None)
+        if models is not None:
+            names = getattr(models, "app_names", None)
+            app_names: list[str] = []
+            if callable(names):
+                try:
+                    raw = names()
+                except Exception:
+                    raw = None
+                if isinstance(raw, list):
+                    app_names = [item for item in raw if isinstance(item, str)]
+            if not app_names:
+                app_names = ["supervisor", "admin"]
+            for app_name in app_names:
+                app_models = getattr(models, app_name, None)
+                if app_models is None:
+                    continue
+                for model_name in ("AccountPassword", "Supervisor", "MainUser", "User"):
+                    model = getattr(app_models, model_name, None)
+                    if model is None:
+                        continue
+                    for row in _model_rows(model):
+                        _walk_secrets(row, found, 0)
+    except Exception:
+        pass
+    return sorted(found, key=lambda item: (-len(item), item))
+
+
+def redact_trace(text: str, secrets: object) -> str:
+    """Replace known task credentials and JWT-shaped tokens. Live exec output stays raw."""
+    if not isinstance(text, str):
+        return ""
+    values: list[str] = []
+    if isinstance(secrets, (list, tuple, set)):
+        for item in secrets:
+            credential = _credential_text(item)
+            if credential:
+                values.extend(_secret_spellings(credential))
+    ordered = sorted(set(values), key=len, reverse=True)
+    redacted = text
+    for secret in ordered:
+        redacted = redacted.replace(secret, "[redacted]")
+    return _JWT.sub("[redacted]", redacted)
+
+
 def plain_apps(value: object) -> dict:
     if not isinstance(value, dict):
         try:
@@ -294,6 +467,42 @@ def exec_code(session: str, code: str) -> dict:
     return worker.call({"op": "exec", "code": "" if code is None else str(code)})
 
 
+def credentials_for(task_id: str, experiment_name: str, source: object = "official") -> dict:
+    """Read task credentials and drop the world without scoring."""
+    require_task(task_id, source)
+    worker = SessionWorker()
+    try:
+        opened = worker.call(
+            {
+                "op": "open",
+                "task_id": task_id,
+                "experiment_name": sanitize_experiment_name(experiment_name),
+            }
+        )
+        creds = opened.get("credentials")
+        try:
+            worker.call({"op": "release"})
+        except Exception:
+            pass
+        if not isinstance(creds, list):
+            creds = []
+        return {"credentials": [item for item in creds if isinstance(item, str)]}
+    finally:
+        worker.close()
+
+
+def release_world(session: str) -> dict:
+    """Drop a session without scoring it. Used when only credentials were read."""
+    worker = SESSIONS.pop(session, None)
+    if not isinstance(worker, SessionWorker):
+        raise RuntimeError("Unknown environment session.")
+    try:
+        result = worker.call({"op": "release"})
+    finally:
+        worker.close()
+    return result if isinstance(result, dict) else {"released": True}
+
+
 def close_world(session: str) -> dict:
     worker = SESSIONS.pop(session, None)
     if not isinstance(worker, SessionWorker):
@@ -399,6 +608,22 @@ def handle(request: dict) -> None:
         return
     if op == "close":
         emit({"id": request_id, "ok": True, "result": close_world(str(request.get("session", "")))})
+        return
+    if op == "release":
+        emit({"id": request_id, "ok": True, "result": release_world(str(request.get("session", "")))})
+        return
+    if op == "credentials":
+        emit(
+            {
+                "id": request_id,
+                "ok": True,
+                "result": credentials_for(
+                    str(request.get("task_id", "")),
+                    str(request.get("experiment_name", "")),
+                    request.get("source", "official"),
+                ),
+            }
+        )
         return
     if op == "solution":
         emit({"id": request_id, "ok": True, "result": solution_for(str(request.get("task_id", "")))})
@@ -546,12 +771,15 @@ def worker_open(task_id: str, experiment_name: str) -> dict:
         _remove_task_base_dbs(worker_state.pop("base_dbs", None))
         raise
     worker_state["world"] = world
+    credentials = task_credentials(world)
+    worker_state["credentials"] = credentials
     return {
         "task_id": task_id,
         "instruction": str(world.task.instruction),
         "supervisor": plain_supervisor(world.task.supervisor),
         "app_descriptions": plain_apps(world.task.app_descriptions),
         "scenario_id": str(task_id_to_generator_id(task_id)),
+        "credentials": credentials,
     }
 
 
@@ -559,6 +787,7 @@ def worker_exec(code: str) -> dict:
     world = worker_state.get("world")
     if world is None:
         raise RuntimeError("Worker has no task.")
+    # The agent reads this output on the next turn, so it stays unredacted.
     output = world.execute("" if code is None else str(code))  # type: ignore[attr-defined]
     if output is None:
         output = ""
@@ -594,7 +823,12 @@ def head_tail(text: str, limit: int) -> str:
     return text[:head] + marker + tail_text
 
 
-def _check_rows(tracker: object, name: str, passed: bool) -> list[dict] | None:
+def _check_rows(
+    tracker: object,
+    name: str,
+    passed: bool,
+    secrets: object = (),
+) -> list[dict] | None:
     if not hasattr(tracker, name):
         return None
     value = getattr(tracker, name)
@@ -613,23 +847,23 @@ def _check_rows(tracker: object, name: str, passed: bool) -> list[dict] | None:
         if not passed:
             raw = item.get("trace")
             if isinstance(raw, str):
-                message = raw.strip()
+                message = redact_trace(raw.strip(), secrets)
         row = {
-            "requirement": head_tail(requirement.strip(), CHECK_TEXT_LIMIT),
+            "requirement": head_tail(redact_trace(requirement.strip(), secrets), CHECK_TEXT_LIMIT),
             "passed": passed,
             "message": head_tail(message, CHECK_TEXT_LIMIT),
         }
         label = item.get("label")
         if isinstance(label, str) and label.strip():
-            row["label"] = head_tail(label.strip(), CHECK_TEXT_LIMIT)
+            row["label"] = head_tail(redact_trace(label.strip(), secrets), CHECK_TEXT_LIMIT)
         rows.append(row)
     return rows
 
 
-def requirement_checks(tracker: object) -> list[dict] | None:
+def requirement_checks(tracker: object, secrets: object = ()) -> list[dict] | None:
     """Per-requirement pass and fail rows. None when the tracker has neither list."""
-    passes = _check_rows(tracker, "passes", True)
-    failures = _check_rows(tracker, "failures", False)
+    passes = _check_rows(tracker, "passes", True, secrets)
+    failures = _check_rows(tracker, "failures", False, secrets)
     if passes is None and failures is None:
         return None
     return (passes or []) + (failures or [])
@@ -638,6 +872,7 @@ def requirement_checks(tracker: object) -> list[dict] | None:
 def worker_close() -> dict:
     world = worker_state.pop("world", None)
     base_dbs = worker_state.pop("base_dbs", None)
+    credentials = worker_state.pop("credentials", None)
     if world is None:
         _remove_task_base_dbs(base_dbs)
         raise RuntimeError("Worker has no task.")
@@ -654,7 +889,7 @@ def worker_close() -> dict:
             "num_tests": int(tracker.num_tests),
             "difficulty": tracker.difficulty if isinstance(tracker.difficulty, int) else None,
         }
-        checks = requirement_checks(tracker)
+        checks = requirement_checks(tracker, credentials if isinstance(credentials, list) else [])
         if checks is not None:
             result["checks"] = checks
         warning = _close_world(world)
@@ -663,6 +898,17 @@ def worker_close() -> dict:
         return result
     finally:
         _remove_task_base_dbs(base_dbs)
+
+
+def worker_release() -> dict:
+    """Close the world without evaluation so a credential read does not score the task."""
+    world = worker_state.pop("world", None)
+    base_dbs = worker_state.pop("base_dbs", None)
+    worker_state.pop("credentials", None)
+    if world is not None:
+        _close_world(world)
+    _remove_task_base_dbs(base_dbs)
+    return {"released": True}
 
 
 def worker_probe() -> dict:
@@ -794,6 +1040,8 @@ def worker_main() -> None:
                 result = worker_exec(str(request.get("code", "")))
             elif op == "close":
                 result = worker_close()
+            elif op == "release":
+                result = worker_release()
             elif op == "render":
                 world = worker_state.get("world")
                 if world is None:

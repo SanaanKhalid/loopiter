@@ -495,5 +495,170 @@ class BridgeBaseDbAndCloseTest(unittest.TestCase):
         self.assertNotIn("world", self.bridge.worker_state)
 
 
+class BridgeCredentialRedactionTest(unittest.TestCase):
+    def setUp(self):
+        self.bridge = load_bridge()
+        self.bridge.worker_state.clear()
+
+    def test_task_credentials_come_from_supervisor_data(self):
+        password = "synthetic-app-password-9f3a"
+        venmo = "synthetic-venmo-pass-22"
+
+        class Row:
+            def __init__(self, value):
+                self.account_name = "spotify"
+                self.password = value
+                self.first_name = "Ada"
+
+        class Model:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def all(self):
+                return list(self._rows)
+
+        class SupervisorModels:
+            AccountPassword = Model([Row(password)])
+
+        class Models:
+            supervisor = SupervisorModels()
+
+            def app_names(self):
+                return ["supervisor"]
+
+        class Ground:
+            private_data = {"note": "Ada", "access_token": "synthetic-token-91"}
+
+        class Task:
+            supervisor = {
+                "first_name": "Ada",
+                "email": "ada@example.com",
+                "account_passwords": [{"account_name": "venmo", "password": venmo}],
+            }
+            ground_truth = Ground()
+
+        class World:
+            task = Task()
+            models = Models()
+
+        found = self.bridge.task_credentials(World())
+        self.assertIn(password, found)
+        self.assertIn(venmo, found)
+        self.assertIn("synthetic-token-91", found)
+        self.assertNotIn("Ada", found)
+        self.assertNotIn("ada@example.com", found)
+        self.assertNotIn("spotify", found)
+
+        class PlainTask:
+            supervisor = {"password": "ada", "first_name": "Ada"}
+            ground_truth = None
+
+        class PlainWorld:
+            task = PlainTask()
+            models = None
+
+        self.assertEqual(self.bridge.task_credentials(PlainWorld()), [])
+
+        class LettersTask:
+            supervisor = {"password": "welcome"}
+            ground_truth = None
+
+        class LettersWorld:
+            task = LettersTask()
+            models = None
+
+        self.assertIn("welcome", self.bridge.task_credentials(LettersWorld()))
+
+        class NestedTask:
+            supervisor = {
+                "access_token": ["synthetic-token-91ab"],
+                "password": {"current": "synthetic-nested-pass-7k"},
+            }
+            ground_truth = None
+
+        class NestedWorld:
+            task = NestedTask()
+            models = None
+
+        nested = self.bridge.task_credentials(NestedWorld())
+        self.assertIn("synthetic-token-91ab", nested)
+        self.assertIn("synthetic-nested-pass-7k", nested)
+
+    def test_declared_credentials_use_a_minimum_length_and_encoded_spellings(self):
+        self.assertEqual(self.bridge._credential_text("welcome"), "welcome")
+        self.assertEqual(self.bridge._credential_text("pass"), "pass")
+        self.assertIsNone(self.bridge._credential_text("ada"))
+        secret = 'p"ss\\word'
+        encoded = self.bridge._secret_spellings(secret)
+        text = " ".join(["raw", secret, "url", encoded[1], "json", encoded[2], "keep"])
+        redacted = self.bridge.redact_trace(text, [secret])
+        self.assertNotIn(secret, redacted)
+        self.assertNotIn(encoded[1], redacted)
+        self.assertNotIn(encoded[2], redacted)
+        self.assertIn("[redacted]", redacted)
+        self.assertIn("keep", redacted)
+
+    def test_release_does_not_score_the_task(self):
+        world = FakeWorld()
+        called = []
+        world.evaluate = lambda: called.append(True)
+        self.bridge.worker_state["world"] = world
+        result = self.bridge.worker_release()
+        self.assertEqual(result["released"], True)
+        self.assertEqual(called, [])
+        self.assertTrue(world.closed)
+        self.assertNotIn("world", self.bridge.worker_state)
+
+    def test_check_trace_redacts_task_credentials_and_tokens(self):
+        credential = "synthetic-app-password-9f3a"
+        token = ".".join(("eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiJzcG90aWZ5In0", "signaturevalue"))
+        self.bridge.worker_state["credentials"] = [credential, "welcome"]
+        world = FakeWorld()
+        tracker = Tracker()
+        tracker.passes = [{"requirement": "inbox was updated", "label": "kept"}]
+        tracker.failures = [
+            {
+                "requirement": f"answer matches {credential}",
+                "trace": f"HEAD {credential} {token} welcome checklist TAIL",
+                "label": credential,
+            }
+        ]
+        world.evaluate = lambda: tracker
+        self.bridge.worker_state["world"] = world
+        result = self.bridge.worker_close()
+        failed = result["checks"][1]
+        blob = " ".join(
+            [
+                result["checks"][0]["requirement"],
+                failed["requirement"],
+                failed["message"],
+                failed.get("label", ""),
+            ]
+        )
+        self.assertNotIn(credential, blob)
+        self.assertNotIn(token, blob)
+        self.assertIn("[redacted]", blob)
+        self.assertNotIn("welcome", failed["message"])
+        self.assertIn("checklist", failed["message"])
+        self.assertIn("HEAD", failed["message"])
+        self.assertIn("TAIL", failed["message"])
+        self.assertNotIn("credentials", self.bridge.worker_state)
+
+    def test_live_exec_output_keeps_task_credentials(self):
+        credential = "synthetic-app-password-9f3a"
+
+        class ExecWorld:
+            def execute(self, code):
+                return f"printed {credential}"
+
+            def task_completed(self):
+                return False
+
+        self.bridge.worker_state["world"] = ExecWorld()
+        self.bridge.worker_state["credentials"] = [credential]
+        result = self.bridge.worker_exec("print(1)")
+        self.assertIn(credential, result["output"])
+
+
 if __name__ == "__main__":
     unittest.main()

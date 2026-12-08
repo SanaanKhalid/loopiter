@@ -37,3 +37,5 @@ ecd0cd0bcc573b7bee83313739eb84dab972b13b:test/fixtures/redaction-parity.json:jwt
 3471fad8bb4cf92aea88560611903e4ede002116:test/improvement.test.ts:aws-access-token:1180
 a7495ee4ff43cefba8a2495bc1ed9846c9304840:test/fixtures/redaction-parity.json:jwt:3
 d8bde458eb819912d126869f9450b3844511d98b:test/fixtures/redaction-parity.json:jwt:5
+40f0d9664ede3852b772e05f5990bc59ec50692b:benchmarks/appworld/reflector.test.ts:jwt:294
+40f0d9664ede3852b772e05f5990bc59ec50692b:python/tests/test_appworld_bridge.py:jwt:564
