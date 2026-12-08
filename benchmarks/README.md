@@ -22,6 +22,12 @@ confidence policy cannot set a lower decisive minimum.
 Fewer decisive items is `insufficient`: the candidate is not served and the
 failure stop is not incremented. `compare()` also requires the policy's
 validation and audit unit counts, which must be at least that floor.
+`decisiveFloor: "headroom"` caps the decisive count at the items the incumbent
+has not solved. The sign-test count stays the ceiling. `maxRegressions` rejects
+a candidate that makes more solved items worse than that count. The public
+benchmark policy leaves both unset, so its call plan is unchanged. The AppWorld
+playbook sets the headroom cap and a regression limit, and its decision file
+keeps the ledger of rejected edits.
 The public benchmark harness does not enable the optional noise floor yet.
 Its call plan and reservations stay the two-score validation and audit passes.
 It also does not enable retention. That check needs no extra model calls, but

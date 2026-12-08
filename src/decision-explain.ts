@@ -30,6 +30,10 @@ export interface ExplainedCheck {
   threshold: number | null;
   decisive: number | null;
   required: number | null;
+  /** Present when the logged decision recorded the regression guard. */
+  regressions?: number | null;
+  /** Present when the logged decision used the headroom cap. */
+  headroom?: number | null;
   noiseFloor: ExplainedNoise;
   effectiveThreshold: number | null;
   bindingThreshold: "minimum_effect" | "noise_floor" | "tie" | null;
@@ -213,6 +217,8 @@ function explainDecision(
     upper?: unknown;
     decisive?: unknown;
     required?: unknown;
+    regressions?: unknown;
+    headroom?: unknown;
     noiseFloor?: unknown;
     effectiveThreshold?: unknown;
     bindingThreshold?: unknown;
@@ -236,6 +242,12 @@ function explainDecision(
     threshold: ruleThreshold(rule, seed, round),
     decisive: countOrNull(decision, "decisive", seed, round),
     required: countOrNull(decision, "required", seed, round),
+    ...(Object.hasOwn(decision, "regressions")
+      ? { regressions: optionalCount(decision.regressions, seed, round, "regressions") }
+      : {}),
+    ...(Object.hasOwn(decision, "headroom")
+      ? { headroom: optionalCount(decision.headroom, seed, round, "headroom") }
+      : {}),
     noiseFloor: readNoise(decision.noiseFloor, seed, round),
     effectiveThreshold: readEffective(decision.effectiveThreshold, seed, round),
     bindingThreshold: readBinding(decision.bindingThreshold, seed, round),
@@ -257,6 +269,18 @@ function numberOrNull(value: unknown, seed: number, round: number, name: string)
   if (value === undefined || value === null) return null;
   if (typeof value !== "number" || !Number.isFinite(value))
     throw new Error(`Seed ${seed} round ${round} has a non-finite ${name}.`);
+  return value;
+}
+
+function optionalCount(
+  value: unknown,
+  seed: number,
+  round: number,
+  name: string,
+): number | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0)
+    throw new Error(`Seed ${seed} round ${round} has an invalid ${name} count.`);
   return value;
 }
 
@@ -440,6 +464,8 @@ function formatCheck(
     `calls ${show(check.noiseFloor.calls)}`,
     `effective ${show(check.effectiveThreshold)}`,
     `binding ${check.bindingThreshold ?? "null"}`,
+    ...(typeof check.regressions === "number" ? [`regressions ${check.regressions}`] : []),
+    ...(typeof check.headroom === "number" ? [`headroom ${check.headroom}`] : []),
     `retention ${check.retention.outcome}`,
     `retentionReason ${showText(check.retention.reason)}`,
     `bestEver ${check.retention.bestEverId === null ? "null" : showText(check.retention.bestEverId)}`,

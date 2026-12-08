@@ -21,9 +21,17 @@ import type {
   TickResult,
 } from "./improvement-contracts.js";
 import {
+  isRejectionReason,
+  ledgerBlocks,
+  loadRejectionLedger,
   loadRetentionLedger,
   nextBestEver,
+  rejectionEdit,
+  rejectionProposalKey,
+  rememberRejection,
   rememberRetentionDecision,
+  type RejectedEdit,
+  type RejectionLedger,
   type RetentionDecision,
   type RetentionLedger,
 } from "./acceptance-gate.js";
@@ -677,6 +685,8 @@ export class ImprovementController {
           };
           const retention = retainedLedger(w, data, lock.data.retention);
           if (retention) nextLock.retention = retention as unknown as JsonValue;
+          const rejected = rejectedLedger(data, lock.data.rejections);
+          if (rejected) nextLock.rejections = rejected as unknown as JsonValue;
           await this.put(tx, "coordination", key, nextLock);
         }
       }
@@ -1276,6 +1286,7 @@ export class ImprovementController {
         };
       if (d.state === "proposing") {
         const ordinal = d.proposalCalls;
+        const rejections = await this.rejectionLedger(w);
         const proposals = await this.operation(
           run,
           owner,
@@ -1287,6 +1298,7 @@ export class ImprovementController {
                 examples: clone(d.dataset.optimization),
                 ordinal,
                 previousOutcomes: clone(d.previousOutcomes ?? []),
+                rejections,
               },
               c,
             ),
@@ -1299,6 +1311,8 @@ export class ImprovementController {
           fail("proposal_limit", "Invalid/oversized proposal batch.");
         const ids = [...d.candidateIds];
         for (const proposal of proposals) {
+          const proposalKey = rejectionProposalKey(proposal);
+          if (ledgerBlocks(rejections, proposalKey)) continue;
           validateChange(proposal, w.policy.changeSchema);
           const candidate = await this.loop.createCandidate({
             id: `candidate_${hash({ runId: rid, proposal })}`,
@@ -1308,6 +1322,7 @@ export class ImprovementController {
             evidence: {
               decisionKey: d.decisionKey,
               datasetHash: hash(d.dataset),
+              proposalKey,
             },
             risk: "low",
             metadata: { runId: rid, policyVersion: w.policy.version },
@@ -1315,7 +1330,8 @@ export class ImprovementController {
           validateChange(candidate.proposedChange, w.policy.changeSchema);
           if (
             hash(candidate.baseline) !== hash(d.baseline) ||
-            hash(candidate.target) !== hash(w.policy.target)
+            hash(candidate.target) !== hash(w.policy.target) ||
+            storedProposalKey(candidate.evidence) !== proposalKey
           )
             fail("integrity_error", "Sanitizer changed candidate identity.");
           if (!ids.includes(candidate.id)) ids.push(candidate.id);
@@ -1383,11 +1399,13 @@ export class ImprovementController {
               a.cid.localeCompare(b.cid),
           );
         const waiting = judged.find((row) => row.gate.outcome === "insufficient");
+        const rejectedEdits = await this.rejectionEdits(w, judged);
         if (ranked.length)
           run = await this.save(rid, owner, {
             selectedId: ranked[0]!.cid,
             state: "selected",
             reason: "winner_selected",
+            ...(rejectedEdits.length ? { rejectedEdits } : {}),
           });
         else if (waiting)
           run = await this.save(rid, owner, {
@@ -1406,6 +1424,7 @@ export class ImprovementController {
             reason: judged.some((row) => row.gate.marginBlocked)
               ? "below_minimum_improvement"
               : "validation_failed",
+            ...(rejectedEdits.length ? { rejectedEdits } : {}),
           });
       } else if (d.state === "selected") {
         const cid = d.selectedId!,
@@ -1479,12 +1498,18 @@ export class ImprovementController {
             reason: "insufficient_decisive",
             acceptance: acceptanceRecord("audit", cid, gates, w.policy),
           });
-        else if (!gates.passed)
+        else if (!gates.passed) {
+          const rejectedEdits = [
+            ...(d.rejectedEdits ?? []),
+            ...(await this.rejectionEdits(w, [{ cid, gate: gates }])),
+          ];
           run = await this.save(rid, owner, {
             audit,
             state: "no_improvement",
             reason: gates.marginBlocked ? "below_minimum_improvement" : "audit_failed",
+            ...(rejectedEdits.length ? { rejectedEdits } : {}),
           });
+        }
         else if (mode !== "autonomous")
           run = await this.save(rid, owner, {
             audit,
@@ -2146,6 +2171,60 @@ export class ImprovementController {
       operation: "apply",
     });
   }
+  private async rejectionLedger(w: ImprovementWorkflow): Promise<RejectionLedger> {
+    const row = await this.loop.store.transaction(this.loop.namespace, (tx) =>
+      this.read(tx, "coordination", this.targetKey(w)),
+    );
+    try {
+      return loadRejectionLedger(row?.data.rejections);
+    } catch (error) {
+      fail(
+        "invalid_rejection",
+        error instanceof Error ? error.message : "Invalid rejection ledger.",
+      );
+    }
+  }
+  private async rejectionEdits(
+    w: ImprovementWorkflow,
+    rows: readonly {
+      cid: string;
+      gate: {
+        outcome: string;
+        reason: string;
+        improvement: number;
+        lower: number | null;
+        upper: number | null;
+        decisive: number | null;
+        required: number | null;
+        regressions: number | null;
+        sampleCount: number;
+      };
+    }[],
+  ): Promise<RejectedEdit[]> {
+    if (w.policy.objective.acceptance !== "confidence") return [];
+    const edits: RejectedEdit[] = [];
+    for (const row of rows) {
+      if (row.gate.outcome !== "rejected" || !isRejectionReason(row.gate.reason)) continue;
+      const candidate = await this.loop.getCandidate(row.cid);
+      if (!candidate) continue;
+      const proposalKey =
+        storedProposalKey(candidate.evidence) ?? rejectionProposalKey(candidate.proposedChange);
+      edits.push(
+        rejectionEdit({
+          proposalKey,
+          reason: row.gate.reason,
+          effect: row.gate.improvement,
+          lower: row.gate.lower,
+          upper: row.gate.upper,
+          decisive: row.gate.decisive,
+          required: row.gate.required,
+          regressions: row.gate.regressions,
+          itemCount: row.gate.sampleCount,
+        }),
+      );
+    }
+    return edits;
+  }
   private async retentionLedger(w: ImprovementWorkflow): Promise<RetentionLedger> {
     const row = await this.loop.store.transaction(this.loop.namespace, (tx) =>
       this.read(tx, "coordination", this.targetKey(w)),
@@ -2159,6 +2238,20 @@ export class ImprovementController {
       );
     }
   }
+}
+
+function storedProposalKey(evidence: JsonValue): string | null {
+  if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) return null;
+  const key = (evidence as { proposalKey?: unknown }).proposalKey;
+  return typeof key === "string" ? key : null;
+}
+
+function rejectedLedger(data: ImprovementRunData, stored: unknown): RejectionLedger | undefined {
+  const edits = data.rejectedEdits;
+  if (!edits?.length) return undefined;
+  let ledger = loadRejectionLedger(stored);
+  for (const edit of edits) ledger = rememberRejection(ledger, edit);
+  return ledger;
 }
 
 function retainedLedger(

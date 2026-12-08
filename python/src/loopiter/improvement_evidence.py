@@ -140,6 +140,8 @@ def validate_policy(p):
             "minimum_items",
             "minimum_validation_decisive",
             "minimum_audit_decisive",
+            "decisive_floor",
+            "max_regressions",
             "noise_floor",
             "retention",
         ],
@@ -179,6 +181,15 @@ def validate_policy(p):
         v.integer(o["minimum_validation_decisive"], "minimum validation decisive")
     if "minimum_audit_decisive" in o:
         v.integer(o["minimum_audit_decisive"], "minimum audit decisive")
+    if "decisive_floor" in o:
+        v.enum(o["decisive_floor"], ["sign_test", "headroom"], "decisive floor")
+    if "max_regressions" in o:
+        v.integer(o["max_regressions"], "max regressions", 0)
+    if o.get("acceptance") != "confidence" and ("decisive_floor" in o or "max_regressions" in o):
+        v.fail(
+            "invalid_policy",
+            "The headroom floor and the regression guard require confidence acceptance.",
+        )
     if o.get("acceptance") != "confidence" and (
         "minimum_validation_decisive" in o or "minimum_audit_decisive" in o
     ):
@@ -531,6 +542,12 @@ def compare(result, rows, p, audit=False):
             if source in objective:
                 partial[target] = objective[source]
         partial["minimum_decisive"] = confidence_decisive_minimum(objective, audit)
+        if "decisive_floor" in objective:
+            partial["decisive_floor"] = objective["decisive_floor"]
+        if objective.get("decisive_floor") == "headroom" or "max_regressions" in objective:
+            partial["solved_score"] = lo if objective["direction"] == "minimize" else hi
+        if "max_regressions" in objective:
+            partial["max_regressions"] = objective["max_regressions"]
         confidence = _cached_acceptance(
             [
                 {
@@ -581,11 +598,14 @@ def compare(result, rows, p, audit=False):
     )
     if confidence:
         outcome = "rejected" if margin_blocked else confidence["outcome"]
+        reason = "below_minimum_improvement" if margin_blocked else confidence["reason"]
     else:
         outcome = "accepted" if passed else "rejected"
+        reason = "accepted" if passed else "rejected"
     return {
         "passed": passed,
         "outcome": outcome,
+        "reason": reason,
         "margin": margin,
         "margin_blocked": margin_blocked,
         "baseline": a / n if n else 0,
@@ -596,6 +616,9 @@ def compare(result, rows, p, audit=False):
         "sample_count": n,
         "decisive": confidence["decisive"] if confidence else None,
         "required": confidence["required"] if confidence else None,
+        "regressions": confidence["regressions"] if confidence else None,
+        "regression_limit": confidence["regression_limit"] if confidence else None,
+        "headroom": confidence["headroom"] if confidence else None,
         "noise_floor": confidence["noise_floor"]
         if confidence
         else {"value": None, "method": "not_measured", "items": None, "calls": None},

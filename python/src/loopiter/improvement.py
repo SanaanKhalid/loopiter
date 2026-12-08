@@ -19,7 +19,17 @@ from typing import Any
 from uuid import uuid4
 
 from . import _validation as v
-from .acceptance_gate import load_retention_ledger, next_best_ever, remember_retention_decision
+from .acceptance_gate import (
+    is_rejection_reason,
+    ledger_blocks,
+    load_rejection_ledger,
+    load_retention_ledger,
+    next_best_ever,
+    rejection_edit,
+    rejection_proposal_key,
+    remember_rejection,
+    remember_retention_decision,
+)
 from .client import FeedbackLoop, _callback
 from .eval_lock import read_eval_lock, verify_eval_lock
 from .feedback import is_promotion, promote_feedback_cursor, read_feedback_head
@@ -603,6 +613,9 @@ class ImprovementController:
                     retained = _retained_ledger(w, data, lock["data"].get("retention"))
                     if retained is not None:
                         next_lock["retention"] = retained
+                    rejected = _rejected_ledger(data, lock["data"].get("rejections"))
+                    if rejected is not None:
+                        next_lock["rejections"] = rejected
                     await self._put(tx, "coordination", self._target(w), next_lock)
             if is_promotion(data["state"], data["reason"]):
                 seen = data.get("feedback_seen") or {
@@ -1196,6 +1209,7 @@ class ImprovementController:
         rid, d, p = run["id"], run["data"], w.policy
         if d["state"] == "proposing":
             ordinal = d["proposal_calls"]
+            rejections = await self._rejection_ledger(w)
             proposals = await self._operation(
                 run,
                 owner,
@@ -1206,6 +1220,7 @@ class ImprovementController:
                         "examples": deepcopy(d["dataset"]["optimization"]),
                         "ordinal": ordinal,
                         "previous_outcomes": deepcopy(d.get("previous_outcomes", [])),
+                        "rejections": rejections,
                     },
                     c,
                 ),
@@ -1214,6 +1229,9 @@ class ImprovementController:
                 v.fail("proposal_limit", "Invalid/oversized proposal batch.")
             ids = list(d["candidate_ids"])
             for proposal in proposals:
+                proposal_key = rejection_proposal_key(proposal)
+                if ledger_blocks(rejections, proposal_key):
+                    continue
                 validate_change(proposal, p["change_schema"])
                 candidate = await self.loop.create_candidate(
                     id="candidate_" + v.fingerprint({"run_id": rid, "proposal": proposal}),
@@ -1223,12 +1241,19 @@ class ImprovementController:
                     evidence={
                         "decision_key": d["decision_key"],
                         "dataset_hash": v.fingerprint(d["dataset"]),
+                        "proposal_key": proposal_key,
                     },
                     risk="low",
                     metadata={"run_id": rid, "policy_version": p["version"]},
                 )
                 validate_change(candidate["proposed_change"], p["change_schema"])
-                if candidate["baseline"] != d["baseline"] or candidate["target"] != p["target"]:
+                evidence = candidate.get("evidence")
+                stored_key = evidence.get("proposal_key") if isinstance(evidence, dict) else None
+                if (
+                    candidate["baseline"] != d["baseline"]
+                    or candidate["target"] != p["target"]
+                    or stored_key != proposal_key
+                ):
                     v.fail("integrity_error", "Sanitizer changed candidate identity.")
                 if candidate["id"] not in ids:
                     ids.append(candidate["id"])
@@ -1293,6 +1318,7 @@ class ImprovementController:
                 ),
             )
             waiting = next((row for row in judged if row[1]["outcome"] == "insufficient"), None)
+            rejected_edits = await self._rejection_edits(w, judged)
             if ranked:
                 patch = {
                     "selected_id": ranked[0][0],
@@ -1311,6 +1337,8 @@ class ImprovementController:
                     "state": "no_improvement",
                     "reason": "below_minimum_improvement" if blocked else "validation_failed",
                 }
+            if rejected_edits:
+                patch["rejected_edits"] = rejected_edits
             await self._save(rid, owner, patch)
         elif d["state"] == "selected":
             cid = d["selected_id"]
@@ -1395,17 +1423,20 @@ class ImprovementController:
                     },
                 )
             elif not gates["passed"]:
-                await self._save(
-                    rid,
-                    owner,
-                    {
-                        "audit": audit,
-                        "state": "no_improvement",
-                        "reason": "below_minimum_improvement"
-                        if gates.get("margin_blocked")
-                        else "audit_failed",
-                    },
-                )
+                rejected_edits = [
+                    *d.get("rejected_edits", []),
+                    *await self._rejection_edits(w, [(cid, gates)]),
+                ]
+                patch = {
+                    "audit": audit,
+                    "state": "no_improvement",
+                    "reason": "below_minimum_improvement"
+                    if gates.get("margin_blocked")
+                    else "audit_failed",
+                }
+                if rejected_edits:
+                    patch["rejected_edits"] = rejected_edits
+                await self._save(rid, owner, patch)
             elif self.mode != "autonomous":
                 await self._save(
                     rid, owner, {"audit": audit, "state": "completed", "reason": "experiment_only"}
@@ -1824,6 +1855,42 @@ class ImprovementController:
             patch["retention"] = retention
         await self._save(rid, owner, patch)
 
+    async def _rejection_ledger(self, w):
+        async with self._tx() as tx:
+            row = await self._read(tx, "coordination", self._target(w))
+        try:
+            return load_rejection_ledger(None if row is None else row["data"].get("rejections"))
+        except ValueError as error:
+            v.fail("invalid_rejection", str(error))
+
+    async def _rejection_edits(self, w, rows):
+        if w.policy["objective"].get("acceptance") != "confidence":
+            return []
+        edits = []
+        for cid, gate in rows:
+            if gate["outcome"] != "rejected" or not is_rejection_reason(gate["reason"]):
+                continue
+            candidate = await self.loop.get_candidate(cid)
+            if candidate is None:
+                continue
+            evidence = candidate.get("evidence")
+            stored_key = evidence.get("proposal_key") if isinstance(evidence, dict) else None
+            edits.append(
+                rejection_edit(
+                    None,
+                    gate["reason"],
+                    gate["improvement"],
+                    gate["lower"],
+                    gate["upper"],
+                    gate["decisive"],
+                    gate["required"],
+                    gate["regressions"],
+                    gate["sample_count"],
+                    proposal_key=stored_key or rejection_proposal_key(candidate["proposed_change"]),
+                )
+            )
+        return edits
+
     async def _retention_ledger(self, w):
         async with self._tx() as tx:
             row = await self._read(tx, "coordination", self._target(w))
@@ -1831,6 +1898,16 @@ class ImprovementController:
             return load_retention_ledger(None if row is None else row["data"].get("retention"))
         except ValueError as error:
             v.fail("invalid_retention", str(error))
+
+
+def _rejected_ledger(data, stored):
+    edits = data.get("rejected_edits") or []
+    if not edits:
+        return None
+    ledger = load_rejection_ledger(stored)
+    for edit in edits:
+        ledger = remember_rejection(ledger, edit)
+    return ledger
 
 
 def _retained_ledger(w, data, stored):

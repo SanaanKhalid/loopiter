@@ -357,6 +357,10 @@ export function replaySeed(
       (round.decision.outcome !== undefined && again.outcome !== round.decision.outcome) ||
       (round.decision.decisive !== undefined && again.decisive !== round.decision.decisive) ||
       (round.decision.required !== undefined && again.required !== round.decision.required) ||
+      (round.decision.regressions !== undefined && again.regressions !== round.decision.regressions) ||
+      (round.decision.headroom !== undefined && again.headroom !== round.decision.headroom) ||
+      (round.decision.regressionLimit !== undefined &&
+        again.regressionLimit !== round.decision.regressionLimit) ||
       !sameNoise(again, round.decision)
     )
       mismatches.push(`seed ${log.seed} round ${round.round} decision`);
@@ -438,9 +442,20 @@ function sameRule(actual: GateParameters, expected: GateParameters): boolean {
     actual.minimumItems !== expected.minimumItems
   )
     return false;
+  if (!sameHeadroomRule(actual, expected)) return false;
   // Logs written before the decisive floor omit the field. Recompute treats that as off.
   if (actual.minimumDecisive === undefined) return true;
   return actual.minimumDecisive === (expected.minimumDecisive ?? 0);
+}
+
+function sameHeadroomRule(actual: GateParameters, expected: GateParameters): boolean {
+  if (actual.decisiveFloor === undefined && actual.maxRegressions === undefined && actual.solvedScore === undefined)
+    return true;
+  return (
+    (actual.decisiveFloor ?? "sign_test") === (expected.decisiveFloor ?? "sign_test") &&
+    actual.maxRegressions === expected.maxRegressions &&
+    actual.solvedScore === expected.solvedScore
+  );
 }
 
 function validateSeed(log: SeedDecisionLog): void {
@@ -599,7 +614,15 @@ function requireRule(rule: GateParameters, seed: number, round: number): void {
     !Number.isInteger(rule.minimumItems) ||
     rule.minimumItems < 0 ||
     (rule.minimumDecisive !== undefined &&
-      (!Number.isInteger(rule.minimumDecisive) || rule.minimumDecisive < 0))
+      (!Number.isInteger(rule.minimumDecisive) || rule.minimumDecisive < 0)) ||
+    (rule.decisiveFloor !== undefined &&
+      rule.decisiveFloor !== "sign_test" &&
+      rule.decisiveFloor !== "headroom") ||
+    (rule.solvedScore !== undefined && !Number.isFinite(rule.solvedScore)) ||
+    (rule.maxRegressions !== undefined &&
+      (!Number.isInteger(rule.maxRegressions) || rule.maxRegressions < 0)) ||
+    ((rule.decisiveFloor === "headroom" || rule.maxRegressions !== undefined) &&
+      rule.solvedScore === undefined)
   )
     throw new Error(`Seed ${seed} round ${round} has a rule outside the documented bounds.`);
 }

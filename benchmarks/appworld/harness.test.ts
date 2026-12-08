@@ -334,11 +334,13 @@ test("a rejected playbook candidate is kept beside the report and survives resum
     state: string;
     servedBaseline: boolean;
     required: number | null;
+    rejections?: { entries: unknown[] };
     validation: { decisive: number; required: number | null; paired: { id: string; baseline: number; candidate: number }[] } | null;
   };
   assert.equal(decision.servedBaseline, true);
   assert.equal(typeof decision.state, "string");
   assert.equal(typeof decision.required, "number");
+  assert.ok(Array.isArray(decision.rejections?.entries));
   assert.ok(decision.validation);
   assert.ok(decision.validation.paired.length > 0);
   assert.ok(decision.validation.paired.every((row) => typeof row.id === "string"));
@@ -733,6 +735,8 @@ test("a playbook bullet is not bound by the prompt cap", () => {
   validateChange(change, policy.changeSchema);
   assert.equal(policy.objective.minimumImprovement, 0.05);
   assert.equal(policy.objective.acceptance, "confidence");
+  assert.equal(policy.objective.decisiveFloor, "headroom");
+  assert.equal(policy.objective.maxRegressions, 1);
   const sized = playbookPolicy({ perCallTokens: 8_000, maxSteps: 1, optimization: 9, validation: 6, audit: 6 });
   assert.equal(policy.minimumValidationUnits, VALIDATION_COUNT);
   assert.equal(policy.minimumAuditUnits, AUDIT_COUNT);
