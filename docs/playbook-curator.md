@@ -34,8 +34,12 @@ The model returns a JSON object:
 - An unknown id on EDIT or REMOVE is ignored with reason `unknown_id`.
 - A malformed operation is ignored with reason `malformed`.
 - An ADD or EDIT whose text matches another remaining bullet is ignored with reason `duplicate`.
+- An operation after the first 128 is ignored with reason `too_many`.
+- Bullet text longer than 4000 code points is ignored with reason `too_long`.
 
-Matching uses Unicode NFC, case folding, and collapsed whitespace. The stored text keeps the trimmed spelling from the operation.
+Those two limits can be set on the merge. Matching uses Unicode NFC, lowercasing, and collapsed whitespace. It is not full case folding. Both SDKs use one whitespace set, including U+FEFF and U+001C through U+001F. The stored text keeps that trimmed spelling.
+
+If shortening a playbook so it fits leaves the same bullets it started with, the next id stays the one it started with. The AppWorld gate then does not propose that playbook.
 
 ## Removal limit
 

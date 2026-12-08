@@ -478,7 +478,7 @@ export async function runPlaybookGate(input: {
         curated.text,
         input.maxRemovalFraction === undefined ? undefined : { maxRemovalFraction: input.maxRemovalFraction },
       );
-      const fitted = fitPlaybook(merged.playbook, PLAYBOOK_BULLETS_MAX);
+      const fitted = fitPlaybook(merged.playbook, PLAYBOOK_BULLETS_MAX, current);
       reflectorText = lessons.text;
       curatorText = curated.text;
       curatorMerge = merged;

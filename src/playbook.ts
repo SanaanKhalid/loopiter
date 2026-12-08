@@ -9,6 +9,13 @@ import { fail } from "./utils.js";
 export const PLAYBOOK_VERSION = 1;
 export const DEFAULT_MAX_REMOVAL_FRACTION = 0.5;
 export const SECTION_MAX_CODE_POINTS = 80;
+const DEFAULT_MAX_OPERATIONS = 128;
+const DEFAULT_MAX_TEXT_LENGTH = 4_000;
+const MAX_JSON_DEPTH = 32;
+/** Shared with Python. Includes U+FEFF and U+001C through U+001F. */
+const PLAYBOOK_SPACE = new Set(
+  "\t\n\v\f\r \u001c\u001d\u001e\u001f\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff",
+);
 
 export const CURATOR_SYSTEM_PROMPT =
   "You are the curator. Return only a JSON object with an operations array. " +
@@ -58,6 +65,10 @@ export interface CuratorMerge {
 export interface MergePlaybookOptions {
   /** A result that removes more than this share of the incumbent is discarded. */
   maxRemovalFraction?: number;
+  /** Operations after this count are ignored. Default 128. */
+  maxOperations?: number;
+  /** Bullet text longer than this, in code points, is ignored. Default 4000. */
+  maxTextLength?: number;
 }
 
 export interface BulletFeedback {
@@ -87,8 +98,29 @@ export function emptyPlaybook(): Playbook {
   return { version: PLAYBOOK_VERSION, nextId: 1, bullets: [] };
 }
 
+function trimPlaybookText(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && PLAYBOOK_SPACE.has(text[start]!)) start += 1;
+  while (end > start && PLAYBOOK_SPACE.has(text[end - 1]!)) end -= 1;
+  return text.slice(start, end);
+}
+
 export function normalizeBulletText(text: string): string {
-  return text.normalize("NFC").replace(/\s+/g, " ").trim().toLowerCase();
+  let out = "";
+  let gap = false;
+  let started = false;
+  for (const character of text.normalize("NFC")) {
+    if (PLAYBOOK_SPACE.has(character)) {
+      if (started) gap = true;
+      continue;
+    }
+    if (gap) out += " ";
+    gap = false;
+    out += character;
+    started = true;
+  }
+  return out.toLowerCase();
 }
 
 export function bulletTexts(bullets: readonly PlaybookBullet[]): string[] {
@@ -125,14 +157,19 @@ export function codePointLength(value: string): number {
   return [...value].length;
 }
 
-/** Drop bullets from the end until the serialized form fits. An empty playbook is the last resort. */
-export function fitPlaybook(playbook: Playbook, maxCodePoints: number): Playbook {
+/**
+ * Drop bullets from the end until the serialized form fits.
+ * When `baseline` is set and the bullets that remain are that baseline, the
+ * returned playbook is the baseline, including its next id.
+ */
+export function fitPlaybook(playbook: Playbook, maxCodePoints: number, baseline?: Playbook): Playbook {
   if (!Number.isSafeInteger(maxCodePoints) || maxCodePoints < 0)
     fail("invalid_input", "Invalid playbook length.");
   let current = clonePlaybook(playbook);
   while (codePointLength(serializePlaybook(current)) > maxCodePoints && current.bullets.length > 0)
     current = { ...current, bullets: current.bullets.slice(0, -1) };
-  if (codePointLength(serializePlaybook(current)) > maxCodePoints) return emptyPlaybook();
+  if (codePointLength(serializePlaybook(current)) > maxCodePoints) current = emptyPlaybook();
+  if (baseline && sameBullets(current.bullets, baseline.bullets)) return clonePlaybook(baseline);
   return current;
 }
 
@@ -147,7 +184,11 @@ export function mergePlaybook(
   options?: MergePlaybookOptions,
 ): CuratorMerge {
   const fraction = options?.maxRemovalFraction ?? DEFAULT_MAX_REMOVAL_FRACTION;
+  const maxOperations = options?.maxOperations ?? DEFAULT_MAX_OPERATIONS;
+  const maxTextLength = options?.maxTextLength ?? DEFAULT_MAX_TEXT_LENGTH;
   assertFraction(fraction);
+  assertLimit(maxOperations, "max operations");
+  assertLimit(maxTextLength, "max text length");
   const source = clonePlaybook(playbook);
   const bullets = source.bullets.map((bullet) => ({ ...bullet }));
   let nextId = source.nextId;
@@ -157,12 +198,20 @@ export function mergePlaybook(
   const removedIds = new Set<string>();
 
   for (let index = 0; index < operations.length; index += 1) {
+    if (index >= maxOperations) {
+      ignored.push({ index, reason: "too_many" });
+      continue;
+    }
     const parsed = parseOperation(operations[index]);
     if (!parsed.ok) {
       ignored.push({ index, reason: parsed.reason });
       continue;
     }
     const operation = parsed.operation;
+    if ((operation.type === "ADD" || operation.type === "EDIT") && codePointLength(operation.text) > maxTextLength) {
+      ignored.push({ index, reason: "too_long" });
+      continue;
+    }
     if (operation.type === "ADD") {
       const key = normalizeBulletText(operation.text);
       if (textOwners(bullets).has(key)) {
@@ -293,6 +342,29 @@ function assertFraction(fraction: number): void {
     fail("invalid_input", "Invalid max removal fraction.");
 }
 
+function assertLimit(value: number, name: string): void {
+  if (!Number.isSafeInteger(value) || value < 0) fail("invalid_input", `Invalid ${name}.`);
+}
+
+function sameBullets(left: readonly PlaybookBullet[], right: readonly PlaybookBullet[]): boolean {
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    const a = left[index];
+    const b = right[index];
+    if (!a || !b) return false;
+    if (
+      a.id !== b.id ||
+      a.section !== b.section ||
+      a.text !== b.text ||
+      a.helpful !== b.helpful ||
+      a.harmful !== b.harmful ||
+      a.seeded !== b.seeded
+    )
+      return false;
+  }
+  return true;
+}
+
 function textOwners(bullets: readonly PlaybookBullet[]): Map<string, string> {
   const owners = new Map<string, string>();
   for (const bullet of bullets) owners.set(normalizeBulletText(bullet.text), bullet.id);
@@ -360,21 +432,21 @@ function parseFeedback(
 
 function sectionOf(value: unknown): string | null {
   if (typeof value !== "string") return null;
-  const section = value.trim();
+  const section = trimPlaybookText(value);
   if (!section || section.includes("\0") || [...section].length > SECTION_MAX_CODE_POINTS) return null;
   return section;
 }
 
 function textOf(value: unknown): string | null {
   if (typeof value !== "string") return null;
-  const text = value.trim();
+  const text = trimPlaybookText(value);
   if (!text || text.includes("\0")) return null;
   return text;
 }
 
 function idOf(value: unknown): string | null {
   if (typeof value !== "string") return null;
-  const id = value.trim();
+  const id = trimPlaybookText(value);
   if (!id || id.includes("\0")) return null;
   return id;
 }
@@ -413,7 +485,40 @@ function parseJsonText(text: string): unknown {
     end = text.lastIndexOf("]");
   }
   if (start < 0 || end < start) fail("invalid_playbook", "Playbook text is not JSON.");
-  return JSON.parse(text.slice(start, end + 1)) as unknown;
+  const slice = text.slice(start, end + 1);
+  if (jsonDepth(slice) > MAX_JSON_DEPTH) fail("invalid_playbook", "Playbook JSON is too deep.");
+  return JSON.parse(slice) as unknown;
+}
+
+function jsonDepth(text: string): number {
+  let depth = 0;
+  let max = 0;
+  let inString = false;
+  let escape = false;
+  for (const character of text) {
+    if (inString) {
+      if (escape) {
+        escape = false;
+        continue;
+      }
+      if (character === "\\") {
+        escape = true;
+        continue;
+      }
+      if (character === '"') inString = false;
+      continue;
+    }
+    if (character === '"') {
+      inString = true;
+      continue;
+    }
+    if (character === "{" || character === "[") {
+      depth += 1;
+      if (depth > max) max = depth;
+      if (max > MAX_JSON_DEPTH) return max;
+    } else if ((character === "}" || character === "]") && depth > 0) depth -= 1;
+  }
+  return max;
 }
 
 function interpretPlaybook(value: unknown, options: LoadPlaybookOptions | undefined): Playbook {

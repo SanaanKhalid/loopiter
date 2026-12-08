@@ -29,6 +29,15 @@ def _load(spec):
     return load_playbook(spec["input"])
 
 
+def _limits(spec):
+    kwargs = {}
+    if "maxOperations" in spec:
+        kwargs["max_operations"] = spec["maxOperations"]
+    if "maxTextLength" in spec:
+        kwargs["max_text_length"] = spec["maxTextLength"]
+    return kwargs
+
+
 class PlaybookCuratorTest(unittest.TestCase):
     def test_prompt_matches_the_shared_fixture(self):
         prompt = FIXTURE["prompt"]
@@ -72,6 +81,43 @@ class PlaybookCuratorTest(unittest.TestCase):
             self.assertEqual(emptied["nextId"], 1)
             self.assertEqual(serialize_playbook(playbook), before)
             return
+        if spec.get("kind") == "fit-noop":
+            merged = merge_playbook(
+                playbook,
+                spec.get("operations", []),
+                spec.get("maxRemovalFraction"),
+                **_limits(spec),
+            )
+            fitted = fit_playbook(merged["playbook"], code_point_length(before), playbook)
+            self.assertGreater(merged["applied"], 0)
+            self.assertEqual(serialize_playbook(fitted), before)
+            self.assertEqual(serialize_playbook(playbook), before)
+            return
+        if spec.get("kind") == "repeat-add":
+            count = spec.get("repeatAdd", 0)
+            operations = [
+                {"type": "ADD", "section": "lessons", "text": f"Lesson {index}"}
+                for index in range(count)
+            ]
+            merged = merge_playbook(
+                playbook, operations, spec.get("maxRemovalFraction"), **_limits(spec)
+            )
+            self.assertEqual(merged["applied"], 128)
+            self.assertEqual(len(merged["playbook"]["bullets"]), 128)
+            self.assertEqual(merged["ignored"], [{"index": 128, "reason": "too_many"}])
+            self.assertEqual(serialize_playbook(playbook), before)
+            return
+        if spec.get("kind") == "deep-nest":
+            nest = spec.get("nest", 0)
+            response = '{"operations":' + ("[" * nest) + ("]" * nest) + "}"
+            merged = apply_curator_text(
+                playbook, response, spec.get("maxRemovalFraction"), **_limits(spec)
+            )
+            self.assertEqual(merged["applied"], 0)
+            self.assertEqual(merged["ignored"], [{"index": -1, "reason": "malformed_response"}])
+            self.assertEqual(serialize_playbook(merged["playbook"]), before)
+            self.assertEqual(serialize_playbook(playbook), before)
+            return
         expect = spec["expect"]
         if spec.get("kind") == "feedback":
             recorded = record_bullet_feedback(playbook, spec.get("feedback", []))
@@ -81,10 +127,15 @@ class PlaybookCuratorTest(unittest.TestCase):
             self.assertEqual(serialize_playbook(playbook), before)
             return
         if "response" in spec:
-            merged = apply_curator_text(playbook, spec["response"], spec.get("maxRemovalFraction"))
+            merged = apply_curator_text(
+                playbook, spec["response"], spec.get("maxRemovalFraction"), **_limits(spec)
+            )
         else:
             merged = merge_playbook(
-                playbook, spec.get("operations", []), spec.get("maxRemovalFraction")
+                playbook,
+                spec.get("operations", []),
+                spec.get("maxRemovalFraction"),
+                **_limits(spec),
             )
         self.assertEqual(merged["rejected"], expect["rejected"])
         self.assertEqual(merged["rejectReason"], expect["rejectReason"])
@@ -95,6 +146,8 @@ class PlaybookCuratorTest(unittest.TestCase):
         self.assertEqual(merged["playbook"]["bullets"], expect["bullets"])
         if "canonical" in expect:
             self.assertEqual(serialize_playbook(merged["playbook"]), expect["canonical"])
+        if spec.get("unchanged"):
+            self.assertEqual(serialize_playbook(merged["playbook"]), before)
         self.assertEqual(serialize_playbook(playbook), before)
 
 

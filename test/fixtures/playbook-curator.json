@@ -148,6 +148,7 @@
     },
     {
       "name": "dedup-add-normalized",
+      "unchanged": true,
       "input": ["Paginate list calls."],
       "operations": [
         { "type": "ADD", "section": "lessons", "text": "  paginate \t LIST   calls. " }
@@ -521,6 +522,7 @@
     },
     {
       "name": "string-array-does-not-rewrite",
+      "unchanged": true,
       "input": ["Keep the seed."],
       "loadOptions": { "section": "seed", "seeded": true },
       "response": "[\"Drop the seed.\"]",
@@ -914,6 +916,134 @@
       "input": [],
       "maxRemovalFraction": 1.5,
       "operations": []
+    },
+    {
+      "name": "bom-and-separators-are-whitespace",
+      "unchanged": true,
+      "input": ["Keep going"],
+      "operations": [
+        { "type": "ADD", "section": "lessons", "text": "\ufeffkeep\u001cgoing\u001f" }
+      ],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 0,
+        "removed": 0,
+        "ignored": [{ "index": 0, "reason": "duplicate" }],
+        "nextId": 2,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "general",
+            "text": "Keep going",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "over-long-text-is-unchanged",
+      "unchanged": true,
+      "maxTextLength": 8,
+      "input": ["Keep"],
+      "operations": [
+        { "type": "ADD", "section": "lessons", "text": "123456789" },
+        { "type": "EDIT", "id": "b-00001", "text": "123456789" }
+      ],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 0,
+        "removed": 0,
+        "ignored": [
+          { "index": 0, "reason": "too_long" },
+          { "index": 1, "reason": "too_long" }
+        ],
+        "nextId": 2,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "general",
+            "text": "Keep",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "text-at-the-length-limit",
+      "maxTextLength": 8,
+      "input": [],
+      "operations": [{ "type": "ADD", "section": "lessons", "text": "12345678" }],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 1,
+        "removed": 0,
+        "ignored": [],
+        "nextId": 2,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "lessons",
+            "text": "12345678",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "ops-past-a-small-cap",
+      "maxOperations": 1,
+      "input": [],
+      "operations": [
+        { "type": "ADD", "section": "lessons", "text": "First" },
+        { "type": "ADD", "section": "lessons", "text": "Second" }
+      ],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 1,
+        "removed": 0,
+        "ignored": [{ "index": 1, "reason": "too_many" }],
+        "nextId": 2,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "lessons",
+            "text": "First",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "fit-drops-added-bullet-without-changing-next-id",
+      "kind": "fit-noop",
+      "input": ["Keep"],
+      "operations": [{ "type": "ADD", "section": "lessons", "text": "A new lesson." }]
+    },
+    {
+      "name": "default-operation-cap",
+      "kind": "repeat-add",
+      "input": [],
+      "repeatAdd": 129
+    },
+    {
+      "name": "deeply-nested-curator-output",
+      "kind": "deep-nest",
+      "unchanged": true,
+      "input": ["Keep the seed."],
+      "loadOptions": { "section": "seed", "seeded": true },
+      "nest": 40
     }
   ]
 }

@@ -549,6 +549,38 @@ test("seed bullets survive a curator pass that only adds", async () => {
   );
 });
 
+test("an add that does not fit is not proposed", async () => {
+  const seed = "k".repeat(63_800);
+  const ids = {
+    optimization: ["train_000", "train_001", "train_002", "train_003", "train_004"],
+    validation: ["dev_000", "dev_001", "dev_002", "dev_003", "dev_004"],
+    audit: ["dev_028", "dev_029", "dev_030", "dev_031", "dev_032"],
+  };
+  const gate = await runPlaybookGate({
+    env: new FakeEnv(catalog()),
+    model: new FakeChatModel((messages) => {
+      const blob = messages.map((message) => message.content).join("\n");
+      if (blob.includes("You are the curator"))
+        return JSON.stringify({ operations: [{ type: "ADD", section: "lessons", text: "A new lesson." }] });
+      if (blob.includes("You are the reflector")) return "Lists were truncated.";
+      return "```python\nprint(1)\n```";
+    }),
+    ids,
+    maxSteps: 1,
+    concurrency: 1,
+    baselineMessages: async () => [{ role: "user", content: "baseline" }],
+    perCallTokens: 8_000,
+    seed: "strong",
+    initialBullets: [seed],
+  });
+  assert.equal(gate.state, "no_improvement");
+  assert.deepEqual(
+    gate.evidence.candidate.bullets.map((bullet) => bullet.text),
+    [seed],
+  );
+  assert.equal(gate.evidence.candidate.bullets[0]?.id, "b-00001");
+});
+
 test("a seeded resume does not rescore logged rows", async () => {
   const directory = await mkdtemp(join(tmpdir(), "appworld-seeded-resume-"));
   const first = await runArms({
