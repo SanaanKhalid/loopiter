@@ -33,6 +33,20 @@ from .improvement_evidence import (
     validate_change,
     validate_policy,
 )
+from .playbook import (
+    CURATOR_SYSTEM_PROMPT,
+    DEFAULT_MAX_REMOVAL_FRACTION,
+    apply_curator_text,
+    bullet_texts,
+    curator_user_prompt,
+    empty_playbook,
+    fit_playbook,
+    load_playbook,
+    merge_playbook,
+    normalize_bullet_text,
+    record_bullet_feedback,
+    serialize_playbook,
+)
 from .store import FeedbackStore, InMemoryStore, StoreTransaction
 
 __version__ = "0.3.0a1"
@@ -71,4 +85,16 @@ __all__ = [
     "validate_change",
     "validate_policy",
     "warn_ambiguous_improvement_disable",
+    "CURATOR_SYSTEM_PROMPT",
+    "DEFAULT_MAX_REMOVAL_FRACTION",
+    "apply_curator_text",
+    "bullet_texts",
+    "curator_user_prompt",
+    "empty_playbook",
+    "fit_playbook",
+    "load_playbook",
+    "merge_playbook",
+    "normalize_bullet_text",
+    "record_bullet_feedback",
+    "serialize_playbook",
 ]

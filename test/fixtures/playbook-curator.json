@@ -1,0 +1,919 @@
+{
+  "prompt": {
+    "system": "You are the curator. Return only a JSON object with an operations array. Do not return the playbook. Each operation is ADD, EDIT, or REMOVE. ADD is {\"type\":\"ADD\",\"section\":\"...\",\"text\":\"...\"}. EDIT is {\"type\":\"EDIT\",\"id\":\"...\",\"text\":\"...\"} and may also include section. REMOVE is {\"type\":\"REMOVE\",\"id\":\"...\"}. Use an existing bullet's id. Add a lesson only when the playbook does not already state it.",
+    "lessons": "Lists were truncated.",
+    "playbook": {
+      "version": 1,
+      "nextId": 2,
+      "bullets": [
+        {
+          "id": "b-00001",
+          "section": "seed",
+          "text": "Paginate list calls.",
+          "helpful": 2,
+          "harmful": 0,
+          "seeded": true
+        }
+      ]
+    },
+    "user": "Current playbook:\n[{\"id\":\"b-00001\",\"section\":\"seed\",\"text\":\"Paginate list calls.\",\"helpful\":2,\"harmful\":0}]\n\nLessons:\nLists were truncated."
+  },
+  "cases": [
+    {
+      "name": "add-keeps-seeds",
+      "input": {
+        "version": 1,
+        "nextId": 3,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "seed",
+            "text": "Paginate list calls.",
+            "helpful": 2,
+            "harmful": 0,
+            "seeded": true
+          },
+          {
+            "id": "b-00002",
+            "section": "seed",
+            "text": "Read the API docs.",
+            "helpful": 0,
+            "harmful": 1,
+            "seeded": true
+          }
+        ]
+      },
+      "operations": [
+        { "type": "ADD", "section": " lessons ", "text": "  Finish with complete_task.  " }
+      ],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 1,
+        "removed": 0,
+        "ignored": [],
+        "nextId": 4,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "seed",
+            "text": "Paginate list calls.",
+            "helpful": 2,
+            "harmful": 0,
+            "seeded": true
+          },
+          {
+            "id": "b-00002",
+            "section": "seed",
+            "text": "Read the API docs.",
+            "helpful": 0,
+            "harmful": 1,
+            "seeded": true
+          },
+          {
+            "id": "b-00003",
+            "section": "lessons",
+            "text": "Finish with complete_task.",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "legacy-strings-migrate-then-add",
+      "input": ["  Paginate list calls.  ", "", "Read the API docs."],
+      "loadOptions": { "section": "seed", "seeded": true },
+      "operations": [
+        { "type": "ADD", "section": "lessons", "text": "Finish with complete_task." }
+      ],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 1,
+        "removed": 0,
+        "ignored": [],
+        "nextId": 4,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "seed",
+            "text": "Paginate list calls.",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": true
+          },
+          {
+            "id": "b-00002",
+            "section": "seed",
+            "text": "Read the API docs.",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": true
+          },
+          {
+            "id": "b-00003",
+            "section": "lessons",
+            "text": "Finish with complete_task.",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "legacy-encoded-string",
+      "input": { "bullets": "[\"Keep the first line.\"]" },
+      "operations": [],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 0,
+        "removed": 0,
+        "ignored": [],
+        "nextId": 2,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "general",
+            "text": "Keep the first line.",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "dedup-add-normalized",
+      "input": ["Paginate list calls."],
+      "operations": [
+        { "type": "ADD", "section": "lessons", "text": "  paginate \t LIST   calls. " }
+      ],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 0,
+        "removed": 0,
+        "ignored": [{ "index": 0, "reason": "duplicate" }],
+        "nextId": 2,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "general",
+            "text": "Paginate list calls.",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "dedup-unicode-nfc",
+      "input": ["Caf\u00e9"],
+      "operations": [
+        { "type": "ADD", "section": "lessons", "text": "Cafe\u0301" }
+      ],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 0,
+        "removed": 0,
+        "ignored": [{ "index": 0, "reason": "duplicate" }],
+        "nextId": 2,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "general",
+            "text": "Caf\u00e9",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "dedup-edit",
+      "input": {
+        "version": 1,
+        "nextId": 3,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "general",
+            "text": "Paginate list calls.",
+            "helpful": 4,
+            "harmful": 1,
+            "seeded": false
+          },
+          {
+            "id": "b-00002",
+            "section": "general",
+            "text": "Read the API docs.",
+            "helpful": 1,
+            "harmful": 0,
+            "seeded": true
+          }
+        ]
+      },
+      "operations": [
+        { "type": "EDIT", "id": "b-00002", "text": "  PAGINATE   list calls. " }
+      ],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 0,
+        "removed": 0,
+        "ignored": [{ "index": 0, "reason": "duplicate" }],
+        "nextId": 3,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "general",
+            "text": "Paginate list calls.",
+            "helpful": 4,
+            "harmful": 1,
+            "seeded": false
+          },
+          {
+            "id": "b-00002",
+            "section": "general",
+            "text": "Read the API docs.",
+            "helpful": 1,
+            "harmful": 0,
+            "seeded": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "edit-preserves-counters-and-seed",
+      "input": {
+        "version": 1,
+        "nextId": 3,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "seed",
+            "text": "Paginate list calls.",
+            "helpful": 4,
+            "harmful": 1,
+            "seeded": true
+          },
+          {
+            "id": "b-00002",
+            "section": "seed",
+            "text": "Read the API docs.",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": true
+          }
+        ]
+      },
+      "operations": [
+        { "type": "EDIT", "id": " b-00001 ", "section": " rules ", "text": " Paginate every list call. " }
+      ],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 1,
+        "removed": 0,
+        "ignored": [],
+        "nextId": 3,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "rules",
+            "text": "Paginate every list call.",
+            "helpful": 4,
+            "harmful": 1,
+            "seeded": true
+          },
+          {
+            "id": "b-00002",
+            "section": "seed",
+            "text": "Read the API docs.",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "unknown-id",
+      "input": ["Keep the seed."],
+      "loadOptions": { "section": "seed", "seeded": true },
+      "operations": [
+        { "type": "EDIT", "id": "b-99999", "text": "Nope." },
+        { "type": "REMOVE", "id": "missing" }
+      ],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 0,
+        "removed": 0,
+        "ignored": [
+          { "index": 0, "reason": "unknown_id" },
+          { "index": 1, "reason": "unknown_id" }
+        ],
+        "nextId": 2,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "seed",
+            "text": "Keep the seed.",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "malformed-ops",
+      "input": ["Keep the seed."],
+      "loadOptions": { "section": "seed", "seeded": true },
+      "operations": [
+        "just a string",
+        { "type": "ADD" },
+        { "type": "REWRITE", "text": "all of it" },
+        { "type": "ADD", "section": "lessons", "text": "   " },
+        { "type": "REMOVE" },
+        { "type": "EDIT", "id": "b-00001" },
+        { "type": "ADD", "section": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "text": "Too long." }
+      ],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 0,
+        "removed": 0,
+        "ignored": [
+          { "index": 0, "reason": "malformed" },
+          { "index": 1, "reason": "malformed" },
+          { "index": 2, "reason": "malformed" },
+          { "index": 3, "reason": "malformed" },
+          { "index": 4, "reason": "malformed" },
+          { "index": 5, "reason": "malformed" },
+          { "index": 6, "reason": "malformed" }
+        ],
+        "nextId": 2,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "seed",
+            "text": "Keep the seed.",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "max-removal-rejects",
+      "input": ["one", "two", "three", "four"],
+      "operations": [
+        { "type": "REMOVE", "id": "b-00001" },
+        { "type": "REMOVE", "id": "b-00002" },
+        { "type": "REMOVE", "id": "b-00004" },
+        { "type": "ADD", "section": "lessons", "text": "This add is rolled back." }
+      ],
+      "expect": {
+        "rejected": true,
+        "rejectReason": "max_removal",
+        "applied": 0,
+        "removed": 3,
+        "ignored": [],
+        "nextId": 5,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "general",
+            "text": "one",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          },
+          {
+            "id": "b-00002",
+            "section": "general",
+            "text": "two",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          },
+          {
+            "id": "b-00003",
+            "section": "general",
+            "text": "three",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          },
+          {
+            "id": "b-00004",
+            "section": "general",
+            "text": "four",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "removal-at-the-limit",
+      "input": ["one", "two", "three", "four"],
+      "operations": [
+        { "type": "REMOVE", "id": "b-00001" },
+        { "type": "REMOVE", "id": "b-00003" }
+      ],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 2,
+        "removed": 2,
+        "ignored": [],
+        "nextId": 5,
+        "bullets": [
+          {
+            "id": "b-00002",
+            "section": "general",
+            "text": "two",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          },
+          {
+            "id": "b-00004",
+            "section": "general",
+            "text": "four",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "remove-one-seed",
+      "input": ["Keep this seed.", "Remove this seed."],
+      "loadOptions": { "section": "seed", "seeded": true },
+      "operations": [{ "type": "REMOVE", "id": "b-00002" }],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 1,
+        "removed": 1,
+        "ignored": [],
+        "nextId": 3,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "seed",
+            "text": "Keep this seed.",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "remove-all-seeds-rejected",
+      "input": ["First seed.", "Second seed."],
+      "loadOptions": { "section": "seed", "seeded": true },
+      "operations": [
+        { "type": "REMOVE", "id": "b-00001" },
+        { "type": "REMOVE", "id": "b-00002" }
+      ],
+      "expect": {
+        "rejected": true,
+        "rejectReason": "max_removal",
+        "applied": 0,
+        "removed": 2,
+        "ignored": [],
+        "nextId": 3,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "seed",
+            "text": "First seed.",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": true
+          },
+          {
+            "id": "b-00002",
+            "section": "seed",
+            "text": "Second seed.",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "string-array-does-not-rewrite",
+      "input": ["Keep the seed."],
+      "loadOptions": { "section": "seed", "seeded": true },
+      "response": "[\"Drop the seed.\"]",
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 0,
+        "removed": 0,
+        "ignored": [{ "index": 0, "reason": "malformed" }],
+        "nextId": 2,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "seed",
+            "text": "Keep the seed.",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "whole-playbook-object-does-not-rewrite",
+      "input": ["Keep the seed."],
+      "loadOptions": { "section": "seed", "seeded": true },
+      "response": "{\"bullets\":[\"only this\"]}",
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 0,
+        "removed": 0,
+        "ignored": [{ "index": -1, "reason": "malformed_response" }],
+        "nextId": 2,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "seed",
+            "text": "Keep the seed.",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "invalid-json",
+      "input": ["Keep the seed."],
+      "loadOptions": { "section": "seed", "seeded": true },
+      "response": "not json",
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 0,
+        "removed": 0,
+        "ignored": [{ "index": -1, "reason": "malformed_response" }],
+        "nextId": 2,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "seed",
+            "text": "Keep the seed.",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "markdown-wrapped-add",
+      "input": [],
+      "response": "```json\n{\"operations\":[{\"type\":\"ADD\",\"section\":\"lessons\",\"text\":\"Paginate.\"}]}\n```",
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 1,
+        "removed": 0,
+        "ignored": [],
+        "nextId": 2,
+        "canonical": "{\"version\":1,\"nextId\":2,\"bullets\":[{\"id\":\"b-00001\",\"section\":\"lessons\",\"text\":\"Paginate.\",\"helpful\":0,\"harmful\":0,\"seeded\":false}]}",
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "lessons",
+            "text": "Paginate.",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "reasoning-field-is-ignored",
+      "input": [],
+      "response": "{\"reasoning\":\"add one\",\"operations\":[{\"type\":\"ADD\",\"section\":\"lessons\",\"text\":\"Read the docs.\"}]}",
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 1,
+        "removed": 0,
+        "ignored": [],
+        "nextId": 2,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "lessons",
+            "text": "Read the docs.",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "second-add-is-a-duplicate",
+      "input": [],
+      "operations": [
+        { "type": "ADD", "section": "lessons", "text": "Paginate list calls." },
+        { "type": "ADD", "section": "other", "text": "paginate list calls." }
+      ],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 1,
+        "removed": 0,
+        "ignored": [{ "index": 1, "reason": "duplicate" }],
+        "nextId": 2,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "lessons",
+            "text": "Paginate list calls.",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "remove-then-add-same-text",
+      "input": ["Keep", "Other"],
+      "operations": [
+        { "type": "REMOVE", "id": "b-00001" },
+        { "type": "ADD", "section": "lessons", "text": "Keep" }
+      ],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 2,
+        "removed": 1,
+        "ignored": [],
+        "nextId": 4,
+        "bullets": [
+          {
+            "id": "b-00002",
+            "section": "general",
+            "text": "Other",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          },
+          {
+            "id": "b-00003",
+            "section": "lessons",
+            "text": "Keep",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "next-id-is-not-reused",
+      "input": {
+        "version": 1,
+        "nextId": 10,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "general",
+            "text": "Keep",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      },
+      "operations": [{ "type": "ADD", "section": "lessons", "text": "Next" }],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 1,
+        "removed": 0,
+        "ignored": [],
+        "nextId": 11,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "general",
+            "text": "Keep",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          },
+          {
+            "id": "b-00010",
+            "section": "lessons",
+            "text": "Next",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "fraction-zero-rejects-any-removal",
+      "maxRemovalFraction": 0,
+      "input": ["Only"],
+      "operations": [{ "type": "REMOVE", "id": "b-00001" }],
+      "expect": {
+        "rejected": true,
+        "rejectReason": "max_removal",
+        "applied": 0,
+        "removed": 1,
+        "ignored": [],
+        "nextId": 2,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "general",
+            "text": "Only",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "fraction-one-allows-removing-all",
+      "maxRemovalFraction": 1,
+      "input": ["one", "two"],
+      "operations": [
+        { "type": "REMOVE", "id": "b-00001" },
+        { "type": "REMOVE", "id": "b-00002" }
+      ],
+      "expect": {
+        "rejected": false,
+        "rejectReason": null,
+        "applied": 2,
+        "removed": 2,
+        "ignored": [],
+        "nextId": 3,
+        "bullets": []
+      }
+    },
+    {
+      "name": "feedback-counters",
+      "kind": "feedback",
+      "input": {
+        "version": 1,
+        "nextId": 3,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "general",
+            "text": "Keep",
+            "helpful": 1,
+            "harmful": 0,
+            "seeded": false
+          },
+          {
+            "id": "b-00002",
+            "section": "general",
+            "text": "Other",
+            "helpful": 0,
+            "harmful": 2,
+            "seeded": true
+          }
+        ]
+      },
+      "feedback": [
+        { "id": "b-00001", "helpful": 1 },
+        { "id": "b-00002", "harmful": 2 },
+        { "id": "missing", "helpful": 1 },
+        { "helpful": 1 }
+      ],
+      "expect": {
+        "ignored": [
+          { "index": 2, "reason": "unknown_id" },
+          { "index": 3, "reason": "malformed" }
+        ],
+        "nextId": 3,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "general",
+            "text": "Keep",
+            "helpful": 2,
+            "harmful": 0,
+            "seeded": false
+          },
+          {
+            "id": "b-00002",
+            "section": "general",
+            "text": "Other",
+            "helpful": 0,
+            "harmful": 4,
+            "seeded": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "fit-prefix",
+      "kind": "fit",
+      "input": ["alpha", "beta", "gamma"],
+      "keep": 1
+    },
+    {
+      "name": "duplicate-ids",
+      "error": "invalid_playbook",
+      "input": {
+        "version": 1,
+        "nextId": 3,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "general",
+            "text": "One",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          },
+          {
+            "id": "b-00001",
+            "section": "general",
+            "text": "Two",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "negative-counter",
+      "error": "invalid_playbook",
+      "input": {
+        "version": 1,
+        "nextId": 2,
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "general",
+            "text": "One",
+            "helpful": -1,
+            "harmful": 0,
+            "seeded": false
+          }
+        ]
+      }
+    },
+    {
+      "name": "unknown-bullet-field",
+      "error": "invalid_playbook",
+      "input": {
+        "bullets": [
+          {
+            "id": "b-00001",
+            "section": "general",
+            "text": "One",
+            "helpful": 0,
+            "harmful": 0,
+            "seeded": false,
+            "note": "no"
+          }
+        ]
+      }
+    },
+    {
+      "name": "bad-fraction",
+      "error": "invalid_input",
+      "input": [],
+      "maxRemovalFraction": 1.5,
+      "operations": []
+    }
+  ]
+}

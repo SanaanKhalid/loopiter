@@ -11,6 +11,7 @@ export * from "./improvement-evidence.js";
 export * from "./cohorts.js";
 export * from "./stores/in-memory.js";
 export * from "./stores/json-file.js";
+export * from "./playbook.js";
 export {
   decideRetention,
   emptyRejectionLedger,
