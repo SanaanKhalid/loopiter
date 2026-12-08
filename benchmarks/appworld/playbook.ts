@@ -30,6 +30,7 @@ import type { EnvClient } from "./env.js";
 import { appendSystem, playbookBlock, type ChatMessage, type TaskView } from "./messages.js";
 import { CapStop, type ChatModel, type ModelCallContext } from "./model.js";
 import { runEpisode, type EpisodeResult, type EpisodeSplit } from "./react.js";
+import { assembleReflectorPrompt, DEFAULT_REFLECTOR_PROMPT_CHARS, type ReflectorTask } from "./reflector.js";
 
 function sha256Text(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -300,6 +301,16 @@ class PlaybookRegistry {
   }
 }
 
+function reflectorTask(episode: EpisodeResult): ReflectorTask {
+  return {
+    taskId: episode.taskId,
+    success: episode.success,
+    steps: episode.steps,
+    ...(episode.trace ? { trace: episode.trace } : {}),
+    ...(episode.checks ? { checks: episode.checks } : {}),
+  };
+}
+
 function priorEpisode(
   episodes: readonly EpisodeResult[],
   arm: ArmName,
@@ -334,6 +345,8 @@ export async function runPlaybookGate(input: {
   /** Episodes already scored in this run. Propose and the gate reuse matching rows. */
   priorEpisodes?: readonly EpisodeResult[];
   onEpisode?: (episode: EpisodeResult) => Promise<void> | void;
+  /** Unicode code points for the reflector system text plus the user text. */
+  reflectorPromptChars?: number;
 }): Promise<PlaybookGate> {
   const episodes: EpisodeResult[] = [];
   const halted = { cap: false, capReason: "total_cap" as CapStop["reason"] };
@@ -369,7 +382,7 @@ export async function runPlaybookGate(input: {
       throw new Error("Playbook experiment mode does not observe a production split.");
     },
     propose: async (_proposal, context) => {
-      const summaries: string[] = [];
+      const tasks: ReflectorTask[] = [];
       await mapPool(input.ids.optimization, input.concurrency, async (taskId) => {
         const prior = priorEpisode(input.priorEpisodes ?? [], "baseline", "train", taskId);
         const episode = prior ?? await scoreTask(
@@ -389,20 +402,16 @@ export async function runPlaybookGate(input: {
           halted,
           input.onEpisode,
         );
-        // The first cycle tells the reflector only the id, success bit, and step count.
-        // A later cycle that adds trajectories must keep them on these optimization ids.
-        summaries.push(
-          `${episode.taskId} success=${episode.success ? 1 : 0} steps=${episode.steps}`,
-        );
+        // Trajectories stay on these optimization ids. Held-out rows are not included.
+        tasks.push(reflectorTask(episode));
+      });
+      const prompt = assembleReflectorPrompt(tasks, {
+        maxChars: input.reflectorPromptChars ?? DEFAULT_REFLECTOR_PROMPT_CHARS,
       });
       const lessons = await input.model.complete(
         [
-          {
-            role: "system",
-            content:
-              "You are the reflector. Read the task outcomes and write short lessons about failures and successes. Plain text only.",
-          },
-          { role: "user", content: summaries.join("\n") },
+          { role: "system", content: prompt.system },
+          { role: "user", content: prompt.user },
         ],
         callContext(context, input.signal),
       );

@@ -8,6 +8,7 @@
 
 ### Minor
 
+- The AppWorld playbook reflector reads a capped excerpt of each optimization task's actions and environment outputs, for failures and successes, plus the requirement checks and their pass or fail messages. A long trace keeps its head and tail. Failed tasks get a larger share of the prompt. Train episodes store that trace and those checks. The cost estimate charges the reflector call for that capped prompt.
 - An AppWorld playbook can start from the strong arm's rules. The gate compares that candidate with the strong arm, a rejected candidate keeps the strong arm's held-out result, and propose reuses optimization episodes the baseline arm already ran.
 - Failures that provably happen before a request is sent are not charged. Connection drops mid-request are charged a conservative estimate. Any request that receives a response is charged as before.
 - AppWorld model calls use their own short-lived connection pool. A retry after a dropped connection opens a fresh socket, and the pool closes when the run ends.

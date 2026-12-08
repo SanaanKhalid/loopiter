@@ -574,6 +574,65 @@ def _close_world(world: object) -> str | None:
     return None
 
 
+CHECK_TEXT_LIMIT = 8_000
+
+
+def head_tail(text: str, limit: int) -> str:
+    """Keep the start and end of a long check message. Length is code points."""
+    if limit < 1:
+        return ""
+    if len(text) <= limit:
+        return text
+    marker = "\n[...omitted...]\n"
+    if limit <= len(marker):
+        return text[:limit]
+    keep = limit - len(marker)
+    head = (keep + 1) // 2
+    tail = keep - head
+    return text[:head] + marker + text[-tail:]
+
+
+def _check_rows(tracker: object, name: str, passed: bool) -> list[dict] | None:
+    if not hasattr(tracker, name):
+        return None
+    value = getattr(tracker, name)
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        return []
+    rows: list[dict] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        requirement = item.get("requirement")
+        if not isinstance(requirement, str) or not requirement.strip():
+            continue
+        message = ""
+        if not passed:
+            raw = item.get("trace")
+            if isinstance(raw, str):
+                message = raw.strip()
+        row = {
+            "requirement": head_tail(requirement.strip(), CHECK_TEXT_LIMIT),
+            "passed": passed,
+            "message": head_tail(message, CHECK_TEXT_LIMIT),
+        }
+        label = item.get("label")
+        if isinstance(label, str) and label.strip():
+            row["label"] = label.strip()
+        rows.append(row)
+    return rows
+
+
+def requirement_checks(tracker: object) -> list[dict] | None:
+    """Per-requirement pass and fail rows. None when the tracker has neither list."""
+    passes = _check_rows(tracker, "passes", True)
+    failures = _check_rows(tracker, "failures", False)
+    if passes is None and failures is None:
+        return None
+    return (passes or []) + (failures or [])
+
+
 def worker_close() -> dict:
     world = worker_state.pop("world", None)
     base_dbs = worker_state.pop("base_dbs", None)
@@ -593,6 +652,9 @@ def worker_close() -> dict:
             "num_tests": int(tracker.num_tests),
             "difficulty": tracker.difficulty if isinstance(tracker.difficulty, int) else None,
         }
+        checks = requirement_checks(tracker)
+        if checks is not None:
+            result["checks"] = checks
         warning = _close_world(world)
         if warning:
             result["close_warning"] = warning
