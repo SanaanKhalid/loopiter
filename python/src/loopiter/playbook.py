@@ -17,8 +17,17 @@ from . import _validation as v
 PLAYBOOK_VERSION = 1
 DEFAULT_MAX_REMOVAL_FRACTION = 0.5
 SECTION_MAX_CODE_POINTS = 80
+_DEFAULT_MAX_OPERATIONS = 128
+_DEFAULT_MAX_TEXT_LENGTH = 4_000
+_MAX_JSON_DEPTH = 32
 _MAX_COUNTER = 2**53 - 1
 _ID_RE = re.compile(r"^b-(\d+)$")
+# Same set as Node, including U+0085, U+FEFF, and U+001C through U+001F.
+_SPACE = frozenset(
+    "\t\n\v\f\r \u001c\u001d\u001e\u001f\u0085\u00a0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
 
 CURATOR_SYSTEM_PROMPT = (
     "You are the curator. Return only a JSON object with an operations array. "
@@ -35,9 +44,31 @@ def empty_playbook() -> dict[str, Any]:
     return {"version": PLAYBOOK_VERSION, "nextId": 1, "bullets": []}
 
 
+def _trim(text: str) -> str:
+    start = 0
+    end = len(text)
+    while start < end and text[start] in _SPACE:
+        start += 1
+    while end > start and text[end - 1] in _SPACE:
+        end -= 1
+    return text[start:end]
+
+
 def normalize_bullet_text(text: str) -> str:
-    collapsed = re.sub(r"\s+", " ", unicodedata.normalize("NFC", text))
-    return collapsed.strip().lower()
+    out: list[str] = []
+    gap = False
+    started = False
+    for character in unicodedata.normalize("NFC", text):
+        if character in _SPACE:
+            if started:
+                gap = True
+            continue
+        if gap:
+            out.append(" ")
+            gap = False
+        out.append(character)
+        started = True
+    return "".join(out).lower()
 
 
 def bullet_texts(bullets: list[dict[str, Any]]) -> list[str]:
@@ -55,7 +86,7 @@ def curator_user_prompt(playbook: dict[str, Any], lessons: str) -> str:
         }
         for bullet in playbook["bullets"]
     ]
-    return f"Current playbook:\n{json.dumps(shown, ensure_ascii=False, separators=(',', ':'))}\n\nLessons:\n{lessons}"
+    return f"Current playbook:\n{_dumps(shown)}\n\nLessons:\n{lessons}"
 
 
 def serialize_playbook(playbook: dict[str, Any]) -> str:
@@ -74,21 +105,35 @@ def serialize_playbook(playbook: dict[str, Any]) -> str:
             for bullet in playbook["bullets"]
         ],
     }
-    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return _dumps(payload)
+
+
+def _dumps(value: Any) -> str:
+    text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return "".join(
+        f"\\u{ord(character):04x}" if 0xD800 <= ord(character) <= 0xDFFF else character
+        for character in text
+    )
 
 
 def code_point_length(value: str) -> int:
     return len(value)
 
 
-def fit_playbook(playbook: dict[str, Any], max_code_points: int) -> dict[str, Any]:
+def fit_playbook(
+    playbook: dict[str, Any],
+    max_code_points: int,
+    baseline: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if type(max_code_points) is not int or max_code_points < 0:
         v.fail("invalid_input", "Invalid playbook length.")
     current = _clone(playbook)
     while code_point_length(serialize_playbook(current)) > max_code_points and current["bullets"]:
         current = {**current, "bullets": current["bullets"][:-1]}
     if code_point_length(serialize_playbook(current)) > max_code_points:
-        return empty_playbook()
+        current = {"version": PLAYBOOK_VERSION, "nextId": playbook["nextId"], "bullets": []}
+    if baseline is not None and _same_bullets(current["bullets"], baseline["bullets"]):
+        return _clone(baseline)
     return current
 
 
@@ -101,11 +146,18 @@ def merge_playbook(
     playbook: dict[str, Any],
     operations: list[Any],
     max_removal_fraction: float | None = None,
+    *,
+    max_operations: int | None = None,
+    max_text_length: int | None = None,
 ) -> dict[str, Any]:
     fraction = (
         DEFAULT_MAX_REMOVAL_FRACTION if max_removal_fraction is None else max_removal_fraction
     )
+    operation_limit = _DEFAULT_MAX_OPERATIONS if max_operations is None else max_operations
+    text_limit = _DEFAULT_MAX_TEXT_LENGTH if max_text_length is None else max_text_length
     _assert_fraction(fraction)
+    _assert_limit(operation_limit, "max operations")
+    _assert_limit(text_limit, "max text length")
     source = _clone(playbook)
     bullets = [dict(bullet) for bullet in source["bullets"]]
     next_id = source["nextId"]
@@ -115,11 +167,20 @@ def merge_playbook(
     removed_ids: set[str] = set()
 
     for index, raw in enumerate(operations):
+        if index >= operation_limit:
+            ignored.append({"index": index, "reason": "too_many"})
+            break
         parsed = _parse_operation(raw)
         if not parsed["ok"]:
             ignored.append({"index": index, "reason": parsed["reason"]})
             continue
         operation = parsed["operation"]
+        if (
+            operation["type"] in ("ADD", "EDIT")
+            and code_point_length(operation["text"]) > text_limit
+        ):
+            ignored.append({"index": index, "reason": "too_long"})
+            continue
         if operation["type"] == "ADD":
             key = normalize_bullet_text(operation["text"])
             if key in _text_owners(bullets):
@@ -188,10 +249,13 @@ def apply_curator_text(
     playbook: dict[str, Any],
     text: str,
     max_removal_fraction: float | None = None,
+    *,
+    max_operations: int | None = None,
+    max_text_length: int | None = None,
 ) -> dict[str, Any]:
     try:
         operations = _operations_from_text(text)
-    except (v.LoopiterError, json.JSONDecodeError, TypeError, ValueError):
+    except (v.LoopiterError, json.JSONDecodeError, RecursionError, TypeError, ValueError):
         operations = None
     if operations is None:
         return {
@@ -202,7 +266,13 @@ def apply_curator_text(
             "rejectReason": None,
             "ignored": [{"index": -1, "reason": "malformed_response"}],
         }
-    return merge_playbook(playbook, operations, max_removal_fraction)
+    return merge_playbook(
+        playbook,
+        operations,
+        max_removal_fraction,
+        max_operations=max_operations,
+        max_text_length=max_text_length,
+    )
 
 
 def record_bullet_feedback(playbook: dict[str, Any], marks: list[Any]) -> dict[str, Any]:
@@ -237,6 +307,18 @@ def _clone(playbook: dict[str, Any]) -> dict[str, Any]:
         "nextId": playbook["nextId"],
         "bullets": [dict(bullet) for bullet in playbook["bullets"]],
     }
+
+
+def _same_bullets(left: list[dict[str, Any]], right: list[dict[str, Any]]) -> bool:
+    if len(left) != len(right):
+        return False
+    fields = ("id", "section", "text", "helpful", "harmful", "seeded")
+    return all(a[field] == b[field] for a, b in zip(left, right, strict=True) for field in fields)
+
+
+def _assert_limit(value: Any, name: str) -> None:
+    if type(value) is not int or isinstance(value, bool) or value < 0 or value > _MAX_COUNTER:
+        v.fail("invalid_input", f"Invalid {name}.")
 
 
 def _assert_fraction(fraction: Any) -> None:
@@ -319,7 +401,7 @@ def _parse_feedback(value: Any) -> dict[str, Any] | None:
 def _section_of(value: Any) -> str | None:
     if type(value) is not str:
         return None
-    section = value.strip()
+    section = _trim(value)
     if not section or "\0" in section or len(section) > SECTION_MAX_CODE_POINTS:
         return None
     return section
@@ -328,7 +410,7 @@ def _section_of(value: Any) -> str | None:
 def _text_of(value: Any) -> str | None:
     if type(value) is not str:
         return None
-    text = value.strip()
+    text = _trim(value)
     if not text or "\0" in text:
         return None
     return text
@@ -337,7 +419,7 @@ def _text_of(value: Any) -> str | None:
 def _id_of(value: Any) -> str | None:
     if type(value) is not str:
         return None
-    identifier = value.strip()
+    identifier = _trim(value)
     if not identifier or "\0" in identifier:
         return None
     return identifier
@@ -372,7 +454,43 @@ def _parse_json_text(text: str) -> Any:
         end = text.rfind("]")
     if start < 0 or end < start:
         v.fail("invalid_playbook", "Playbook text is not JSON.")
-    return json.loads(text[start : end + 1])
+    slice_ = text[start : end + 1]
+    if _json_depth(slice_) > _MAX_JSON_DEPTH:
+        v.fail("invalid_playbook", "Playbook JSON is too deep.")
+    return json.loads(slice_, parse_constant=_reject_non_finite)
+
+
+def _reject_non_finite(_token: str) -> None:
+    raise ValueError("non-finite number")
+
+
+def _json_depth(text: str) -> int:
+    depth = 0
+    maximum = 0
+    in_string = False
+    escape = False
+    for character in text:
+        if in_string:
+            if escape:
+                escape = False
+                continue
+            if character == "\\":
+                escape = True
+                continue
+            if character == '"':
+                in_string = False
+            continue
+        if character == '"':
+            in_string = True
+            continue
+        if character in "{[":
+            depth += 1
+            maximum = max(maximum, depth)
+            if maximum > _MAX_JSON_DEPTH:
+                return maximum
+        elif character in "}]" and depth > 0:
+            depth -= 1
+    return maximum
 
 
 def _interpret(value: Any, options: dict[str, Any] | None) -> dict[str, Any]:
@@ -498,7 +616,7 @@ def _counter_of(value: Any) -> int | None:
 
 def _reconcile_next_id(bullets: list[dict[str, Any]], next_id: Any) -> int:
     cursor = 1
-    if next_id is not _MISSING and next_id is not None:
+    if next_id is not _MISSING:
         number = _whole(next_id)
         if number is None or number < 1 or number > _MAX_COUNTER:
             v.fail("invalid_playbook", "Invalid playbook next id.")
