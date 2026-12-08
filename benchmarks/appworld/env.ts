@@ -3,7 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { DEFAULT_BRIDGE_TIMEOUT_MS, assertAllowedSplit, type AllowedSplit, type TaskSource } from "./constants.js";
-import type { ChatMessage, DemoExample, TaskView } from "./messages.js";
+import { taskCredentialValue, type ChatMessage, type DemoExample, type TaskView } from "./messages.js";
 import type { ReflectorCheck } from "./reflector.js";
 
 export type RequirementCheck = ReflectorCheck;
@@ -262,6 +262,7 @@ export class PythonEnv implements EnvClient {
         supervisor: supervisorOf(result.supervisor),
         appDescriptions: appsOf(result.app_descriptions),
         scenarioId,
+        ...credentialFields(result.credentials),
       };
     } catch (error) {
       this.release(process);
@@ -427,6 +428,16 @@ function supervisorOf(value: unknown): TaskView["supervisor"] {
   };
 }
 
+function credentialFields(value: unknown): { credentials: string[] } | Record<string, never> {
+  if (!Array.isArray(value)) return {};
+  const credentials = value.flatMap((item) => {
+    if (typeof item !== "string") return [];
+    const credential = taskCredentialValue(item);
+    return credential ? [credential] : [];
+  });
+  return credentials.length > 0 ? { credentials } : {};
+}
+
 function appsOf(value: unknown): Record<string, string> {
   const record = asRecord(value ?? {}, "apps");
   const apps: Record<string, string> = {};
@@ -473,6 +484,8 @@ function checksOf(value: unknown): RequirementCheck[] | undefined {
 export interface FakeTask {
   instruction: string;
   successOnComplete: boolean;
+  /** Synthetic account passwords or tokens. The model prompt does not include these. */
+  credentials?: readonly string[];
 }
 
 export class FakeEnv implements EnvClient {
@@ -539,6 +552,7 @@ export class FakeEnv implements EnvClient {
         api_docs: "Documentation for the other apps.",
       },
       scenarioId: taskId.slice(0, Math.max(0, taskId.lastIndexOf("_"))) || taskId,
+      ...credentialFields(task.credentials),
     };
   }
 

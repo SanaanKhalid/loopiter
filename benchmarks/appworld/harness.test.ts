@@ -1920,6 +1920,86 @@ test("executed code cannot forge a protocol reply", async () => {
   assert.equal(spoken.proto.includes("parent-canary"), false);
 });
 
+test("runArms redacts a harness secret when secrets is omitted", async () => {
+  const secret = "sk-harness-configured-secret";
+  const previous = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = secret;
+  const challengeIds = Array.from({ length: 12 }, (_, index) => `ch${index}_1`);
+  const sizes = { train: 1, validation: 5, audit: 5, heldOut: 1 };
+  const world = () => {
+    const env = new FakeEnv(
+      { train: ["demo_000"], dev: ["dev_000"], test_normal: ["normal_000"] },
+      () => ({ instruction: "Complete the task.", successOnComplete: true }),
+      undefined,
+      "test_challenge",
+      challengeIds,
+    );
+    const exec = env.exec.bind(env);
+    env.exec = async (sessionId, code) => {
+      const result = await exec(sessionId, code);
+      return { ...result, output: `${result.output}\n${secret}` };
+    };
+    return env;
+  };
+  const model = () =>
+    new FakeChatModel((messages) => {
+      const blob = messages.map((message) => message.content).join("\n");
+      if (blob.includes("You are the reflector")) return "Paginate list calls.";
+      if (blob.includes("You are the curator")) return "[]";
+      return `\`\`\`python\nprint("${secret}")\n\`\`\``;
+    });
+  try {
+    const directory = await mkdtemp(join(tmpdir(), "appworld-default-secrets-"));
+    await runArms({
+      env: world(),
+      model: model(),
+      seed: 1,
+      arms: ["baseline", "playbook"],
+      playbookSeed: "strong",
+      source: "test_challenge",
+      challengeSizes: sizes,
+      maxSteps: 1,
+      concurrency: 1,
+      demoTokenBudget: 100,
+      reportDir: directory,
+      reactPromptText: "baseline instructions",
+      prices: TEST_PRICES,
+    });
+    const rows = await readEpisodes(join(directory, "episodes.jsonl"));
+    const train = rows.filter((row) => row.split === "train");
+    assert.ok(train.length > 0);
+    const stored = JSON.stringify(train);
+    assert.equal(stored.includes(secret), false);
+    assert.match(stored, /\[redacted\]/);
+    assert.equal((await readFile(join(directory, "episodes.jsonl"), "utf8")).includes(secret), false);
+
+    const overrideDir = await mkdtemp(join(tmpdir(), "appworld-secret-override-"));
+    await runArms({
+      env: world(),
+      model: model(),
+      seed: 1,
+      arms: ["baseline", "playbook"],
+      playbookSeed: "strong",
+      source: "test_challenge",
+      challengeSizes: sizes,
+      maxSteps: 1,
+      concurrency: 1,
+      demoTokenBudget: 100,
+      reportDir: overrideDir,
+      reactPromptText: "baseline instructions",
+      prices: TEST_PRICES,
+      secrets: [],
+    });
+    const overridden = JSON.stringify(
+      (await readEpisodes(join(overrideDir, "episodes.jsonl"))).filter((row) => row.split === "train"),
+    );
+    assert.equal(overridden.includes(secret), true);
+  } finally {
+    if (previous === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = previous;
+  }
+});
+
 test("the bridge child env does not receive model credentials", async () => {
   const parent = {
     ...process.env,

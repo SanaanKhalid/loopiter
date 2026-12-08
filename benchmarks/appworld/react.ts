@@ -4,6 +4,7 @@ import {
   extractPython,
   observationMessage,
   plainMessages,
+  taskCredentialValue,
   type ChatMessage,
   type TaskView,
 } from "./messages.js";
@@ -69,11 +70,12 @@ export async function runEpisode(input: {
   let steps = 0;
   const trace: ReflectorStep[] = [];
   const recordTrace = input.split === "train";
-  const deliver = (
-    episode: EpisodeResult,
-    checks?: RequirementCheck[],
-    secrets: readonly string[] = [],
-  ): EpisodeResult => {
+  const taskSecrets = (opened.credentials ?? []).flatMap((value) => {
+    const credential = taskCredentialValue(value);
+    return credential ? [credential] : [];
+  });
+  const secrets = [...new Set([...(input.secrets ?? []), ...taskSecrets])];
+  const deliver = (episode: EpisodeResult, checks?: RequirementCheck[]): EpisodeResult => {
     if (!recordTrace) return episode;
     const stored = checks?.map((check) => storedCheck(check, secrets));
     return { ...episode, trace, ...(stored ? { checks: stored } : {}) };
@@ -102,7 +104,7 @@ export async function runEpisode(input: {
     ...blank(),
     incomplete: true,
     stopReason: input.context?.signal?.aborted ? "interrupted" : "error",
-    error: shortError(error, input.secrets ?? []),
+    error: shortError(error, secrets),
   });
   try {
     let messages = await input.messagesFor(opened);
@@ -133,8 +135,8 @@ export async function runEpisode(input: {
       completed = executed.completed;
       if (recordTrace) {
         trace.push({
-          action: storedText(code.trim() ? code : reply.text, input.secrets ?? []),
-          output: storedText(executed.output, input.secrets ?? []),
+          action: storedText(code.trim() ? code : reply.text, secrets),
+          output: storedText(executed.output, secrets),
         });
       }
       messages = [...messages, { role: "user", content: observationMessage(executed.output) }];
@@ -154,7 +156,6 @@ export async function runEpisode(input: {
         ...(score.closeWarning ? { closeWarning: score.closeWarning } : {}),
       },
       score.checks,
-      input.secrets ?? [],
     );
   } catch (error) {
     await input.env.close(opened.sessionId).catch(() => undefined);
@@ -164,8 +165,15 @@ export async function runEpisode(input: {
   }
 }
 
+/** Same shape as the failure-detail JWT rule. Values next to ordinary words are left alone. */
+const STORED_JWT = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+
+export function redactStoredText(text: string, secrets: readonly string[]): string {
+  return redactSecrets(text, secrets).replace(STORED_JWT, "[redacted]");
+}
+
 function storedText(text: string, secrets: readonly string[]): string {
-  return fitText(redactSecrets(text, secrets), STORED_TRACE_FIELD_CHARS);
+  return fitText(redactStoredText(text, secrets), STORED_TRACE_FIELD_CHARS);
 }
 
 function storedCheck(check: RequirementCheck, secrets: readonly string[]): ReflectorCheck {
@@ -179,7 +187,7 @@ function storedCheck(check: RequirementCheck, secrets: readonly string[]): Refle
 }
 
 function shortError(error: unknown, secrets: readonly string[]): string {
-  const text = redactSecrets(error instanceof Error ? error.message : String(error), secrets);
+  const text = redactStoredText(error instanceof Error ? error.message : String(error), secrets);
   return text.length > 200 ? `${text.slice(0, 197)}...` : text;
 }
 

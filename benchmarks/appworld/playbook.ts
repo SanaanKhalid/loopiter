@@ -29,8 +29,7 @@ import {
 import type { EnvClient } from "./env.js";
 import { appendSystem, playbookBlock, type ChatMessage, type TaskView } from "./messages.js";
 import { CapStop, type ChatModel, type ModelCallContext } from "./model.js";
-import { redactSecrets } from "../kb-qa/live.js";
-import { runEpisode, type EpisodeResult, type EpisodeSplit } from "./react.js";
+import { redactStoredText, runEpisode, type EpisodeResult, type EpisodeSplit } from "./react.js";
 import {
   assembleReflectorPrompt,
   DEFAULT_REFLECTOR_PROMPT_CHARS,
@@ -335,7 +334,7 @@ function redactCheck(check: ReflectorCheck, secrets: readonly string[]): Reflect
 }
 
 function storedText(text: string, secrets: readonly string[]): string {
-  return fitText(redactSecrets(text, secrets), STORED_TRACE_FIELD_CHARS);
+  return fitText(redactStoredText(text, secrets), STORED_TRACE_FIELD_CHARS);
 }
 
 function priorEpisode(

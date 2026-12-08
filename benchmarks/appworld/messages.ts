@@ -16,6 +16,43 @@ export interface TaskView {
   };
   appDescriptions: Record<string, string>;
   scenarioId: string;
+  /**
+   * Account passwords and tokens the task already exposes.
+   * Stored traces use these. The model prompt does not.
+   */
+  credentials?: readonly string[];
+}
+
+const CREDENTIAL_PLACEHOLDERS = new Set([
+  "string",
+  "password",
+  "token",
+  "none",
+  "null",
+  "true",
+  "false",
+  "integer",
+  "number",
+  "boolean",
+]);
+
+/**
+ * Exact-match redaction for a task credential.
+ * Ordinary words stay in the trace. A value needs a letter and a digit or symbol.
+ */
+export function taskCredentialValue(value: string): string | null {
+  const text = value.trim();
+  if (text.length < 6 || CREDENTIAL_PLACEHOLDERS.has(text.toLowerCase())) return null;
+  let letter = false;
+  let digit = false;
+  let symbol = false;
+  for (const char of text) {
+    if ((char >= "A" && char <= "Z") || (char >= "a" && char <= "z")) letter = true;
+    else if (char >= "0" && char <= "9") digit = true;
+    else symbol = true;
+  }
+  if (!letter || (!digit && !symbol)) return null;
+  return text;
 }
 
 export interface DemoExample {

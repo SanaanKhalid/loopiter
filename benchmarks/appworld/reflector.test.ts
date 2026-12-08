@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { FakeEnv } from "./env.js";
+import { plainMessages } from "./messages.js";
 import { FakeChatModel } from "./model.js";
 import { runPlaybookGate } from "./playbook.js";
 import { runEpisode, type EpisodeResult } from "./react.js";
@@ -286,6 +287,77 @@ test("stored train traces and checks redact harness secrets and cap labels", asy
     },
   ]);
   assert.equal(`${prompt.system}\n${prompt.user}`.includes(secret), false);
+});
+
+test("a task credential in the trace is redacted in the episode and the reflector prompt", async () => {
+  const credential = "synthetic-app-password-9f3a";
+  const token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzcG90aWZ5In0.signaturevalue";
+  const ordinary = "welcome";
+  const env = new FakeEnv(splits, () => ({
+    instruction: "Complete the task.",
+    successOnComplete: false,
+    credentials: [credential, ordinary],
+  }));
+  const exec = env.exec.bind(env);
+  const liveOutputs: string[] = [];
+  env.exec = async (sessionId, code) => {
+    const result = await exec(sessionId, code);
+    const output = `${result.output}\n${credential}\n${ordinary}\n${token}`;
+    liveOutputs.push(output);
+    return { ...result, output };
+  };
+  const close = env.close.bind(env);
+  env.close = async (sessionId) => {
+    const score = await close(sessionId);
+    return {
+      ...score,
+      checks: [{ requirement: "password was used", passed: false, message: credential, label: "check" }],
+    };
+  };
+  const seen: string[] = [];
+  let agentSawCredential = false;
+  const model = new FakeChatModel((messages) => {
+    const blob = messages.map((message) => message.content).join("\n");
+    if (blob.includes("You are the reflector")) {
+      seen.push(blob);
+      return "Read the requirement checks before the next attempt.";
+    }
+    if (blob.includes("You are the curator")) return "[]";
+    if (blob.includes(credential) || blob.includes(token)) agentSawCredential = true;
+    return `\`\`\`python\nprint("${credential}")\n\`\`\``;
+  });
+  const opened = await env.open("train_000");
+  const taskPrompt = plainMessages("system", opened).map((message) => message.content).join("\n");
+  assert.equal(taskPrompt.includes(credential), false);
+  assert.equal(taskPrompt.includes(token), false);
+  const gate = await runPlaybookGate({
+    env,
+    model,
+    ids: {
+      optimization: ["train_000", "train_001", "train_002", "train_003", "train_004"],
+      validation: ["dev_000", "dev_001", "dev_002", "dev_003", "dev_004"],
+      audit: ["dev_028", "dev_029", "dev_030", "dev_031", "dev_032"],
+    },
+    maxSteps: 1,
+    concurrency: 1,
+    baselineMessages: async () => [{ role: "user", content: "baseline" }],
+    perCallTokens: 8_000,
+  });
+  assert.equal(agentSawCredential, false);
+  assert.ok(liveOutputs.some((output) => output.includes(credential)));
+  const train = gate.episodes.filter((episode) => episode.split === "train");
+  assert.ok(train.length > 0);
+  const stored = JSON.stringify(train);
+  assert.equal(stored.includes(credential), false);
+  assert.equal(stored.includes(token), false);
+  assert.match(stored, /\[redacted\]/);
+  assert.match(stored, /welcome/);
+  assert.equal(seen.length, 1);
+  const prompt = seen[0] ?? "";
+  assert.equal(prompt.includes(credential), false);
+  assert.equal(prompt.includes(token), false);
+  assert.match(prompt, /\[redacted\]/);
+  assert.match(prompt, /welcome/);
 });
 
 test("a reused train row is redacted before it reaches the reflector", async () => {
