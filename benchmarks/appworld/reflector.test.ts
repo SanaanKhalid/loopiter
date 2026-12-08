@@ -14,6 +14,7 @@ import {
   fitText,
   OMITTED,
   reflectorPromptSize,
+  STORED_TRACE_FIELD_CHARS,
   type ReflectorTask,
 } from "./reflector.js";
 
@@ -234,3 +235,117 @@ test("the playbook reflector is shown the train trace and the failed check", asy
   assert.match(prompt, /agent did not finish the task/);
   assert.match(prompt, /FAIL: task completed/);
 });
+
+test("stored train traces and checks redact harness secrets and cap labels", async () => {
+  const secret = "sk-test-secret-value";
+  const env = new FakeEnv(splits);
+  const exec = env.exec.bind(env);
+  env.exec = async (sessionId, code) => {
+    const result = await exec(sessionId, code);
+    return { ...result, output: `${result.output} ${secret}` };
+  };
+  const close = env.close.bind(env);
+  env.close = async (sessionId) => {
+    const score = await close(sessionId);
+    return {
+      ...score,
+      checks: [
+        {
+          requirement: `requirement ${secret}`,
+          passed: false,
+          message: `failed because ${secret}`,
+          label: `label-${secret}${"x".repeat(STORED_TRACE_FIELD_CHARS)}`,
+        },
+      ],
+    };
+  };
+  const episode = await runEpisode({
+    env,
+    model: new FakeChatModel(() => `\`\`\`python\nprint("${secret}")\n\`\`\``),
+    taskId: "train_000",
+    arm: "baseline",
+    split: "train",
+    maxSteps: 1,
+    messagesFor: () => [{ role: "user", content: "Task" }],
+    secrets: [secret],
+  });
+  const stored = JSON.stringify({ trace: episode.trace, checks: episode.checks });
+  assert.equal(stored.includes(secret), false);
+  assert.match(stored, /\[redacted\]/);
+  const label = episode.checks?.[0]?.label ?? "";
+  assert.ok(label.length > 0);
+  assert.ok(codePoints(label) <= STORED_TRACE_FIELD_CHARS);
+  assert.equal(label.includes(secret), false);
+  const prompt = assembleReflectorPrompt([
+    {
+      taskId: episode.taskId,
+      success: episode.success,
+      steps: episode.steps,
+      ...(episode.trace ? { trace: episode.trace } : {}),
+      ...(episode.checks ? { checks: episode.checks } : {}),
+    },
+  ]);
+  assert.equal(`${prompt.system}\n${prompt.user}`.includes(secret), false);
+});
+
+test("a reused train row is redacted before it reaches the reflector", async () => {
+  const secret = "prior-secret-token";
+  const seen: string[] = [];
+  const model = new FakeChatModel((messages) => {
+    const blob = messages.map((message) => message.content).join("\n");
+    if (blob.includes("You are the reflector")) {
+      seen.push(blob);
+      return "Paginate list calls.";
+    }
+    if (blob.includes("You are the curator")) return "[]";
+    return "```python\nprint(1)\n```";
+  });
+  const optimization = ["train_000", "train_001", "train_002", "train_003", "train_004"];
+  await runPlaybookGate({
+    env: new FakeEnv(splits),
+    model,
+    ids: {
+      optimization,
+      validation: ["dev_000", "dev_001", "dev_002", "dev_003", "dev_004"],
+      audit: ["dev_028", "dev_029", "dev_030", "dev_031", "dev_032"],
+    },
+    maxSteps: 1,
+    concurrency: 1,
+    baselineMessages: async () => [{ role: "user", content: "baseline" }],
+    perCallTokens: 8_000,
+    secrets: [secret],
+    priorEpisodes: optimization.map((taskId) => priorWithSecret(taskId, secret)),
+  });
+  assert.equal(seen.length, 1);
+  const prompt = seen[0] ?? "";
+  assert.equal(prompt.includes(secret), false);
+  assert.match(prompt, /\[redacted\]/);
+});
+
+function priorWithSecret(taskId: string, secret: string): EpisodeResult {
+  return {
+    taskId,
+    scenarioId: "train",
+    arm: "baseline",
+    split: "train",
+    success: false,
+    incomplete: false,
+    steps: 1,
+    inputTokens: 1,
+    outputTokens: 1,
+    cachedInputTokens: 0,
+    reasoningTokens: 0,
+    reused: false,
+    stopReason: "step_cap",
+    capReason: null,
+    error: null,
+    runId: "run",
+    candidateHash: "hash",
+    passCount: 0,
+    failCount: 1,
+    numTests: 1,
+    difficulty: 1,
+    trace: [{ action: `print("${secret}")`, output: secret }],
+    checks: [{ requirement: secret, passed: false, message: `saw ${secret}`, label: secret }],
+  };
+}

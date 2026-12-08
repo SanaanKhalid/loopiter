@@ -69,9 +69,13 @@ export async function runEpisode(input: {
   let steps = 0;
   const trace: ReflectorStep[] = [];
   const recordTrace = input.split === "train";
-  const deliver = (episode: EpisodeResult, checks?: RequirementCheck[]): EpisodeResult => {
+  const deliver = (
+    episode: EpisodeResult,
+    checks?: RequirementCheck[],
+    secrets: readonly string[] = [],
+  ): EpisodeResult => {
     if (!recordTrace) return episode;
-    const stored = checks?.map(storedCheck);
+    const stored = checks?.map((check) => storedCheck(check, secrets));
     return { ...episode, trace, ...(stored ? { checks: stored } : {}) };
   };
   const blank = (): EpisodeResult => ({
@@ -129,8 +133,8 @@ export async function runEpisode(input: {
       completed = executed.completed;
       if (recordTrace) {
         trace.push({
-          action: fitText(code.trim() ? code : reply.text, STORED_TRACE_FIELD_CHARS),
-          output: fitText(executed.output, STORED_TRACE_FIELD_CHARS),
+          action: storedText(code.trim() ? code : reply.text, input.secrets ?? []),
+          output: storedText(executed.output, input.secrets ?? []),
         });
       }
       messages = [...messages, { role: "user", content: observationMessage(executed.output) }];
@@ -150,6 +154,7 @@ export async function runEpisode(input: {
         ...(score.closeWarning ? { closeWarning: score.closeWarning } : {}),
       },
       score.checks,
+      input.secrets ?? [],
     );
   } catch (error) {
     await input.env.close(opened.sessionId).catch(() => undefined);
@@ -159,12 +164,17 @@ export async function runEpisode(input: {
   }
 }
 
-function storedCheck(check: RequirementCheck): ReflectorCheck {
+function storedText(text: string, secrets: readonly string[]): string {
+  return fitText(redactSecrets(text, secrets), STORED_TRACE_FIELD_CHARS);
+}
+
+function storedCheck(check: RequirementCheck, secrets: readonly string[]): ReflectorCheck {
+  const label = check.label ? storedText(check.label, secrets) : "";
   return {
-    requirement: fitText(check.requirement, STORED_TRACE_FIELD_CHARS),
+    requirement: storedText(check.requirement, secrets),
     passed: check.passed,
-    message: fitText(check.message, STORED_TRACE_FIELD_CHARS),
-    ...(check.label ? { label: check.label } : {}),
+    message: storedText(check.message, secrets),
+    ...(label ? { label } : {}),
   };
 }
 

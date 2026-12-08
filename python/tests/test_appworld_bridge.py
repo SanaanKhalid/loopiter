@@ -274,6 +274,30 @@ class BridgeBaseDbAndCloseTest(unittest.TestCase):
         self.assertNotIn("z" * 20_000, failed["message"])
         self.assertIn("[...omitted...]", failed["message"])
 
+    def test_head_tail_with_an_empty_tail_stays_within_the_limit(self):
+        marker = "\n[...omitted...]\n"
+        limit = len(marker) + 1
+        text = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        fitted = self.bridge.head_tail(text, limit)
+        self.assertLessEqual(len(fitted), limit)
+        self.assertTrue(fitted.startswith("A"))
+        self.assertNotIn(text, fitted)
+        self.assertIn("[...omitted...]", fitted)
+        self.assertNotIn("Z", fitted)
+
+    def test_check_labels_are_capped(self):
+        world = FakeWorld()
+        tracker = Tracker()
+        tracker.passes = [{"requirement": "inbox was updated", "label": "L" + ("q" * 20_000)}]
+        tracker.failures = []
+        world.evaluate = lambda: tracker
+        self.bridge.worker_state["world"] = world
+        result = self.bridge.worker_close()
+        label = result["checks"][0]["label"]
+        self.assertLessEqual(len(label), self.bridge.CHECK_TEXT_LIMIT)
+        self.assertTrue(label.startswith("L"))
+        self.assertNotIn("q" * 20_000, label)
+
     def test_close_keeps_a_failed_score_when_close_fails(self):
         world = FakeWorld(close_error=PermissionError(1, "Operation not permitted"), success=False)
         self.bridge.worker_state["world"] = world

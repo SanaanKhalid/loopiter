@@ -589,7 +589,9 @@ def head_tail(text: str, limit: int) -> str:
     keep = limit - len(marker)
     head = (keep + 1) // 2
     tail = keep - head
-    return text[:head] + marker + text[-tail:]
+    # text[-0:] is the whole string, so an empty tail must be explicit.
+    tail_text = text[-tail:] if tail else ""
+    return text[:head] + marker + tail_text
 
 
 def _check_rows(tracker: object, name: str, passed: bool) -> list[dict] | None:
@@ -619,7 +621,7 @@ def _check_rows(tracker: object, name: str, passed: bool) -> list[dict] | None:
         }
         label = item.get("label")
         if isinstance(label, str) and label.strip():
-            row["label"] = label.strip()
+            row["label"] = head_tail(label.strip(), CHECK_TEXT_LIMIT)
         rows.append(row)
     return rows
 
