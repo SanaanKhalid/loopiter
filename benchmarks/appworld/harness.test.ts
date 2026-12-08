@@ -252,6 +252,18 @@ test("playbook candidate is proposed, gated, and scored only when it is not the 
   assert.ok(env.solutionCalls.length > 0);
   assert.ok(env.solutionCalls.every((id) => id.startsWith("train_")));
   assert.deepEqual(env.splitCalls, ["train", "dev", "test_normal"]);
+  const candidateRows = (await readFile(join(directory, "episodes.jsonl"), "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { arm: string; split: string; candidateHash: string })
+    .filter((row) => row.arm === "playbook" && (row.split === "validation" || row.split === "audit" || row.split === "held-out"));
+  assert.ok(candidateRows.length > 1);
+  const candidateHashes = new Set(candidateRows.map((row) => row.candidateHash));
+  assert.equal(candidateHashes.size, 1);
+  const savedGate = JSON.parse(await readFile(join(directory, "playbook-gate.json"), "utf8")) as {
+    candidateHash: string;
+  };
+  assert.equal(savedGate.candidateHash, candidateRows[0]?.candidateHash);
   const rejectedDir = await mkdtemp(join(tmpdir(), "appworld-reuse-"));
   const rejected = await runArms({
     env: new FakeEnv(catalog()),
