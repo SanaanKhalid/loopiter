@@ -39,3 +39,12 @@ a7495ee4ff43cefba8a2495bc1ed9846c9304840:test/fixtures/redaction-parity.json:jwt
 d8bde458eb819912d126869f9450b3844511d98b:test/fixtures/redaction-parity.json:jwt:5
 40f0d9664ede3852b772e05f5990bc59ec50692b:benchmarks/appworld/reflector.test.ts:jwt:294
 40f0d9664ede3852b772e05f5990bc59ec50692b:python/tests/test_appworld_bridge.py:jwt:564
+24e31b526eb895383e40bb44331ad2d81eca2c77:benchmarks/appworld/reflector.test.ts:aws-access-token:398
+24e31b526eb895383e40bb44331ad2d81eca2c77:benchmarks/appworld/reflector.test.ts:jwt:397
+24e31b526eb895383e40bb44331ad2d81eca2c77:python/tests/test_appworld_bridge.py:jwt:858
+24e31b526eb895383e40bb44331ad2d81eca2c77:python/tests/test_appworld_bridge.py:aws-access-token:859
+e0ee156a8d32b978634c55c8d2d33ea33d7609fd:python/tests/test_appworld_bridge.py:aws-access-token:807
+24e31b526eb895383e40bb44331ad2d81eca2c77:test/acceptance-gate.test.ts:jwt:957
+24e31b526eb895383e40bb44331ad2d81eca2c77:test/acceptance-gate.test.ts:aws-access-token:958
+24e31b526eb895383e40bb44331ad2d81eca2c77:python/tests/test_acceptance_gate.py:aws-access-token:803
+24e31b526eb895383e40bb44331ad2d81eca2c77:python/tests/test_acceptance_gate.py:jwt:802
