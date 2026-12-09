@@ -1,0 +1,16 @@
+{
+  "stopReason": "rounds_complete",
+  "acceptedRounds": [1],
+  "verdicts": ["accepted", "rejected"],
+  "reasons": ["accepted", "below_minimum_effect"],
+  "tokens": 4,
+  "netEffect": 0.5,
+  "changed": true,
+  "baseline": "fc2073746c8d966e10a943902b031c78c27a97732fef4520dfc068943a557ab9",
+  "best": "4ff86d1cc2abbf64f83daeeb796b9f481b61417e62b92b0f64eff560e1a186ae",
+  "proposals": [
+    "4ff86d1cc2abbf64f83daeeb796b9f481b61417e62b92b0f64eff560e1a186ae",
+    "71db81fba383db96d99be7a9387223990db7c27eea13829684170ac7d3fcc856"
+  ],
+  "second": { "incumbent": 0.5, "candidate": 0.25, "effect": -0.25 }
+}

@@ -1,0 +1,417 @@
+/**
+ * Several playbook rounds in one call.
+ * The caller supplies each round. This module does not call a model.
+ * Helpful and harmful counters on bullets are left unchanged.
+ */
+
+import {
+  decideAcceptance,
+  isRejectionReason,
+  ledgerBlocks,
+  emptyRejectionLedger,
+  rejectionEdit,
+  rejectionProposalKey,
+  rejectionSummary,
+  rememberRejection,
+  type GateDecision,
+  type GateItem,
+  type GateParameters,
+  type RejectionLedger,
+} from "./acceptance-gate.js";
+import {
+  applyCuratorText,
+  loadPlaybook,
+  serializePlaybook,
+  type CuratorMerge,
+  type Playbook,
+} from "./playbook.js";
+import { clone, enumeration, fail, finite, integer, nonempty, object } from "./utils.js";
+
+export type RoundVerdict = "accepted" | "rejected" | "insufficient" | "no_op";
+export type RoundStopReason =
+  | "rounds_complete"
+  | "token_budget"
+  | "consecutive_rejections"
+  | "no_headroom";
+
+export interface ImprovementRoundInput {
+  /** 1-based index. */
+  round: number;
+  /** The current best accepted playbook. A rejected proposal is never this. */
+  playbook: Playbook;
+  /** Redacted traces from the previous round. Empty on the first round when none were given. */
+  traces: string;
+  rejections: RejectionLedger;
+}
+
+export interface RoundScoreInput {
+  id: string;
+  score: number;
+}
+
+export interface ImprovementRoundOutput {
+  /** Curator JSON. Merged onto the current best playbook. */
+  curatorText: string;
+  /** Traces the next round reflects on. Stored after the same redaction as a rejection excerpt. */
+  traces: string;
+  /** Absolute scores for the merged playbook. Required when the merge changes the playbook. */
+  scores?: readonly RoundScoreInput[];
+  /**
+   * Absolute scores for the playbook this round started from.
+   * Used only for the first round that reaches the gate. Later rounds pair
+   * against the scores of the current best, not this list.
+   */
+  incumbentScores?: readonly RoundScoreInput[];
+  /** Charged when `roundTokens` is omitted. */
+  tokens?: number;
+}
+
+export interface ImprovePlaybookOptions {
+  playbook: Playbook;
+  /** Rounds to run. Default 1. */
+  rounds?: number;
+  /**
+   * Stop before a round whose reserved tokens would pass this total.
+   * Requires `roundTokens`. Omitted means no token cap.
+   */
+  tokenBudget?: number;
+  /** Tokens reserved for one round, checked before the round starts. */
+  roundTokens?: number;
+  /** Stop after this many rejected proposals in a row. Omitted means no such stop. */
+  maxConsecutiveRejections?: number;
+  direction?: "maximize" | "minimize";
+  /** Passed through to the acceptance gate. */
+  gate?: Partial<GateParameters>;
+  /** Removed from stored traces and rejection excerpts before they are cut. */
+  secrets?: readonly string[];
+  /** Store a redacted excerpt on each rejected edit. Default false. */
+  rejectionSummary?: boolean;
+  /** Traces the first round reflects on. */
+  traces?: string;
+  onRound(input: ImprovementRoundInput): Promise<ImprovementRoundOutput>;
+}
+
+export interface PairedScore {
+  id: string;
+  incumbent: number;
+  candidate: number;
+}
+
+export interface ImprovementRoundRecord {
+  round: number;
+  /** SHA-256 of the proposal. For a no-op this is the current best playbook. */
+  proposal: string;
+  verdict: RoundVerdict;
+  reason: string;
+  scores: PairedScore[];
+  tokens: number;
+  effect: number | null;
+  lower: number | null;
+  upper: number | null;
+  headroom: number | null;
+  decisive: number | null;
+  required: number | null;
+  regressions: number | null;
+  /** Redacted excerpt of the traces this round produced. */
+  traces: string;
+  /** Redacted excerpt of a rejected proposal. Empty when summaries are off. */
+  summary: string;
+}
+
+export interface ImprovementRoundsSummary {
+  rounds: ImprovementRoundRecord[];
+  /** 1-based indexes of accepted rounds, in order. */
+  acceptedRounds: number[];
+  stopReason: RoundStopReason;
+  /** Digest of the playbook the session started from. */
+  baseline: string;
+  /** Digest of the current best accepted playbook. */
+  best: string;
+  /** Mean of (best − baseline) in the objective direction. 0 when nothing was scored. */
+  netEffect: number;
+  changed: boolean;
+  tokens: number;
+  playbook: Playbook;
+  rejections: RejectionLedger;
+}
+
+const NO_GATE = {
+  effect: null,
+  lower: null,
+  upper: null,
+  headroom: null,
+  decisive: null,
+  required: null,
+  regressions: null,
+} as const;
+
+function proposalDigest(playbook: Playbook): string {
+  return rejectionProposalKey(playbook);
+}
+
+function redactRecordText(text: string, secrets: readonly string[]): string {
+  if (text === "") return "";
+  return rejectionSummary(text, secrets);
+}
+
+function compareUtf8(left: string, right: string): number {
+  const a = Buffer.from(left, "utf8");
+  const b = Buffer.from(right, "utf8");
+  const length = Math.min(a.length, b.length);
+  for (let index = 0; index < length; index += 1) {
+    if (a[index] !== b[index]) return a[index]! - b[index]!;
+  }
+  return a.length - b.length;
+}
+
+function readScores(value: unknown, name: string): Map<string, number> {
+  if (!Array.isArray(value) || value.length === 0) fail("invalid_input", `${name} are required.`);
+  const scores = new Map<string, number>();
+  for (const item of value) {
+    object(item, name);
+    const id = item.id;
+    const score = item.score;
+    nonempty(id, `${name} id`);
+    finite(score, `${name} score`);
+    if (scores.has(id)) fail("invalid_input", `Duplicate ${name} id.`);
+    scores.set(id, score);
+  }
+  return scores;
+}
+
+function sameIds(left: Map<string, number>, right: Map<string, number>): boolean {
+  if (left.size !== right.size) return false;
+  for (const id of left.keys()) if (!right.has(id)) return false;
+  return true;
+}
+
+function paired(incumbent: Map<string, number>, candidate: Map<string, number>): GateItem[] {
+  if (!sameIds(incumbent, candidate))
+    fail("invalid_input", "Proposal scores must use the incumbent item ids.");
+  return [...incumbent.keys()].sort(compareUtf8).map((id) => ({
+    id,
+    incumbent: incumbent.get(id)!,
+    candidate: candidate.get(id)!,
+  }));
+}
+
+function isNoOp(before: Playbook, merge: CuratorMerge): boolean {
+  return (
+    merge.rejected ||
+    merge.applied === 0 ||
+    serializePlaybook(merge.playbook) === serializePlaybook(before)
+  );
+}
+
+function noOpReason(merge: CuratorMerge): string {
+  return merge.rejected && merge.rejectReason ? merge.rejectReason : "no_op";
+}
+
+function gateFields(decision: GateDecision | undefined): Omit<
+  ImprovementRoundRecord,
+  "round" | "proposal" | "verdict" | "reason" | "scores" | "tokens" | "traces" | "summary"
+> {
+  if (!decision) return { ...NO_GATE };
+  return {
+    effect: decision.effect,
+    lower: decision.lower,
+    upper: decision.upper,
+    headroom: decision.headroom,
+    decisive: decision.decisive,
+    required: decision.required,
+    regressions: decision.regressions,
+  };
+}
+
+function netEffect(
+  baseline: Map<string, number> | null,
+  best: Map<string, number> | null,
+  direction: "maximize" | "minimize",
+): number {
+  if (!baseline || !best || baseline.size === 0) return 0;
+  const sign = direction === "maximize" ? 1 : -1;
+  let sum = 0;
+  for (const [id, score] of baseline) sum += sign * ((best.get(id) ?? score) - score);
+  return sum / baseline.size;
+}
+
+/** Run `rounds` playbook proposals. The default is one round. */
+export async function improvePlaybook(
+  options: ImprovePlaybookOptions,
+): Promise<ImprovementRoundsSummary> {
+  if (typeof options.onRound !== "function") fail("invalid_input", "onRound is required.");
+  const rounds = options.rounds ?? 1;
+  integer(rounds, "rounds", 1);
+  let tokenBudget: number | undefined;
+  let roundTokens: number | undefined;
+  if (options.tokenBudget !== undefined) {
+    integer(options.tokenBudget, "tokenBudget", 0);
+    tokenBudget = options.tokenBudget;
+  }
+  if (options.roundTokens !== undefined) {
+    integer(options.roundTokens, "roundTokens", 0);
+    roundTokens = options.roundTokens;
+  }
+  if (tokenBudget !== undefined && roundTokens === undefined)
+    fail("invalid_input", "A token budget requires roundTokens.");
+  let maxConsecutive: number | undefined;
+  if (options.maxConsecutiveRejections !== undefined) {
+    integer(options.maxConsecutiveRejections, "maxConsecutiveRejections", 1);
+    maxConsecutive = options.maxConsecutiveRejections;
+  }
+  const direction = options.direction ?? "maximize";
+  enumeration(direction, ["maximize", "minimize"], "direction");
+  if (options.gate !== undefined) object(options.gate, "gate");
+  const gate = options.gate === undefined ? null : clone(options.gate);
+  const includeSummary = options.rejectionSummary ?? false;
+  if (typeof includeSummary !== "boolean")
+    fail("invalid_input", "rejectionSummary must be boolean.");
+  const secrets = options.secrets === undefined ? [] : [...options.secrets];
+  for (const secret of secrets)
+    if (typeof secret !== "string") fail("invalid_input", "secrets must be strings.");
+  const initialTraces = options.traces ?? "";
+  if (typeof initialTraces !== "string") fail("invalid_input", "traces must be a string.");
+
+  let playbook = loadPlaybook(serializePlaybook(options.playbook));
+  const baselineDigest = proposalDigest(playbook);
+  let ledger = emptyRejectionLedger();
+  let shownTraces = redactRecordText(initialTraces, secrets);
+  let baselineScores: Map<string, number> | null = null;
+  let bestScores: Map<string, number> | null = null;
+  let spent = 0;
+  let consecutive = 0;
+  let stopReason: RoundStopReason = "rounds_complete";
+  const records: ImprovementRoundRecord[] = [];
+  const acceptedRounds: number[] = [];
+
+  for (let round = 1; round <= rounds; round += 1) {
+    if (tokenBudget !== undefined && roundTokens !== undefined && spent + roundTokens > tokenBudget) {
+      stopReason = "token_budget";
+      break;
+    }
+    const output = await options.onRound({
+      round,
+      playbook: clone(playbook),
+      traces: shownTraces,
+      rejections: clone(ledger),
+    });
+    object(output, "round result");
+    if (typeof output.curatorText !== "string")
+      fail("invalid_input", "curator text must be a string.");
+    if (typeof output.traces !== "string") fail("invalid_input", "round traces must be a string.");
+    const charged = roundTokens !== undefined ? roundTokens : output.tokens;
+    integer(charged, "round tokens", 0);
+    spent += charged;
+    const produced = redactRecordText(output.traces, secrets);
+    const merged = applyCuratorText(playbook, output.curatorText);
+    const base = {
+      round,
+      tokens: charged,
+      traces: produced,
+    };
+    shownTraces = produced;
+
+    if (isNoOp(playbook, merged)) {
+      records.push({
+        ...base,
+        proposal: proposalDigest(playbook),
+        verdict: "no_op",
+        reason: noOpReason(merged),
+        scores: [],
+        summary: "",
+        ...NO_GATE,
+      });
+      consecutive = 0;
+      continue;
+    }
+
+    const proposed = merged.playbook;
+    const digest = proposalDigest(proposed);
+    if (ledgerBlocks(ledger, digest)) {
+      const prior = ledger.entries.find((entry) => entry.proposal === digest);
+      records.push({
+        ...base,
+        proposal: digest,
+        verdict: "rejected",
+        reason: "already_rejected",
+        scores: [],
+        summary: prior?.summary ?? "",
+        ...NO_GATE,
+      });
+      consecutive += 1;
+      if (maxConsecutive !== undefined && consecutive >= maxConsecutive) {
+        stopReason = "consecutive_rejections";
+        break;
+      }
+      continue;
+    }
+
+    const proposalScores = readScores(output.scores, "scores");
+    if (!baselineScores || !bestScores) {
+      const incumbent = readScores(output.incumbentScores, "incumbent scores");
+      baselineScores = incumbent;
+      bestScores = new Map(incumbent);
+    }
+    const items = paired(bestScores, proposalScores);
+    const decision = decideAcceptance({ items, direction, parameters: gate });
+    const scores = items.map((item) => ({ ...item }));
+    if (decision.outcome === "rejected" && isRejectionReason(decision.reason)) {
+      ledger = rememberRejection(
+        ledger,
+        rejectionEdit({
+          proposal: proposed,
+          proposalKey: digest,
+          includeSummary,
+          secrets,
+          reason: decision.reason,
+          effect: decision.effect,
+          lower: decision.lower,
+          upper: decision.upper,
+          decisive: decision.decisive,
+          required: decision.required,
+          regressions: decision.regressions,
+          itemCount: decision.itemCount,
+        }),
+      );
+    }
+    if (decision.accept) {
+      playbook = proposed;
+      bestScores = new Map(proposalScores);
+      acceptedRounds.push(round);
+      consecutive = 0;
+    } else if (decision.outcome === "rejected") consecutive += 1;
+    else consecutive = 0;
+    const saved = ledger.entries.find((entry) => entry.proposal === digest);
+    records.push({
+      ...base,
+      proposal: digest,
+      verdict: decision.outcome,
+      reason: decision.reason,
+      scores,
+      summary: saved?.summary ?? "",
+      ...gateFields(decision),
+    });
+    if (decision.headroom === 0) {
+      stopReason = "no_headroom";
+      break;
+    }
+    if (maxConsecutive !== undefined && consecutive >= maxConsecutive) {
+      stopReason = "consecutive_rejections";
+      break;
+    }
+  }
+
+  const best = proposalDigest(playbook);
+  return {
+    rounds: records,
+    acceptedRounds,
+    stopReason,
+    baseline: baselineDigest,
+    best,
+    netEffect: netEffect(baselineScores, bestScores, direction),
+    changed: best !== baselineDigest,
+    tokens: spent,
+    playbook: clone(playbook),
+    rejections: clone(ledger),
+  };
+}

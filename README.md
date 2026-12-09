@@ -13,6 +13,10 @@ The marketing website and SDK documentation remain here.
 
 The package root exports a playbook merge. Bullets are `{id, section, text, helpful, harmful, seeded}`. The curator proposes ADD, EDIT, and REMOVE. The merge applies those operations and does not replace the list. A list of strings still loads. Duplicate text, after Unicode NFC, collapsed whitespace, and lowercasing, is skipped. A merge that removes more than `maxRemovalFraction` of the current bullets (default one half) is discarded. Python exposes the same functions on `loopiter.playbook`. See [Playbook curator](docs/playbook-curator.md).
 
+`improvePlaybook` runs one or more of those merges in a single call. `rounds` defaults to 1, so a caller that does not set it still gets one proposal. Each round is given the redacted traces from the previous round and the current best playbook. It returns one curator response. That response is merged, then scored against the current best and passed to the existing acceptance gate. Headroom, the regression cap, the no-op guard, redaction, and the rejection ledger are the same checks a single proposal already uses. A rejected proposal, a no-op, or a proposal the ledger already refused is discarded. The next round starts from the last accepted playbook, and the gate pairs scores with that playbook.
+
+Set `tokenBudget` and `roundTokens` to stop before a round whose reserved tokens would pass the budget. Set `maxConsecutiveRejections` to stop after that many rejections in a row. The session also stops when the gate reports no headroom. The summary lists the accepted rounds, the digest of the starting playbook and of the best playbook, the mean score change between them, and the stop reason. Stored traces and rejection excerpts use the same redaction as other stored proposal text. Helpful and harmful counters are left as they are. The caller supplies each round. The session does not call a model. Python exposes the same session as `improve_playbook`.
+
 ## Optional framework integrations
 
 Capture serving calls with `loopiter/integrations/openai` (OpenAI Node 6/7),

@@ -59,3 +59,17 @@ A string becomes a bullet with the next id, section `general` unless `section` i
 ## AppWorld
 
 The playbook arm calls this merge after the reflector. The served prompt is the bullet text. The candidate file stores the structured bullets and the merge record, including ignored operations. A rejected merge, or a response that applies nothing, does not propose a candidate. Seeded rules stay in place unless an operation edits or removes them, and a merge past the removal limit does not.
+
+## Several rounds
+
+`improvePlaybook` (`improve_playbook` in Python) applies this merge for `rounds` proposals in one call. The default is 1. The caller supplies each round. The function does not call a model.
+
+Each round receives the redacted traces from the previous round, the current best playbook, and the rejection ledger. It returns curator text. The merge runs on that playbook. A merge that changes nothing, or that is discarded, is a no-op and is not sent to the gate. A proposal whose digest is already in the ledger is refused again without a second gate call. Any other proposal is scored against the current best, not against the playbook the session started from, and `decideAcceptance` / `decide_acceptance` is called with the gate parameters the caller passed. Headroom, the regression cap, redaction, and the ledger are unchanged.
+
+An accepted playbook becomes the base for the next round. A rejected proposal does not. Helpful and harmful counters are not modified.
+
+The session stops before a round that would pass `tokenBudget` (`token_budget`). That check uses `roundTokens` (`round_tokens`), the tokens reserved for one round, and it runs before the round. It stops after `maxConsecutiveRejections` (`max_consecutive_rejections`) rejected proposals in a row. It stops when the gate reports headroom of zero. That field is present only when the gate uses the headroom floor, so other gate settings do not trip this stop. Otherwise the session stops when the requested rounds are done.
+
+The Node callback is `onRound`. It receives `round`, `playbook`, `traces`, and `rejections`, and returns `curatorText`, `traces`, and, when the merge changes the playbook, `scores` plus `incumbentScores` on the first gated round. The Python callback is `on_round` and uses `curator_text` and `incumbent_scores` for those two fields. `tokens` is required only when `roundTokens` / `round_tokens` is omitted. Summary field names follow each SDK: `acceptedRounds` and `stopReason` in Node, `accepted_rounds` and `stop_reason` in Python. The digests, verdicts, reasons, scores, and token total match.
+
+Each round record stores the proposal digest, the verdict, the reason, the paired scores, and the tokens charged. Trace text stored on the record, and a rejection excerpt when `rejectionSummary` (`rejection_summary`) is set, go through the same redaction as a rejection summary. The summary lists the accepted round indexes, the digest of the starting playbook, the digest of the best playbook, the mean score change between those two, the tokens charged, and the stop reason: `rounds_complete`, `token_budget`, `consecutive_rejections`, or `no_headroom`.
