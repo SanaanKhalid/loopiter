@@ -16,8 +16,10 @@ from urllib.parse import quote
 _MIN_DECLARED_SECRET = 4
 _SHAPED = (
     re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
-    re.compile(r"(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-    re.compile(r"(?<![A-Za-z])sk-[A-Za-z0-9._~+/-]{8,}|sk-[A-Za-z0-9._~+/-]{16,}"),
+    re.compile(r"(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Z])"),
+    re.compile(
+        r"(?<!(?<!\\)[A-Za-z])sk-[A-Za-z0-9._~+/-]{8,}|(?<=\\u[0-9a-fA-F]{4})sk-[A-Za-z0-9._~+/-]{8,}"
+    ),
 )
 _MARKERS = ("[redacted]", "[REDACTED]")
 
@@ -55,8 +57,8 @@ def secret_spellings(secret: str) -> list[str]:
 
 
 def _newline_tolerant(secret: str) -> str:
-    """One LF, CR, or CRLF between characters. A doubled break does not match."""
-    return "(?:\\r\\n|\\r|\\n)?".join(re.escape(char) for char in secret)
+    """One LF, CR, tab, or CRLF between characters. A doubled break does not match."""
+    return "(?:\\r\\n|\\r|\\n|\\t)?".join(re.escape(char) for char in secret)
 
 
 @lru_cache(maxsize=64)

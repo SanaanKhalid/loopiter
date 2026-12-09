@@ -1163,6 +1163,35 @@ def _redact_summary_secrets(text: str, secrets: list[str] | tuple[str, ...]) -> 
     return redact_known_secrets(text, secrets)
 
 
+def _claim_excerpt_key(target: dict, key: object) -> object:
+    if not isinstance(key, str) or key not in target:
+        return key
+    suffix = 2
+    while f"{key}#{suffix}" in target:
+        suffix += 1
+    return f"{key}#{suffix}"
+
+
+def _redact_proposal_text(value: Any, secrets: list[str]) -> Any:
+    """Remove declared spellings before canonical JSON escapes them again.
+
+    Keys and values are both visited. A spelling that is already escaped stays
+    matched, instead of gaining another escape in the excerpt.
+    """
+    if isinstance(value, str):
+        return redact_known_secrets(value, secrets)
+    if isinstance(value, list | tuple):
+        return [_redact_proposal_text(item, secrets) for item in value]
+    if isinstance(value, dict):
+        redacted = {}
+        for key, item in value.items():
+            next_key = redact_known_secrets(key, secrets) if isinstance(key, str) else key
+            next_key = _claim_excerpt_key(redacted, next_key)
+            redacted[next_key] = _redact_proposal_text(item, secrets)
+        return redacted
+    return value
+
+
 def _cap_summary(text: str, secrets: list[str] | tuple[str, ...], limit: int) -> str:
     chars = list(text)
     if len(chars) <= limit:
@@ -1190,7 +1219,7 @@ def _cap_summary(text: str, secrets: list[str] | tuple[str, ...], limit: int) ->
 
 def rejection_summary(proposal: Any, secrets: list[str] | tuple[str, ...] | None = None) -> str:
     known = [] if secrets is None else list(secrets)
-    cleaned = _strip_summary_controls(proposal_canonical(proposal))
+    cleaned = _strip_summary_controls(proposal_canonical(_redact_proposal_text(proposal, known)))
     hidden = _redact_summary_secrets(cleaned, known)
     patterned = _redact_summary_patterns(hidden)
     return _cap_summary(patterned, known, REJECTION_SUMMARY_LIMIT)

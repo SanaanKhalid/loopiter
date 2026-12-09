@@ -202,6 +202,83 @@ class ImprovementRoundsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(none["tokens"], 0)
         self.assertEqual(none["rounds"], [])
 
+    async def test_reported_tokens_above_the_reservation_count_toward_the_budget(self):
+        calls = {"n": 0}
+
+        async def on_round(_payload):
+            calls["n"] += 1
+            return {
+                "curator_text": _add(f"Lesson {calls['n']}"),
+                "traces": "noted",
+                "scores": _items(0.2),
+                "incumbent_scores": _items(0.5),
+                "tokens": 25,
+            }
+
+        summary = await self._run(
+            on_round,
+            playbook=empty_playbook(),
+            rounds=4,
+            token_budget=25,
+            round_tokens=10,
+        )
+        self.assertEqual(calls["n"], 1)
+        self.assertEqual(len(summary["rounds"]), 1)
+        self.assertEqual(summary["tokens"], 25)
+        self.assertEqual(summary["stop_reason"], "token_budget")
+
+    async def test_a_long_trace_reaches_the_next_round_without_quotes(self):
+        head = "H" * 200
+        tail = "T" * 200
+        seen = {"text": ""}
+
+        async def on_round(payload):
+            if payload["round"] == 2:
+                seen["text"] = payload["traces"]
+            first = payload["round"] == 1
+            return {
+                "curator_text": _add("Keep answers short." if first else "Cite the source."),
+                "traces": f"{head} {SECRET} {tail}" if first else "noted",
+                "scores": _items(0.5 if first else 1),
+                "incumbent_scores": _items(0),
+            }
+
+        summary = await self._run(on_round, playbook=empty_playbook(), rounds=2, secrets=[SECRET])
+        self.assertGreater(len(seen["text"]), 240)
+        self.assertFalse(seen["text"].startswith('"'))
+        self.assertNotIn(SECRET, seen["text"])
+        self.assertIn(head, seen["text"])
+        self.assertIn(tail, seen["text"])
+        self.assertIn("[redacted]", seen["text"])
+        self.assertEqual(summary["rounds"][0]["traces"], seen["text"])
+
+    async def test_a_no_op_does_not_reset_consecutive_rejections(self):
+        calls = {"n": 0}
+
+        async def on_round(_payload):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                return {"curator_text": json.dumps({"operations": []}), "traces": "noted"}
+            return {
+                "curator_text": _add(f"Lesson {calls['n']}"),
+                "traces": "noted",
+                "scores": _items(0.2),
+                "incumbent_scores": _items(0.5),
+            }
+
+        summary = await self._run(
+            on_round,
+            playbook=empty_playbook(),
+            rounds=5,
+            max_consecutive_rejections=2,
+        )
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(summary["stop_reason"], "consecutive_rejections")
+        self.assertEqual(
+            [record["verdict"] for record in summary["rounds"]],
+            ["rejected", "no_op", "rejected"],
+        )
+
     async def test_consecutive_rejections_stop_the_session(self):
         calls = {"n": 0}
 

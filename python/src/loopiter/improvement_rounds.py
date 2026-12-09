@@ -20,10 +20,11 @@ from .acceptance_gate import (
     rejection_proposal_key,
     remember_rejection,
 )
-from .acceptance_gate import (
-    rejection_summary as redact_proposal_text,
-)
+from .declared_secrets import redact_known_secrets, trim_partial_redaction_marker
 from .playbook import apply_curator_text, load_playbook, serialize_playbook
+
+# Code points of trace text kept for the next round and for the round record.
+TRACE_TEXT_LIMIT = 8_000
 
 _NO_GATE = {
     "effect": None,
@@ -40,10 +41,27 @@ def _digest(playbook: dict[str, Any]) -> str:
     return rejection_proposal_key(playbook)
 
 
+def _cap_trace(text: str) -> str:
+    chars = list(text)
+    if len(chars) <= TRACE_TEXT_LIMIT:
+        return text
+    return trim_partial_redaction_marker("".join(chars[:TRACE_TEXT_LIMIT]))
+
+
 def _redact(text: str, secrets: list[str]) -> str:
     if text == "":
         return ""
-    return redact_proposal_text(text, secrets)
+    return _cap_trace(redact_known_secrets(text, secrets))
+
+
+def _charge(reserved: int | None, reported: Any) -> int:
+    if reserved is None:
+        v.integer(reported, "round tokens", 0)
+        return reported
+    if reported is None:
+        return reserved
+    v.integer(reported, "round tokens", 0)
+    return max(reserved, reported)
 
 
 def _read_scores(value: Any, name: str) -> dict[str, float]:
@@ -177,7 +195,16 @@ async def improve_playbook(
     accepted: list[int] = []
     rule = None if gate is None else deepcopy(gate)
 
+    def budget_reached() -> bool:
+        nonlocal stop_reason
+        if token_budget is not None and spent >= token_budget:
+            stop_reason = "token_budget"
+            return True
+        return False
+
     for index in range(1, rounds + 1):
+        if budget_reached():
+            break
         if (
             token_budget is not None
             and round_tokens is not None
@@ -198,8 +225,7 @@ async def improve_playbook(
             v.fail("invalid_input", "curator text must be a string.")
         if type(output.get("traces")) is not str:
             v.fail("invalid_input", "round traces must be a string.")
-        charged = round_tokens if round_tokens is not None else output.get("tokens")
-        v.integer(charged, "round tokens", 0)
+        charged = _charge(round_tokens, output.get("tokens"))
         spent += charged
         produced = _redact(output["traces"], known)
         merged = apply_curator_text(current, output["curator_text"])
@@ -218,7 +244,8 @@ async def improve_playbook(
                     **_NO_GATE,
                 }
             )
-            consecutive = 0
+            if budget_reached():
+                break
             continue
 
         proposed = merged["playbook"]
@@ -236,6 +263,8 @@ async def improve_playbook(
                 }
             )
             consecutive += 1
+            if budget_reached():
+                break
             if max_consecutive_rejections is not None and consecutive >= max_consecutive_rejections:
                 stop_reason = "consecutive_rejections"
                 break
@@ -273,8 +302,6 @@ async def improve_playbook(
             consecutive = 0
         elif decision["outcome"] == "rejected":
             consecutive += 1
-        else:
-            consecutive = 0
         records.append(
             {
                 **base,
@@ -286,6 +313,8 @@ async def improve_playbook(
                 **_gate_fields(decision),
             }
         )
+        if budget_reached():
+            break
         if decision["headroom"] == 0:
             stop_reason = "no_headroom"
             break

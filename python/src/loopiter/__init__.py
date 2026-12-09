@@ -37,7 +37,7 @@ from .improvement_evidence import (
     validate_change,
     validate_policy,
 )
-from .improvement_rounds import improve_playbook
+from .improvement_rounds import TRACE_TEXT_LIMIT, improve_playbook
 from .playbook import (
     CURATOR_SYSTEM_PROMPT,
     DEFAULT_MAX_REMOVAL_FRACTION,
@@ -104,6 +104,7 @@ __all__ = [
     "bullet_texts",
     "curator_user_prompt",
     "empty_playbook",
+    "TRACE_TEXT_LIMIT",
     "improve_playbook",
     "fit_playbook",
     "load_playbook",

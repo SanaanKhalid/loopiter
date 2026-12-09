@@ -35,7 +35,9 @@ import {
   BudgetedModel,
   CapStop,
   FakeChatModel,
+  HARNESS_SECRET_OPT_OUT_WARNING,
   azureResponsesUrl,
+  resetHarnessSecretOptOutWarning,
   droppedAttemptUse,
   pricesFromEnv,
   secretValues,
@@ -2224,6 +2226,46 @@ test("executed code cannot forge a protocol reply", async () => {
   assert.match(spoken.proto, /"fd3": false/);
   assert.equal(spoken.proto.includes('"pwned": true'), false);
   assert.equal(spoken.proto.includes("parent-canary"), false);
+});
+
+test("runArms with a baseline arm and a playbook arm warns once", async () => {
+  resetHarnessSecretOptOutWarning();
+  const warnings: string[] = [];
+  const original = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(" "));
+  };
+  const directory = await mkdtemp(join(tmpdir(), "appworld-warn-once-"));
+  const challengeIds = Array.from({ length: 12 }, (_, index) => `ch${index}_1`);
+  try {
+    await runArms({
+      env: new FakeEnv(
+        { train: ["demo_000"], dev: ["dev_000"], test_normal: ["normal_000"] },
+        () => ({ instruction: "Complete the task.", successOnComplete: true }),
+        undefined,
+        "test_challenge",
+        challengeIds,
+      ),
+      model: bulletModel(false),
+      seed: 1,
+      arms: ["baseline", "playbook"],
+      source: "test_challenge",
+      challengeSizes: { train: 1, validation: 5, audit: 5, heldOut: 1 },
+      maxSteps: 1,
+      concurrency: 1,
+      demoTokenBudget: 100,
+      reportDir: directory,
+      reactPromptText: "baseline instructions",
+      prices: TEST_PRICES,
+      secrets: [],
+    });
+    assert.equal(
+      warnings.filter((line) => line.includes(HARNESS_SECRET_OPT_OUT_WARNING)).length,
+      1,
+    );
+  } finally {
+    console.warn = original;
+  }
 });
 
 test("runArms redacts a harness secret when secrets is omitted", async () => {

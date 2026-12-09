@@ -35,9 +35,9 @@ function escapeRegExp(value: string): string {
   return value.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
 }
 
-/** One `\n`, `\r`, or `\r\n` between characters. A doubled break at one position does not match. */
+/** One `\n`, `\r`, `\t`, or `\r\n` between characters. A doubled break at one position does not match. */
 export function newlineTolerantSource(secret: string): string {
-  return [...secret].map(escapeRegExp).join("(?:\\r\\n|\\r|\\n)?");
+  return [...secret].map(escapeRegExp).join("(?:\\r\\n|\\r|\\n|\\t)?");
 }
 
 /**
@@ -68,12 +68,20 @@ function redactCaseInsensitive(text: string, secrets: readonly string[]): string
   return redacted + text.slice(cursor);
 }
 
-/** JWT, AWS access key, and sk- shapes. The leading word boundary is not required. */
+/**
+ * JWT, AWS access key, and sk- shapes.
+ * A letter immediately before sk- is left alone, unless a backslash precedes
+ * that letter or the letter ends a \\u escape written as text. A hyphenated
+ * word stays unchanged. An access key followed by a digit is still removed.
+ */
 export function redactShapedSecrets(text: string): string {
   return text
     .replace(/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[redacted]")
-    .replace(/(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[redacted]")
-    .replace(/(?<![A-Za-z])sk-[A-Za-z0-9._~+/-]{8,}|sk-[A-Za-z0-9._~+/-]{16,}/g, "[redacted]");
+    .replace(/(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Z])/g, "[redacted]")
+    .replace(
+      /(?<!(?<!\\)[A-Za-z])sk-[A-Za-z0-9._~+/-]{8,}|(?<=\\u[0-9a-fA-F]{4})sk-[A-Za-z0-9._~+/-]{8,}/g,
+      "[redacted]",
+    );
 }
 
 /**

@@ -796,13 +796,89 @@ class AcceptanceGateTest(unittest.TestCase):
             "af7f162b2ae90c8ba6787b8dec2650a37e9e87e2e562cb0f6dea276d081bd033",
         )
 
+    def test_rejection_excerpt_redacts_a_key_that_starts_the_next_line(self):
+        from loopiter.declared_secrets import redact_known_secrets
+
+        long_key = "".join(["sk-", "abcd", "efghijklmnop"])
+        proj_key = "".join(["sk-", "pro", "j-", "abcd", "efghijklmnop"])
+        ordinary = " ".join(
+            [
+                "risk-assessment",
+                "task-runner",
+                "desk-lamp",
+                "risk-assessmentsummary",
+                "task-scheduler-config",
+                "risk-based-approach-for-review",
+                "flask-restful-extension",
+            ]
+        )
+        self.assertEqual(redact_known_secrets(ordinary, []), ordinary)
+        self.assertIn(long_key, redact_known_secrets(f"key{long_key}", []))
+        short_key = "".join(["sk-", "abcd", "wxyz"])
+        self.assertIn(short_key, redact_known_secrets(f"key{short_key}", []))
+        aws = "".join(["AKIA", "ABCDEFGHIJKLMNOP"])
+        self.assertNotIn(aws, redact_known_secrets("".join([aws, "9"]), []))
+        for key in (long_key, proj_key, short_key):
+            for escape in ("\\n", "\\t"):
+                self.assertNotIn(key, redact_known_secrets(f"note{escape}{key}", []))
+        unicode_escape = "x\\u000a"
+        for key in (long_key, proj_key):
+            self.assertNotIn(key, redact_known_secrets(f"{unicode_escape}{key} tail", []))
+        self.assertIn(
+            "risk-assessmentsummary",
+            redact_known_secrets(f"{unicode_escape}risk-assessmentsummary", []),
+        )
+        for key in (long_key, proj_key, short_key):
+            summary = rejection_summary(f"intro\n{key}")
+            self.assertNotIn(key, summary)
+            self.assertIn("[redacted]", summary)
+
+    def test_rejection_excerpt_redacts_a_declared_password_split_by_a_newline(self):
+        secret = "welcomepass99"
+        split = f"{secret[:4]}\n{secret[4:]}"
+        parsed = json.loads(rejection_summary({"note": split}, [secret]))
+        self.assertNotIn(secret[:4], parsed["note"])
+        self.assertNotIn(secret[4:], parsed["note"])
+        self.assertIn("[redacted]", parsed["note"])
+
+    def test_rejection_excerpt_keeps_both_keys_that_redact_to_the_same_text(self):
+        secret = "welcomepass"
+        parsed = json.loads(rejection_summary({secret: "one", secret.upper(): "two"}, [secret]))
+        self.assertEqual(sorted(parsed), ["[redacted]", "[redacted]#2"])
+        self.assertEqual(sorted(parsed.values()), ["one", "two"])
+
+    def test_integral_float_proposal_digest_matches_node(self):
+        self.assertEqual(
+            rejection_proposal_key({"score": 1.0}),
+            "9b9b3a1471309177261cfe65ea9c298e0dd372e4b5d087f8d35d7b732485373d",
+        )
+
+    def test_rejection_excerpt_keeps_a_prototype_named_key(self):
+        summary = rejection_summary({"__proto__": {"note": "kept-value"}})
+        self.assertEqual(summary, '{"__proto__":{"note":"kept-value"}}')
+
+    def test_rejection_excerpt_redacts_a_declared_password_before_serialization(self):
+        quoted = 'p"ss\\word'
+        once = json.dumps(quoted)[1:-1]
+        twice = json.dumps(once)[1:-1]
+        for spelling in (quoted, once, twice):
+            parsed = json.loads(
+                rejection_summary({"meta": {"note": f"pw {spelling}"}, spelling: "kept"}, [quoted])
+            )
+            note = parsed["meta"]["note"]
+            self.assertNotIn(quoted, note)
+            self.assertNotIn(once, note)
+            self.assertNotIn(twice, note)
+            self.assertIn("[redacted]", note)
+            self.assertFalse(any(quoted in key or once in key or twice in key for key in parsed))
+
     def test_rejection_summaries_redact_shaped_tokens_case_and_a_cut_marker(self):
         from loopiter.declared_secrets import redact_known_secrets, trim_partial_redaction_marker
 
         jwt = "".join(["eyJ", "hbGciOiJIUzI1NiJ9.", "eyJ", "zdWIiOiJ1c2VyIn0.", "signaturevalue"])
         aws = "".join(["AKIA", "ABCDEFGHIJKLMNOP"])
-        sk = "sk-baresecretvalue99"
-        glued = rejection_summary(f"key{jwt} key{aws} key{sk}")
+        sk = "".join(["sk-", "bare", "secretvalue99"])
+        glued = rejection_summary(f"key{jwt} key{aws} {sk}")
         self.assertNotIn(jwt, glued)
         self.assertNotIn(aws, glued)
         self.assertNotIn(sk, glued)
@@ -811,12 +887,6 @@ class AcceptanceGateTest(unittest.TestCase):
         changed = rejection_summary(f"see {secret.lower()} {encoded}", [secret])
         self.assertNotIn(secret.lower(), changed.lower())
         self.assertNotIn(encoded, changed)
-        quoted = 'p"ss\\word'
-        once = json.dumps(quoted)[1:-1]
-        twice = json.dumps(once)[1:-1]
-        nested = rejection_summary(twice, [quoted])
-        self.assertNotIn(twice, nested)
-        self.assertNotIn(quoted, nested)
         self.assertEqual(trim_partial_redaction_marker("Bearer [re"), "Bearer ")
         self.assertEqual(trim_partial_redaction_marker("done [redacted]"), "done [redacted]")
         summary = rejection_summary("a" * 230 + "Bearer [redacted]TAIL")
@@ -832,6 +902,10 @@ class AcceptanceGateTest(unittest.TestCase):
             )
         self.assertEqual(
             redact_known_secrets(f"{long_secret[:4]}\r{long_secret[4:]}", [long_secret]),
+            "[redacted]",
+        )
+        self.assertEqual(
+            redact_known_secrets(f"{long_secret[:4]}\t{long_secret[4:]}", [long_secret]),
             "[redacted]",
         )
 

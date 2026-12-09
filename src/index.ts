@@ -13,6 +13,7 @@ export * from "./stores/in-memory.js";
 export * from "./stores/json-file.js";
 export * from "./playbook.js";
 export {
+  TRACE_TEXT_LIMIT,
   improvePlaybook,
   type ImprovePlaybookOptions,
   type ImprovementRoundInput,

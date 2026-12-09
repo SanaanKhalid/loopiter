@@ -401,15 +401,38 @@ test("declared credential length matches code points and the shared trim", () =>
 test("shaped tokens glued to a word are redacted without a declared secret", () => {
   const jwt = ["eyJ", "hbGciOiJIUzI1NiJ9.", "eyJ", "zdWIiOiJ1c2VyIn0.", "signaturevalue"].join("");
   const aws = ["AKIA", "ABCDEFGHIJKLMNOP"].join("");
-  const sk = "sk-baresecretvalue99";
-  const text = redactStoredText(`key${jwt} key${aws} key${sk}`, []);
+  const sk = ["sk-", "bare", "secretvalue99"].join("");
+  const longKey = ["sk-", "abcd", "efghijklmnop"].join("");
+  const projKey = ["sk-", "pro", "j-", "abcd", "efghijklmnop"].join("");
+  const text = redactStoredText(`key${jwt} key${aws} ${sk}`, []);
   assert.equal(text.includes(jwt), false);
   assert.equal(text.includes(aws), false);
   assert.equal(text.includes(sk), false);
-  assert.equal(
-    redactStoredText("risk-assessment task-runner desk-lamp", []),
-    "risk-assessment task-runner desk-lamp",
-  );
+  const ordinary = [
+    "risk-assessment",
+    "task-runner",
+    "desk-lamp",
+    "risk-assessmentsummary",
+    "task-scheduler-config",
+    "risk-based-approach-for-review",
+    "flask-restful-extension",
+  ].join(" ");
+  assert.equal(redactStoredText(ordinary, []), ordinary);
+  assert.equal(redactStoredText(`key${longKey}`, []).includes(longKey), true);
+  const shortKey = ["sk-", "abcd", "wxyz"].join("");
+  assert.equal(redactStoredText(`key${shortKey}`, []).includes(shortKey), true);
+  const awsThenDigit = ["AKIA", "ABCDEFGHIJKLMNOP", "9"].join("");
+  assert.equal(redactStoredText(awsThenDigit, []).includes(aws), false);
+  for (const key of [longKey, projKey, shortKey]) {
+    for (const escape of ["\\n", "\\t"]) {
+      assert.equal(redactStoredText(`note${escape}${key}`, []).includes(key), false);
+    }
+  }
+  const unicodeEscape = "x\\u000a";
+  for (const key of [longKey, projKey]) {
+    assert.equal(redactStoredText(`${unicodeEscape}${key} tail`, []).includes(key), false);
+  }
+  assert.equal(redactStoredText(`${unicodeEscape}risk-assessmentsummary`, []).includes("risk-assessmentsummary"), true);
 });
 
 test("every single-newline split of an 84-character secret is redacted", () => {
@@ -427,6 +450,8 @@ test("every single-newline split of an 84-character secret is redacted", () => {
   const doubled = `${secret.slice(0, 4)}\n\n${secret.slice(4)}`;
   assert.notEqual(redactStoredText(doubled, [secret]), "[redacted]");
   assert.equal(redactStoredText(`${secret.slice(0, 4)}\r${secret.slice(4)}`, [secret]), "[redacted]");
+  assert.equal(redactStoredText(`${secret.slice(0, 4)}\t${secret.slice(4)}`, [secret]), "[redacted]");
+  assert.notEqual(redactStoredText(`${secret.slice(0, 4)}\t\t${secret.slice(4)}`, [secret]), "[redacted]");
 });
 
 test("a doubly escaped password is removed from a stored trace and an episode row", async () => {
@@ -755,6 +780,7 @@ test("an explicit empty secret list warns and skips harness secrets", async () =
     assert.ok(warnings.some((line) => line.includes(HARNESS_SECRET_OPT_OUT_WARNING)));
 
     warnings.length = 0;
+    resetHarnessSecretOptOutWarning();
     const seen: string[] = [];
     const gateEnv = new FakeEnv(splits);
     const gateExec = gateEnv.exec.bind(gateEnv);

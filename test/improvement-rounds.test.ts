@@ -211,6 +211,83 @@ test("the token budget is checked before a round and is not exceeded", async () 
   assert.equal(none.rounds.length, 0);
 });
 
+test("reported tokens above the reservation count toward the budget", async () => {
+  let calls = 0;
+  const summary = await run({
+    playbook: emptyPlaybook(),
+    rounds: 4,
+    tokenBudget: 25,
+    roundTokens: 10,
+    onRound: async () => {
+      calls += 1;
+      return {
+        curatorText: add(`Lesson ${calls}`),
+        traces: "noted",
+        scores: items(0.2),
+        incumbentScores: items(0.5),
+        tokens: 25,
+      };
+    },
+  });
+  assert.equal(calls, 1);
+  assert.equal(summary.rounds.length, 1);
+  assert.equal(summary.tokens, 25);
+  assert.equal(summary.stopReason, "token_budget");
+});
+
+test("a long trace reaches the next round without quotes", async () => {
+  const head = "H".repeat(200);
+  const tail = "T".repeat(200);
+  let seen = "";
+  const summary = await run({
+    playbook: emptyPlaybook(),
+    rounds: 2,
+    secrets: [SECRET],
+    onRound: async (input) => {
+      if (input.round === 2) seen = input.traces;
+      const first = input.round === 1;
+      return {
+        curatorText: add(first ? "Keep answers short." : "Cite the source."),
+        traces: first ? `${head} ${SECRET} ${tail}` : "noted",
+        scores: items(first ? 0.5 : 1),
+        incumbentScores: items(0),
+      };
+    },
+  });
+  assert.equal(seen.length > 240, true);
+  assert.equal(seen.startsWith('"'), false);
+  assert.equal(seen.includes(SECRET), false);
+  assert.equal(seen.includes(head), true);
+  assert.equal(seen.includes(tail), true);
+  assert.match(seen, /\[redacted\]/);
+  assert.equal(summary.rounds[0]?.traces, seen);
+});
+
+test("a no-op does not reset consecutive rejections", async () => {
+  let calls = 0;
+  const summary = await run({
+    playbook: emptyPlaybook(),
+    rounds: 5,
+    maxConsecutiveRejections: 2,
+    onRound: async () => {
+      calls += 1;
+      if (calls === 2) return { curatorText: JSON.stringify({ operations: [] }), traces: "noted" };
+      return {
+        curatorText: add(`Lesson ${calls}`),
+        traces: "noted",
+        scores: items(0.2),
+        incumbentScores: items(0.5),
+      };
+    },
+  });
+  assert.equal(calls, 3);
+  assert.equal(summary.stopReason, "consecutive_rejections");
+  assert.deepEqual(
+    summary.rounds.map((round) => round.verdict),
+    ["rejected", "no_op", "rejected"],
+  );
+});
+
 test("consecutive rejections stop the session", async () => {
   let calls = 0;
   const summary = await run({

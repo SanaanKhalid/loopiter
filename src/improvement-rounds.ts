@@ -11,13 +11,13 @@ import {
   emptyRejectionLedger,
   rejectionEdit,
   rejectionProposalKey,
-  rejectionSummary,
   rememberRejection,
   type GateDecision,
   type GateItem,
   type GateParameters,
   type RejectionLedger,
 } from "./acceptance-gate.js";
+import { redactKnownSecrets, trimPartialRedactionMarker } from "./declared-secrets.js";
 import {
   applyCuratorText,
   loadPlaybook,
@@ -52,7 +52,10 @@ export interface RoundScoreInput {
 export interface ImprovementRoundOutput {
   /** Curator JSON. Merged onto the current best playbook. */
   curatorText: string;
-  /** Traces the next round reflects on. Stored after the same redaction as a rejection excerpt. */
+  /**
+   * Traces the next round reflects on. Declared secrets and shaped tokens are removed.
+   * Kept up to `TRACE_TEXT_LIMIT` code points.
+   */
   traces: string;
   /** Absolute scores for the merged playbook. Required when the merge changes the playbook. */
   scores?: readonly RoundScoreInput[];
@@ -62,7 +65,10 @@ export interface ImprovementRoundOutput {
    * against the scores of the current best, not this list.
    */
   incumbentScores?: readonly RoundScoreInput[];
-  /** Charged when `roundTokens` is omitted. */
+  /**
+   * Tokens this round used. When `roundTokens` is set, the charge is the larger of the two.
+   * Required when `roundTokens` is omitted.
+   */
   tokens?: number;
 }
 
@@ -71,11 +77,14 @@ export interface ImprovePlaybookOptions {
   /** Rounds to run. Default 1. */
   rounds?: number;
   /**
-   * Stop before a round whose reserved tokens would pass this total.
+   * Stop when charged tokens reach or pass this total, and do not start another round.
+   * A round is also not started when its reserved tokens alone would pass the total.
    * Requires `roundTokens`. Omitted means no token cap.
    */
   tokenBudget?: number;
-  /** Tokens reserved for one round, checked before the round starts. */
+  /**
+   * Tokens reserved for one round. The charge is the larger of this and the tokens the round reports.
+   */
   roundTokens?: number;
   /** Stop after this many rejected proposals in a row. Omitted means no such stop. */
   maxConsecutiveRejections?: number;
@@ -112,7 +121,7 @@ export interface ImprovementRoundRecord {
   decisive: number | null;
   required: number | null;
   regressions: number | null;
-  /** Redacted excerpt of the traces this round produced. */
+  /** Redacted traces this round produced, capped at `TRACE_TEXT_LIMIT` code points. */
   traces: string;
   /** Redacted excerpt of a rejected proposal. Empty when summaries are off. */
   summary: string;
@@ -135,6 +144,9 @@ export interface ImprovementRoundsSummary {
   rejections: RejectionLedger;
 }
 
+/** Code points of trace text kept for the next round and for the round record. */
+export const TRACE_TEXT_LIMIT = 8_000;
+
 const NO_GATE = {
   effect: null,
   lower: null,
@@ -149,9 +161,25 @@ function proposalDigest(playbook: Playbook): string {
   return rejectionProposalKey(playbook);
 }
 
+function capTrace(text: string): string {
+  const chars = [...text];
+  if (chars.length <= TRACE_TEXT_LIMIT) return text;
+  return trimPartialRedactionMarker(chars.slice(0, TRACE_TEXT_LIMIT).join(""));
+}
+
 function redactRecordText(text: string, secrets: readonly string[]): string {
   if (text === "") return "";
-  return rejectionSummary(text, secrets);
+  return capTrace(redactKnownSecrets(text, secrets));
+}
+
+function chargeForRound(reserved: number | undefined, reported: unknown): number {
+  if (reserved === undefined) {
+    integer(reported, "round tokens", 0);
+    return reported;
+  }
+  if (reported === undefined) return reserved;
+  integer(reported, "round tokens", 0);
+  return Math.max(reserved, reported);
 }
 
 function compareUtf8(left: string, right: string): number {
@@ -284,8 +312,20 @@ export async function improvePlaybook(
   const records: ImprovementRoundRecord[] = [];
   const acceptedRounds: number[] = [];
 
+  const budgetReached = () => {
+    if (tokenBudget !== undefined && spent >= tokenBudget) {
+      stopReason = "token_budget";
+      return true;
+    }
+    return false;
+  };
   for (let round = 1; round <= rounds; round += 1) {
-    if (tokenBudget !== undefined && roundTokens !== undefined && spent + roundTokens > tokenBudget) {
+    if (budgetReached()) break;
+    if (
+      tokenBudget !== undefined &&
+      roundTokens !== undefined &&
+      spent + roundTokens > tokenBudget
+    ) {
       stopReason = "token_budget";
       break;
     }
@@ -299,8 +339,7 @@ export async function improvePlaybook(
     if (typeof output.curatorText !== "string")
       fail("invalid_input", "curator text must be a string.");
     if (typeof output.traces !== "string") fail("invalid_input", "round traces must be a string.");
-    const charged = roundTokens !== undefined ? roundTokens : output.tokens;
-    integer(charged, "round tokens", 0);
+    const charged = chargeForRound(roundTokens, output.tokens);
     spent += charged;
     const produced = redactRecordText(output.traces, secrets);
     const merged = applyCuratorText(playbook, output.curatorText);
@@ -321,7 +360,7 @@ export async function improvePlaybook(
         summary: "",
         ...NO_GATE,
       });
-      consecutive = 0;
+      if (budgetReached()) break;
       continue;
     }
 
@@ -339,6 +378,7 @@ export async function improvePlaybook(
         ...NO_GATE,
       });
       consecutive += 1;
+      if (budgetReached()) break;
       if (maxConsecutive !== undefined && consecutive >= maxConsecutive) {
         stopReason = "consecutive_rejections";
         break;
@@ -380,7 +420,6 @@ export async function improvePlaybook(
       acceptedRounds.push(round);
       consecutive = 0;
     } else if (decision.outcome === "rejected") consecutive += 1;
-    else consecutive = 0;
     const saved = ledger.entries.find((entry) => entry.proposal === digest);
     records.push({
       ...base,
@@ -391,6 +430,7 @@ export async function improvePlaybook(
       summary: saved?.summary ?? "",
       ...gateFields(decision),
     });
+    if (budgetReached()) break;
     if (decision.headroom === 0) {
       stopReason = "no_headroom";
       break;
