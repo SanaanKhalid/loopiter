@@ -126,13 +126,14 @@ def _secret_key(key: object) -> bool:
     return name.endswith(("_password", "_token", "_secret"))
 
 
-# Characters str.strip() removes. The same set is in messages.ts taskCredentialValue.
-# It includes U+0085 and U+001C–U+001F. It does not include U+FEFF.
+# Shared with messages.ts. Includes U+0085, U+001C–U+001F, and U+FEFF.
 _CREDENTIAL_WHITESPACE = (
     "\t\n\x0b\x0c\r\x1c\x1d\x1e\x1f \x85\xa0\u1680"
     "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
-    "\u2028\u2029\u202f\u205f\u3000"
+    "\u2028\u2029\u202f\u205f\u3000\ufeff"
 )
+# Both newline styles count. A long value keeps a bounded sample of split points.
+_NEWLINE_SPLIT_LIMIT = 16
 
 
 def _credential_text(value: object) -> str | None:
@@ -185,12 +186,36 @@ def _secret_spellings(secret: str) -> list[str]:
     for value in (standard, standard.rstrip("="), urlsafe, urlsafe.rstrip("=")):
         if len(value) >= 4 and value not in forms:
             forms.append(value)
-    for index in range(1, len(secret)):
+    newline_forms = 0
+    for index in _newline_split_indexes(len(secret)):
+        if newline_forms >= _NEWLINE_SPLIT_LIMIT:
+            break
         for newline in ("\n", "\r\n"):
+            if newline_forms >= _NEWLINE_SPLIT_LIMIT:
+                break
             split = secret[:index] + newline + secret[index:]
             if split not in forms:
                 forms.append(split)
+            newline_forms += 1
     return forms
+
+
+def _newline_split_indexes(length: int) -> list[int]:
+    """Split points for a credential. At most half the newline-form cap, spread across the value."""
+    count = length - 1
+    if count <= 0:
+        return []
+    positions = max(1, _NEWLINE_SPLIT_LIMIT // 2)
+    if count <= positions:
+        return list(range(1, length))
+    if positions == 1:
+        return [length // 2]
+    indexes: list[int] = []
+    for step in range(positions):
+        index = 1 + round(step * (length - 2) / (positions - 1))
+        if index not in indexes:
+            indexes.append(index)
+    return indexes
 
 
 def _add_secret(value: object, found: set[str]) -> None:
@@ -199,40 +224,25 @@ def _add_secret(value: object, found: set[str]) -> None:
         found.add(text)
 
 
-def _take_credential(value: object, found: set[str], depth: int) -> None:
-    """A credential is the string itself, or a string in a list, under a secret-named key.
+def _walk_secrets(value: object, found: set[str], depth: int, secret: bool = False) -> None:
+    """Collect string leaves under a secret-named key, at any depth.
 
-    Nested objects are not the credential. They are walked only for their own
-    secret-named keys, so a note stored beside a password is left alone.
+    A string whose key is not secret-named, and that has no secret-named
+    ancestor, is left alone. That is a sibling, not a nested credential.
     """
-    if isinstance(value, str):
-        _add_secret(value, found)
-        return
-    if isinstance(value, (list, tuple)):
-        for item in value:
-            if isinstance(item, str):
-                _add_secret(item, found)
-            else:
-                _walk_secrets(item, found, depth + 1)
-        return
-    _walk_secrets(value, found, depth + 1)
-
-
-def _walk_secrets(value: object, found: set[str], depth: int) -> None:
     if depth > 6 or value is None:
         return
     if isinstance(value, str):
+        if secret:
+            _add_secret(value, found)
         return
     if isinstance(value, dict):
         for key, item in value.items():
-            if _secret_key(key):
-                _take_credential(item, found, depth)
-            else:
-                _walk_secrets(item, found, depth + 1)
+            _walk_secrets(item, found, depth + 1, secret or _secret_key(key))
         return
     if isinstance(value, (list, tuple)):
         for item in value:
-            _walk_secrets(item, found, depth + 1)
+            _walk_secrets(item, found, depth + 1, secret)
         return
     to_dict = getattr(value, "to_dict", None)
     if callable(to_dict):
@@ -241,7 +251,7 @@ def _walk_secrets(value: object, found: set[str], depth: int) -> None:
         except Exception:
             data = None
         if isinstance(data, dict):
-            _walk_secrets(data, found, depth + 1)
+            _walk_secrets(data, found, depth + 1, secret)
             return
     keys = getattr(value, "keys", None)
     if callable(keys):
@@ -250,14 +260,14 @@ def _walk_secrets(value: object, found: set[str], depth: int) -> None:
         except Exception:
             data = None
         if isinstance(data, dict):
-            _walk_secrets(data, found, depth + 1)
+            _walk_secrets(data, found, depth + 1, secret)
             return
     for key in _SECRET_KEYS:
         try:
             item = getattr(value, key)
         except Exception:
             continue
-        _take_credential(item, found, depth)
+        _walk_secrets(item, found, depth + 1, True)
 
 
 def _model_rows(model: object) -> list[object]:
@@ -395,16 +405,19 @@ def _union_credentials(*groups: object) -> list[str]:
 
 
 def is_raw_appworld_log(path: str) -> bool:
-    """Raw environment logs stay out of harness artifacts, reports, and uploads."""
+    """Raw environment logs under experiments/outputs stay out of harness artifacts.
+
+    The same file name outside that directory is not treated as one of those logs.
+    """
     normalized = str(path).replace("\\", "/")
-    base = normalized.rsplit("/", 1)[-1]
-    if base in _RAW_LOG_NAMES:
-        return True
     marker = "experiments/outputs/"
     at = normalized.find(marker)
     if at == -1:
         return False
     rest = normalized[at + len(marker) :]
+    base = rest.rsplit("/", 1)[-1]
+    if base in _RAW_LOG_NAMES:
+        return True
     return "logs" in rest.split("/")
 
 

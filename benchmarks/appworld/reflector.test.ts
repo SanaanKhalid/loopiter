@@ -8,7 +8,7 @@ import { FakeEnv } from "./env.js";
 import { plainMessages, taskCredentialValue } from "./messages.js";
 import { FakeChatModel, HARNESS_SECRET_OPT_OUT_WARNING } from "./model.js";
 import { runPlaybookGate } from "./playbook.js";
-import { redactStoredText, runEpisode, type EpisodeResult } from "./react.js";
+import { redactStoredText, runEpisode, secretSpellings, type EpisodeResult } from "./react.js";
 import { appendEpisode, readEpisodes } from "./report.js";
 import {
   assembleReflectorPrompt,
@@ -383,8 +383,18 @@ test("declared credentials use a minimum length and encoded spellings are redact
 
 test("declared credential length matches code points and the shared trim", () => {
   assert.equal(taskCredentialValue("😀😀"), null);
-  assert.equal(taskCredentialValue("\ufeffabcd"), "\ufeffabcd");
+  assert.equal(taskCredentialValue("\ufeffabcd"), "abcd");
   assert.equal(taskCredentialValue("\x85abcd\x85"), "abcd");
+});
+
+test("newline spellings of a long credential stay bounded", () => {
+  const secret = "k".repeat(64);
+  const splits = secretSpellings(secret).filter((value) => value.includes("\n"));
+  assert.ok(splits.length > 0);
+  assert.ok(splits.length <= 16);
+  assert.ok(splits.length < secret.length - 1);
+  const sample = splits[0] ?? "";
+  assert.equal(redactStoredText(sample, [secret]).includes(sample), false);
 });
 
 test("each stored spelling of a declared credential is redacted", () => {

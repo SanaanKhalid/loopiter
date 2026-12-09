@@ -626,7 +626,7 @@ async function runPool(input: {
         messagesFor: input.messagesFor,
         runId: input.runId,
         candidateHash: input.candidateHash,
-        ...(input.secrets ? { secrets: input.secrets } : {}),
+        ...(input.secrets !== undefined ? { secrets: input.secrets } : {}),
         ...(input.signal ? { context: { signal: input.signal } } : {}),
       });
       addSpend(input.spend, episode, input.prices);

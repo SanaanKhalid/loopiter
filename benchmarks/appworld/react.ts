@@ -208,6 +208,8 @@ export async function runEpisode(input: {
 const STORED_JWT = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
 
 const MIN_DECLARED_SECRET = 4;
+/** Both newline styles count. Matches the bridge cap. */
+const NEWLINE_SPLIT_LIMIT = 16;
 
 function escapeRegExp(value: string): string {
   return value.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
@@ -246,13 +248,32 @@ export function secretSpellings(secret: string): string[] {
   for (const value of [standard, standard.replace(/=+$/u, ""), url, url.replace(/=+$/u, "")]) {
     if (value.length >= MIN_DECLARED_SECRET) forms.add(value);
   }
-  for (let index = 1; index < points.length; index += 1) {
+  let newlineForms = 0;
+  for (const index of newlineSplitIndexes(points.length)) {
     const head = points.slice(0, index).join("");
     const tail = points.slice(index).join("");
-    forms.add(`${head}\n${tail}`);
-    forms.add(`${head}\r\n${tail}`);
+    for (const newline of ["\n", "\r\n"]) {
+      if (newlineForms >= NEWLINE_SPLIT_LIMIT) break;
+      forms.add(`${head}${newline}${tail}`);
+      newlineForms += 1;
+    }
   }
   return [...forms];
+}
+
+/** Split points for a credential. At most half the newline-form cap, spread across the value. */
+function newlineSplitIndexes(length: number): number[] {
+  const count = length - 1;
+  if (count <= 0) return [];
+  const positions = Math.max(1, Math.floor(NEWLINE_SPLIT_LIMIT / 2));
+  if (count <= positions) return Array.from({ length: count }, (_, index) => index + 1);
+  if (positions === 1) return [Math.floor(length / 2)];
+  const indexes: number[] = [];
+  for (let step = 0; step < positions; step += 1) {
+    const index = 1 + Math.round((step * (length - 2)) / (positions - 1));
+    if (!indexes.includes(index)) indexes.push(index);
+  }
+  return indexes;
 }
 
 function redactCaseInsensitive(text: string, secrets: readonly string[]): string {

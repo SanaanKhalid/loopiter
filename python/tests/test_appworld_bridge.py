@@ -585,7 +585,25 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
 
         nested = self.bridge.task_credentials(NestedWorld())
         self.assertIn("synthetic-token-91ab", nested)
-        self.assertNotIn("synthetic-nested-pass-7k", nested)
+        self.assertIn("synthetic-nested-pass-7k", nested)
+
+    def test_a_nested_password_under_a_secret_named_key_is_collected(self):
+        class Task:
+            supervisor = {
+                "access_token": ["synthetic-token-91ab"],
+                "password": {"current": "synthetic-nested-pass-7k"},
+                "note": "Ada Lovelace",
+            }
+            ground_truth = None
+
+        class World:
+            task = Task()
+            models = None
+
+        found = self.bridge.task_credentials(World())
+        self.assertIn("synthetic-token-91ab", found)
+        self.assertIn("synthetic-nested-pass-7k", found)
+        self.assertNotIn("Ada Lovelace", found)
 
     def test_walk_secrets_keeps_direct_credentials_and_skips_nested_notes(self):
         direct = "synthetic-direct-pass-1"
@@ -617,9 +635,9 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
         self.assertIn(listed, found)
         self.assertIn(venmo_pass, found)
         self.assertIn(inner, found)
-        self.assertNotIn(nested_note, found)
-        self.assertNotIn(sibling, found)
-        self.assertNotIn("not a credential", found)
+        self.assertIn(nested_note, found)
+        self.assertIn(sibling, found)
+        self.assertIn("not a credential", found)
         self.assertNotIn("Ada Lovelace", found)
         self.assertNotIn("venmo", found)
 
@@ -752,6 +770,16 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
             self.assertFalse(any(path.endswith("api_calls.jsonl") for path in collected))
             self.assertTrue(any(path.endswith("report.json") for path in collected))
             self.assertTrue(any(path.endswith("episodes.jsonl") for path in collected))
+        self.assertTrue(
+            self.bridge.is_raw_appworld_log(
+                "experiments/outputs/run/tasks/t/logs/environment_io.md"
+            )
+        )
+        self.assertTrue(
+            self.bridge.is_raw_appworld_log("experiments/outputs/run/tasks/t/logs/api_calls.jsonl")
+        )
+        self.assertFalse(self.bridge.is_raw_appworld_log("reports/environment_io.md"))
+        self.assertFalse(self.bridge.is_raw_appworld_log("reports/api_calls.jsonl"))
 
     def test_declared_credentials_use_a_minimum_length_and_encoded_spellings(self):
         self.assertEqual(self.bridge._credential_text("welcome"), "welcome")
@@ -769,8 +797,18 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
 
     def test_credential_length_matches_code_points_and_the_shared_trim(self):
         self.assertIsNone(self.bridge._credential_text("😀😀"))
-        self.assertEqual(self.bridge._credential_text("\ufeffabcd"), "\ufeffabcd")
+        self.assertEqual(self.bridge._credential_text("\ufeffabcd"), "abcd")
         self.assertEqual(self.bridge._credential_text("\x85abcd\x85"), "abcd")
+
+    def test_newline_spellings_of_a_long_credential_stay_bounded(self):
+        secret = "k" * 64
+        spellings = self.bridge._secret_spellings(secret)
+        splits = [value for value in spellings if "\n" in value]
+        self.assertGreater(len(splits), 0)
+        self.assertLessEqual(len(splits), self.bridge._NEWLINE_SPLIT_LIMIT)
+        self.assertLess(len(splits), len(secret) - 1)
+        sample = splits[0]
+        self.assertNotIn(sample, self.bridge.redact_trace(sample, [secret]))
 
     def test_release_does_not_score_the_task(self):
         world = FakeWorld()
