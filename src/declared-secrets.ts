@@ -71,14 +71,17 @@ function redactCaseInsensitive(text: string, secrets: readonly string[]): string
 /**
  * JWT, AWS access key, and sk- shapes.
  * A letter immediately before sk- is left alone, unless a backslash precedes
- * that letter. A hyphenated word stays unchanged. An access key followed by a
- * digit is still removed.
+ * that letter or the letter ends a \\u escape written as text. A hyphenated
+ * word stays unchanged. An access key followed by a digit is still removed.
  */
 export function redactShapedSecrets(text: string): string {
   return text
     .replace(/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[redacted]")
     .replace(/(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Z])/g, "[redacted]")
-    .replace(/(?<!(?<!\\)[A-Za-z])sk-[A-Za-z0-9._~+/-]{8,}/g, "[redacted]");
+    .replace(
+      /(?<!(?<!\\)[A-Za-z])sk-[A-Za-z0-9._~+/-]{8,}|(?<=\\u[0-9a-fA-F]{4})sk-[A-Za-z0-9._~+/-]{8,}/g,
+      "[redacted]",
+    );
 }
 
 /**

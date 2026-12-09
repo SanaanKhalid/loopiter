@@ -821,6 +821,14 @@ class AcceptanceGateTest(unittest.TestCase):
         for key in (long_key, proj_key, short_key):
             for escape in ("\\n", "\\t"):
                 self.assertNotIn(key, redact_known_secrets(f"note{escape}{key}", []))
+        unicode_escape = "x\\u000a"
+        for key in (long_key, proj_key):
+            self.assertNotIn(key, redact_known_secrets(f"{unicode_escape}{key} tail", []))
+        self.assertIn(
+            "risk-assessmentsummary",
+            redact_known_secrets(f"{unicode_escape}risk-assessmentsummary", []),
+        )
+        for key in (long_key, proj_key, short_key):
             summary = rejection_summary(f"intro\n{key}")
             self.assertNotIn(key, summary)
             self.assertIn("[redacted]", summary)

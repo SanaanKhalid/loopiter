@@ -428,6 +428,11 @@ test("shaped tokens glued to a word are redacted without a declared secret", () 
       assert.equal(redactStoredText(`note${escape}${key}`, []).includes(key), false);
     }
   }
+  const unicodeEscape = "x\\u000a";
+  for (const key of [longKey, projKey]) {
+    assert.equal(redactStoredText(`${unicodeEscape}${key} tail`, []).includes(key), false);
+  }
+  assert.equal(redactStoredText(`${unicodeEscape}risk-assessmentsummary`, []).includes("risk-assessmentsummary"), true);
 });
 
 test("every single-newline split of an 84-character secret is redacted", () => {

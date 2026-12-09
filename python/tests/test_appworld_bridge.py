@@ -1014,6 +1014,9 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
         for key in (long_key, proj_key, short_key):
             for escape in ("\\n", "\\t"):
                 self.assertNotIn(key, self.bridge.redact_trace(f"note{escape}{key}", []))
+        unicode_escape = "x\\u000a"
+        for key in (long_key, proj_key):
+            self.assertNotIn(key, self.bridge.redact_trace(f"{unicode_escape}{key} tail", []))
 
     def test_every_single_newline_split_of_an_84_character_secret_is_redacted(self):
         alphabet = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
