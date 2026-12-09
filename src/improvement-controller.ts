@@ -30,7 +30,6 @@ import {
   rejectionProposalKey,
   rememberRejection,
   rememberRetentionDecision,
-  REJECTION_SUMMARY_LIMIT,
   type RejectedEdit,
   type RejectionLedger,
   type RetentionDecision,
@@ -126,15 +125,6 @@ export function failureDetailText(text: string): string {
     .trim();
   if (redacted.length <= failureDetailRuleFile.outputMax) return redacted;
   return `${redacted.slice(0, failureDetailRuleFile.outputMax - 3)}...`;
-}
-
-/** Same redaction as stored trace text, then the ledger's code-point cap. */
-function redactedLedgerSummary(summary: string): string {
-  const redacted = failureDetailText(summary);
-  const chars = [...redacted];
-  return chars.length <= REJECTION_SUMMARY_LIMIT
-    ? redacted
-    : chars.slice(0, REJECTION_SUMMARY_LIMIT).join("");
 }
 
 function exceptionText(error: unknown): string {
@@ -1427,6 +1417,7 @@ export class ImprovementController {
               waiting.gate,
               w.policy,
             ),
+            ...(rejectedEdits.length ? { rejectedEdits } : {}),
           });
         else
           run = await this.save(rid, owner, {
@@ -2213,6 +2204,7 @@ export class ImprovementController {
   ): Promise<RejectedEdit[]> {
     if (w.policy.objective.acceptance !== "confidence") return [];
     const includeSummary = w.policy.objective.rejectionSummary === true;
+    const secrets = includeSummary ? (w.rejectionSecrets?.() ?? []) : [];
     const edits: RejectedEdit[] = [];
     for (const row of rows) {
       if (row.gate.outcome !== "rejected" || !isRejectionReason(row.gate.reason)) continue;
@@ -2220,21 +2212,20 @@ export class ImprovementController {
       if (!candidate) continue;
       const proposalKey =
         storedProposalKey(candidate.evidence) ?? rejectionProposalKey(candidate.proposedChange);
-      const edit = rejectionEdit({
-        ...(includeSummary ? { proposal: candidate.proposedChange } : {}),
-        proposalKey,
-        includeSummary,
-        reason: row.gate.reason,
-        effect: row.gate.improvement,
-        lower: row.gate.lower,
-        upper: row.gate.upper,
-        decisive: row.gate.decisive,
-        required: row.gate.required,
-        regressions: row.gate.regressions,
-        itemCount: row.gate.sampleCount,
-      });
       edits.push(
-        includeSummary ? { ...edit, summary: redactedLedgerSummary(edit.summary) } : edit,
+        rejectionEdit({
+          ...(includeSummary ? { proposal: candidate.proposedChange, secrets } : {}),
+          proposalKey,
+          includeSummary,
+          reason: row.gate.reason,
+          effect: row.gate.improvement,
+          lower: row.gate.lower,
+          upper: row.gate.upper,
+          decisive: row.gate.decisive,
+          required: row.gate.required,
+          regressions: row.gate.regressions,
+          itemCount: row.gate.sampleCount,
+        }),
       );
     }
     return edits;

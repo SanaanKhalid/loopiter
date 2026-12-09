@@ -255,6 +255,11 @@ export interface ImprovementWorkflow {
     },
     context: CallbackContext,
   ): Promise<Observation>;
+  /**
+   * Secrets removed from a rejection excerpt before it is truncated.
+   * Absent means the excerpt only gets the pattern redaction.
+   */
+  rejectionSecrets?: () => readonly string[];
   /** Canary apply/rollback use deployment; promotion must retain artifact identity. */
   rollout?: {
     promote(

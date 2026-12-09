@@ -20,7 +20,6 @@ from uuid import uuid4
 
 from . import _validation as v
 from .acceptance_gate import (
-    REJECTION_SUMMARY_LIMIT,
     is_rejection_reason,
     ledger_blocks,
     load_rejection_ledger,
@@ -202,15 +201,6 @@ def failure_detail_text(text):
     return redacted[: _FAILURE_OUTPUT_MAX - 3] + "..."
 
 
-def _redacted_ledger_summary(summary):
-    """Same redaction as stored trace text, then the ledger's code-point cap."""
-    redacted = failure_detail_text(summary)
-    chars = list(redacted)
-    if len(chars) <= REJECTION_SUMMARY_LIMIT:
-        return redacted
-    return "".join(chars[:REJECTION_SUMMARY_LIMIT])
-
-
 def _exception_text(exc):
     """Full text Python can carry, including a cause, before sanitizing."""
     parts = []
@@ -269,6 +259,7 @@ class ImprovementWorkflow:
     deployment: Any
     observe: Callable
     rollout: Any = None
+    rejection_secrets: Callable[[], list] | None = None
 
 
 class ImprovementController:
@@ -1877,6 +1868,8 @@ class ImprovementController:
         if w.policy["objective"].get("acceptance") != "confidence":
             return []
         include_summary = w.policy["objective"].get("rejection_summary") is True
+        reader = getattr(w, "rejection_secrets", None)
+        secrets = list(reader()) if include_summary and reader is not None else []
         edits = []
         for cid, gate in rows:
             if gate["outcome"] != "rejected" or not is_rejection_reason(gate["reason"]):
@@ -1899,9 +1892,8 @@ class ImprovementController:
                 gate["sample_count"],
                 include_summary=include_summary,
                 proposal_key=stored_key or rejection_proposal_key(proposal),
+                secrets=secrets,
             )
-            if include_summary:
-                edit = {**edit, "summary": _redacted_ledger_summary(edit["summary"])}
             edits.append(edit)
         return edits
 

@@ -633,6 +633,14 @@ class AcceptanceGateTest(unittest.TestCase):
         self.assertLess(harmful["upper"], 0)
         self.assertEqual(plain["outcome"], "rejected")
         self.assertEqual(plain["reason"], "below_minimum_effect")
+        positive = decide_acceptance(
+            [*self._rows(2, 0, 1), *self._rows(18, 1, 1, start=2)],
+            parameters={"decisive_floor": "headroom", "solved_score": 1, "minimum_effect": 1},
+        )
+        self.assertGreater(positive["effect"], 0)
+        self.assertLess(positive["upper"], 1)
+        self.assertEqual(positive["outcome"], "rejected")
+        self.assertEqual(positive["reason"], "below_minimum_effect")
         noisy_rule = {**rule, "max_regressions": 15}
         noisy = decide_acceptance(
             [*self._rows(16, 0, 1), *self._rows(15, 1, 0, start=16)], parameters=noisy_rule
@@ -772,14 +780,41 @@ class AcceptanceGateTest(unittest.TestCase):
             rejection_proposal_key(corpus),
             "f338757d02e796c3b5e7a1b5680d57e7186b13c6ee7664d4c3ed2f732c96d464",
         )
-        self.assertEqual(loopiter.fingerprint(-0.0), loopiter.fingerprint(0))
+        self.assertEqual(rejection_proposal_key(-0.0), rejection_proposal_key(0))
+        self.assertEqual(
+            loopiter.fingerprint(-0.0),
+            "c26617c7ccbcaa6631b45d851b8cf56e21d2ca624bdb1193afdbd4b560702cec",
+        )
+        self.assertEqual(
+            loopiter.fingerprint({"label": "café"}),
+            "980621f334b0074835b912bdd9b6df41498b76781d00c7442a50773041092463",
+        )
         summary = rejection_summary(("é" * 100) + "😀" + ("é" * 200))
         self.assertEqual(len(summary), REJECTION_SUMMARY_LIMIT)
         self.assertIn("😀", summary)
         self.assertEqual(
-            loopiter.fingerprint(summary),
+            rejection_proposal_key(summary),
             "0fbdb686fff3efdad592898986f1bca090249332783de2a8053fd30812be27ce",
         )
+
+    def test_rejection_summary_redacts_secrets_before_it_is_cut(self):
+        password = "welcomepass"
+        harness_key = "plainharnesskey99"
+        summary = rejection_summary(
+            {"note": f"keep {password} and {harness_key}"},
+            [password, harness_key],
+        )
+        self.assertNotIn(password, summary)
+        self.assertNotIn(harness_key, summary)
+        self.assertIn("[redacted]", summary)
+        secret = "zq-planted-secret-token"
+        lead = 230 - len('{"note":"')
+        straddling = rejection_summary(
+            {"note": ("a" * lead) + secret + "tail"},
+            [secret],
+        )
+        self.assertNotIn(secret, straddling)
+        self.assertNotIn(secret[:10], straddling)
 
     def _rows(self, count, incumbent, candidate, start=0):
         return [

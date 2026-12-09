@@ -154,7 +154,11 @@ def _normalize_signed_zero(value: Any) -> Any:
 
 
 def canonical(value: Any) -> str:
-    """Compact JSON with sorted keys. Non-ASCII is raw UTF-8, matching Node stableJson."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def proposal_canonical(value: Any) -> str:
+    """Proposal digest JSON. Raw UTF-8 and -0 written as 0, matching Node stableJson."""
     return json.dumps(
         _normalize_signed_zero(value),
         sort_keys=True,
@@ -166,6 +170,10 @@ def canonical(value: Any) -> str:
 
 def fingerprint(value: Any) -> str:
     return hashlib.sha256(canonical(value).encode("utf-8")).hexdigest()
+
+
+def proposal_fingerprint(value: Any) -> str:
+    return hashlib.sha256(proposal_canonical(value).encode("utf-8")).hexdigest()
 
 
 def target(value: Any) -> None:

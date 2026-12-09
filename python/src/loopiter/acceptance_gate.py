@@ -30,11 +30,14 @@ The stream matches the Node gate.
 
 from __future__ import annotations
 
+import json
 import math
 import re
+from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
-from ._validation import canonical, fingerprint
+from ._validation import proposal_canonical, proposal_fingerprint
 
 MAX_BOOTSTRAP_SAMPLES = 100_000
 
@@ -1050,16 +1053,131 @@ def empty_rejection_ledger() -> dict[str, Any]:
 
 def rejection_proposal_key(proposal: Any) -> str:
     """Identity of a proposal. The same canonical JSON hashes the same in both SDKs."""
-    return fingerprint(proposal)
+    return proposal_fingerprint(proposal)
 
 
-def rejection_summary(proposal: Any) -> str:
-    text = canonical(proposal)
-    cleaned = "".join(char for char in text if ord(char) >= 0x20 and ord(char) != 0x7F)
-    chars = list(cleaned)
-    if len(chars) <= REJECTION_SUMMARY_LIMIT:
-        return cleaned
-    return "".join(chars[:REJECTION_SUMMARY_LIMIT])
+_SUMMARY_SPACE = re.compile("[\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]")
+_SUMMARY_JWT = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
+    re.ASCII,
+)
+_SUMMARY_CAPTURE = (
+    (
+        re.compile(
+            r"-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?-----END [^-]*PRIVATE KEY-----",
+            re.ASCII,
+        ),
+        "[REDACTED]",
+    ),
+    (re.compile(r"\bBearer\s+[A-Za-z0-9+/_.=~-]+", re.IGNORECASE | re.ASCII), "Bearer [REDACTED]"),
+    (
+        re.compile(r"\b[Bb][Aa][Ss][Ii][Cc]\s+(?![a-z]+\b)[A-Za-z0-9+/_.=~-]+", re.ASCII),
+        "Basic [REDACTED]",
+    ),
+    (
+        re.compile(
+            r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,})\b",
+            re.ASCII,
+        ),
+        "[REDACTED]",
+    ),
+    (re.compile(r"(https?://)[^\s/@:]+:[^\s/@]+@", re.IGNORECASE | re.ASCII), r"\1[REDACTED]@"),
+    (
+        re.compile(
+            r"((?:password|api[_-]?key|access[_-]?token|secret)\s*[=:]\s*)[^\s&,;]+",
+            re.IGNORECASE | re.ASCII,
+        ),
+        r"\1[REDACTED]",
+    ),
+)
+
+
+def _summary_rules() -> tuple[tuple[re.Pattern[str], str], ...]:
+    raw = json.loads(
+        (Path(__file__).resolve().parent / "failure_detail_rules.json").read_text(encoding="utf-8")
+    )
+    compiled = []
+    for rule in raw["rules"]:
+        flags = re.ASCII
+        if "i" in rule["flags"]:
+            flags |= re.IGNORECASE
+        compiled.append((re.compile(rule["pattern"], flags), rule["replace"].replace("$", "\\")))
+    return tuple(compiled)
+
+
+_SUMMARY_RULES = _summary_rules()
+
+
+def _secret_spellings(secret: str) -> list[str]:
+    if len(secret) < 4:
+        return []
+    forms = [secret]
+    encoded = quote(secret, safe="-_.!~*'()")
+    if encoded != secret:
+        forms.append(encoded)
+    escaped = json.dumps(secret, ensure_ascii=False)[1:-1]
+    if escaped != secret:
+        forms.append(escaped)
+    return forms
+
+
+def _strip_summary_controls(text: str) -> str:
+    return "".join(char for char in text if ord(char) >= 0x20 and ord(char) != 0x7F)
+
+
+def _redact_summary_patterns(text: str) -> str:
+    normalized = _SUMMARY_SPACE.sub(" ", text)
+    redacted = normalized
+    for pattern, replacement in _SUMMARY_CAPTURE:
+        redacted = pattern.sub(replacement, redacted)
+    for pattern, replacement in _SUMMARY_RULES:
+        redacted = pattern.sub(replacement, redacted)
+    return redacted.strip()
+
+
+def _redact_summary_secrets(text: str, secrets: list[str] | tuple[str, ...]) -> str:
+    forms = sorted(
+        (form for secret in secrets for form in _secret_spellings(secret)),
+        key=len,
+        reverse=True,
+    )
+    redacted = text
+    for form in forms:
+        redacted = redacted.replace(form, "[redacted]")
+    return _SUMMARY_JWT.sub("[redacted]", redacted)
+
+
+def _cap_summary(text: str, secrets: list[str] | tuple[str, ...], limit: int) -> str:
+    chars = list(text)
+    if len(chars) <= limit:
+        return text
+    spellings = [form for secret in secrets for form in _secret_spellings(secret)]
+    end = limit
+    for _ in range(len(spellings) + 1):
+        head = "".join(chars[:end])
+        trim = 0
+        for spelling in spellings:
+            max_len = min(len(spelling) - 1, len(head))
+            for length in range(max_len, 0, -1):
+                if not head.endswith(spelling[:length]):
+                    continue
+                rest = "".join(chars[end : end + len(spelling) - length])
+                if rest != spelling[length:]:
+                    continue
+                trim = max(trim, length)
+                break
+        if trim == 0:
+            break
+        end -= trim
+    return "".join(chars[: max(0, end)])
+
+
+def rejection_summary(proposal: Any, secrets: list[str] | tuple[str, ...] | None = None) -> str:
+    known = [] if secrets is None else list(secrets)
+    cleaned = _strip_summary_controls(proposal_canonical(proposal))
+    hidden = _redact_summary_secrets(cleaned, known)
+    patterned = _redact_summary_patterns(hidden)
+    return _cap_summary(patterned, known, REJECTION_SUMMARY_LIMIT)
 
 
 def rejection_edit(
@@ -1075,6 +1193,7 @@ def rejection_edit(
     *,
     include_summary: bool = False,
     proposal_key: str | None = None,
+    secrets: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Build one ledger entry.
 
@@ -1098,7 +1217,9 @@ def rejection_edit(
         raise ValueError("Rejection proposal key must be a SHA-256 hex digest.")
     return {
         "proposal": key,
-        "summary": rejection_summary(proposal) if include_summary and proposal is not None else "",
+        "summary": (
+            rejection_summary(proposal, secrets) if include_summary and proposal is not None else ""
+        ),
         "reason": reason,
         "effect": effect,
         "lower": lower,

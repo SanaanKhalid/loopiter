@@ -176,6 +176,40 @@ function run(spec: FixtureCase): void {
   assert.equal(serializePlaybook(playbook), before);
 }
 
+test("fitPlaybook refuses a length outside the safe integer range", () => {
+  const playbook = loadPlaybook(["a"]);
+  for (const limit of [
+    Number.MAX_SAFE_INTEGER + 1,
+    -1,
+    1.5,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    true as unknown as number,
+  ]) {
+    assert.throws(
+      () => fitPlaybook(playbook, limit),
+      (error: unknown) => error instanceof LoopiterError && error.code === "invalid_input",
+    );
+  }
+  assert.equal(fitPlaybook(playbook, Number.MAX_SAFE_INTEGER).bullets.length, 1);
+});
+
+test("loadPlaybook reports non-finite JSON as invalid_playbook", () => {
+  for (const text of [
+    '{"version":1,"nextId":NaN,"bullets":[]}',
+    '{"version":1,"nextId":Infinity,"bullets":[]}',
+    '{"version":1,"nextId":-Infinity,"bullets":[]}',
+  ]) {
+    assert.throws(
+      () => loadPlaybook(text),
+      (error: unknown) =>
+        error instanceof LoopiterError &&
+        error.code === "invalid_playbook" &&
+        !(error instanceof SyntaxError),
+    );
+  }
+});
+
 test("merge limits stay inside the safe integer range", () => {
   const playbook = loadPlaybook({ version: 1, nextId: 1, bullets: [] });
   const tooBig = Number.MAX_SAFE_INTEGER + 1;

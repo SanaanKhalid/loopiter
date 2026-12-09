@@ -718,6 +718,17 @@ test("headroom rejects a loss whose upper bound is below the minimum effect", ()
   assert.equal(plain.reason, "below_minimum_effect");
 });
 
+test("a net-positive headroom miss below the minimum effect is rejected", () => {
+  const decision = decideAcceptance({
+    items: pairs([...repeated(2, [0, 1]), ...repeated(18, [1, 1])]),
+    parameters: { decisiveFloor: "headroom", solvedScore: 1, minimumEffect: 1 },
+  });
+  assert.ok(decision.effect > 0);
+  assert.ok((decision.upper ?? 1) < 1);
+  assert.equal(decision.outcome, "rejected");
+  assert.equal(decision.reason, "below_minimum_effect");
+});
+
 test("the regression guard rejects extra broken passes when the lower bound is positive", () => {
   const decision = decideAcceptance({
     items: pairs([...repeated(20, [0, 1]), ...repeated(2, [1, 0]), ...repeated(38, [1, 1])]),
@@ -909,6 +920,26 @@ test("proposal digests match for non-ASCII text and negative zero", () => {
     rejectionProposalKey(summary),
     "0fbdb686fff3efdad592898986f1bca090249332783de2a8053fd30812be27ce",
   );
+});
+
+test("a rejection summary redacts secrets before it is cut", () => {
+  const password = "welcomepass";
+  const harnessKey = "plainharnesskey99";
+  const summary = rejectionSummary(
+    { note: `keep ${password} and ${harnessKey}` },
+    [password, harnessKey],
+  );
+  assert.equal(summary.includes(password), false);
+  assert.equal(summary.includes(harnessKey), false);
+  assert.match(summary, /\[redacted\]/);
+  const secret = "zq-planted-secret-token";
+  const lead = 230 - '{"note":"'.length;
+  const straddling = rejectionSummary(
+    { note: `${"a".repeat(lead)}${secret}tail` },
+    [secret],
+  );
+  assert.equal(straddling.includes(secret), false);
+  assert.equal(straddling.includes(secret.slice(0, 10)), false);
 });
 
 test("the python gate matches a node decision", () => {

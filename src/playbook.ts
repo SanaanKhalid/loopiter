@@ -488,7 +488,12 @@ function parseJsonText(text: string): unknown {
   if (start < 0 || end < start) fail("invalid_playbook", "Playbook text is not JSON.");
   const slice = text.slice(start, end + 1);
   if (jsonDepth(slice) > MAX_JSON_DEPTH) fail("invalid_playbook", "Playbook JSON is too deep.");
-  return JSON.parse(slice) as unknown;
+  try {
+    return JSON.parse(slice) as unknown;
+  } catch (error) {
+    if (error instanceof SyntaxError) fail("invalid_playbook", "Playbook text is not JSON.");
+    throw error;
+  }
 }
 
 function jsonDepth(text: string): number {

@@ -125,7 +125,12 @@ def fit_playbook(
     max_code_points: int,
     baseline: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    if type(max_code_points) is not int or max_code_points < 0:
+    if (
+        type(max_code_points) is not int
+        or isinstance(max_code_points, bool)
+        or max_code_points < 0
+        or max_code_points > _MAX_COUNTER
+    ):
         v.fail("invalid_input", "Invalid playbook length.")
     current = _clone(playbook)
     while code_point_length(serialize_playbook(current)) > max_code_points and current["bullets"]:
@@ -457,7 +462,10 @@ def _parse_json_text(text: str) -> Any:
     slice_ = text[start : end + 1]
     if _json_depth(slice_) > _MAX_JSON_DEPTH:
         v.fail("invalid_playbook", "Playbook JSON is too deep.")
-    return json.loads(slice_, parse_constant=_reject_non_finite)
+    try:
+        return json.loads(slice_, parse_constant=_reject_non_finite)
+    except (json.JSONDecodeError, ValueError):
+        v.fail("invalid_playbook", "Playbook text is not JSON.")
 
 
 def _reject_non_finite(_token: str) -> None:

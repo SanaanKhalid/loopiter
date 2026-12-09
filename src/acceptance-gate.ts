@@ -1,3 +1,5 @@
+import failureDetailRuleFile from "./failure-detail-rules.js";
+import { redactCapture } from "./integrations/privacy.js";
 import { hash, stableJson } from "./utils.js";
 
 /**
@@ -1162,17 +1164,87 @@ export function rejectionProposalKey(proposal: unknown): string {
   return hash(proposal);
 }
 
-export function rejectionSummary(proposal: unknown): string {
-  const text = stableJson(proposal);
+const summarySpace =
+  /[\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/g;
+const summaryJwt =
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+const summaryRules = failureDetailRuleFile.rules.map(
+  (rule) => [new RegExp(rule.pattern, rule.flags), rule.replace] as const,
+);
+
+/** Spellings stored trace text replaces: the value, its URL encoding, and its JSON escaping. */
+function secretSpellings(secret: string): string[] {
+  if (secret.length < 4) return [];
+  const forms = [secret];
+  const encoded = encodeURIComponent(secret);
+  if (encoded !== secret) forms.push(encoded);
+  const escaped = JSON.stringify(secret).slice(1, -1);
+  if (escaped !== secret) forms.push(escaped);
+  return forms;
+}
+
+function stripSummaryControls(text: string): string {
   let cleaned = "";
   for (const char of text) {
     const code = char.codePointAt(0)!;
     if (code >= 0x20 && code !== 0x7f) cleaned += char;
   }
-  const chars = [...cleaned];
-  return chars.length <= REJECTION_SUMMARY_LIMIT
-    ? cleaned
-    : chars.slice(0, REJECTION_SUMMARY_LIMIT).join("");
+  return cleaned;
+}
+
+/** Pattern redaction on the full text. No length cut, so a secret is not split first. */
+function redactSummaryPatterns(text: string): string {
+  const normalized = text.replace(summarySpace, " ");
+  const captured = redactCapture(normalized);
+  const base = typeof captured === "string" ? captured : normalized;
+  return summaryRules
+    .reduce((value, [pattern, replace]) => value.replace(pattern, replace), base)
+    .trim();
+}
+
+/** Same literal replacement as stored trace text, including encoded spellings. */
+function redactSummarySecrets(text: string, secrets: readonly string[]): string {
+  const forms = secrets
+    .flatMap(secretSpellings)
+    .sort((left, right) => right.length - left.length);
+  let redacted = text;
+  for (const form of forms) redacted = redacted.split(form).join("[redacted]");
+  return redacted.replace(summaryJwt, "[redacted]");
+}
+
+/**
+ * Keep at most `limit` code points. A known secret that would be cut in half
+ * is dropped instead of leaving its prefix.
+ */
+function capSummary(text: string, secrets: readonly string[], limit: number): string {
+  const chars = [...text];
+  if (chars.length <= limit) return text;
+  const spellings = secrets.flatMap(secretSpellings);
+  let end = limit;
+  for (let guard = 0; guard < spellings.length + 1; guard += 1) {
+    const head = chars.slice(0, end).join("");
+    let trim = 0;
+    for (const spelling of spellings) {
+      const max = Math.min(spelling.length - 1, head.length);
+      for (let len = max; len >= 1; len -= 1) {
+        if (!head.endsWith(spelling.slice(0, len))) continue;
+        const rest = chars.slice(end, end + spelling.length - len).join("");
+        if (rest !== spelling.slice(len)) continue;
+        trim = Math.max(trim, len);
+        break;
+      }
+    }
+    if (trim === 0) break;
+    end -= trim;
+  }
+  return chars.slice(0, Math.max(0, end)).join("");
+}
+
+export function rejectionSummary(proposal: unknown, secrets: readonly string[] = []): string {
+  const cleaned = stripSummaryControls(stableJson(proposal));
+  const hidden = redactSummarySecrets(cleaned, secrets);
+  const patterned = redactSummaryPatterns(hidden);
+  return capSummary(patterned, secrets, REJECTION_SUMMARY_LIMIT);
 }
 
 export function rejectionEdit(input: {
@@ -1181,9 +1253,11 @@ export function rejectionEdit(input: {
   proposalKey?: string;
   /**
    * Store a length-capped excerpt of `proposal`. Default false.
-   * This helper does not redact. The controller does when a policy opts in.
+   * Secrets are removed from the full text before the excerpt is cut.
    */
   includeSummary?: boolean;
+  /** Harness secrets and declared credentials removed before the excerpt is cut. */
+  secrets?: readonly string[];
   reason: RejectionReason;
   effect: number;
   lower: number | null;
@@ -1203,7 +1277,10 @@ export function rejectionEdit(input: {
   if (!/^[0-9a-f]{64}$/.test(proposal)) throw new Error("Rejection proposal key must be a SHA-256 hex digest.");
   return {
     proposal,
-    summary: input.includeSummary && input.proposal !== undefined ? rejectionSummary(input.proposal) : "",
+    summary:
+      input.includeSummary && input.proposal !== undefined
+        ? rejectionSummary(input.proposal, input.secrets ?? [])
+        : "",
     reason: input.reason,
     effect: input.effect,
     lower: input.lower,
