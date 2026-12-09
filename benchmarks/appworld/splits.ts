@@ -236,6 +236,71 @@ export function planSplits(
   };
 }
 
+export interface RoundTrainAssignment {
+  /** Scenario ids for this round, in seeded order. */
+  scenarios: string[];
+  /** Every task in those scenarios. Validation, audit, and held-out are not included. */
+  taskIds: string[];
+  /** Scenarios that an earlier round already used. Empty when this round is entirely fresh. */
+  reused: string[];
+}
+
+/**
+ * Draw each round's train scenarios from the seeded optimization list.
+ * The list is already disjoint from validation, audit, and held-out.
+ * Scenarios stay in first-seen order. A later round takes scenarios that
+ * earlier rounds did not use. When too few unused scenarios remain, the
+ * round continues from the start of that same order. A scenario is not
+ * repeated inside one round. A count larger than the pool is an error.
+ */
+export function assignRoundTrain(
+  optimizationIds: readonly string[],
+  counts: readonly number[],
+): RoundTrainAssignment[] {
+  const groups = new Map<string, string[]>();
+  for (const id of optimizationIds) {
+    const scenario = scenarioId(id);
+    const list = groups.get(scenario);
+    if (list) list.push(id);
+    else groups.set(scenario, [id]);
+  }
+  const order = [...groups.keys()];
+  if (order.length === 0) throw new Error("The train pool has no scenarios.");
+  const used = new Set<string>();
+  let cursor = 0;
+  return counts.map((count, index) => {
+    const round = index + 1;
+    if (!Number.isInteger(count) || count < 1)
+      throw new Error(`Round ${round} train count must be a positive integer.`);
+    if (count > order.length)
+      throw new Error(
+        `Round ${round} asks for ${count} train scenarios and the seeded pool has ${order.length}.`,
+      );
+    const chosen: string[] = [];
+    const reused: string[] = [];
+    let scanned = 0;
+    const scanLimit = order.length * (count + 1);
+    while (chosen.length < count) {
+      if (scanned > scanLimit) throw new Error(`Round ${round} could not sample train scenarios.`);
+      const scenario = order[cursor % order.length];
+      if (scenario === undefined) throw new Error(`Round ${round} could not sample train scenarios.`);
+      cursor += 1;
+      scanned += 1;
+      if (chosen.includes(scenario)) continue;
+      const freshLeft = order.some((item) => !used.has(item) && !chosen.includes(item));
+      if (used.has(scenario) && freshLeft) continue;
+      chosen.push(scenario);
+      if (used.has(scenario)) reused.push(scenario);
+      used.add(scenario);
+    }
+    return {
+      scenarios: chosen,
+      taskIds: chosen.flatMap((scenario) => groups.get(scenario) ?? []),
+      reused,
+    };
+  });
+}
+
 export function assertDisjoint(parts: readonly { name: string; ids: readonly string[] }[]): void {
   const seen = new Map<string, string>();
   for (const part of parts) {

@@ -24,6 +24,9 @@ export interface RunFingerprint {
   source: TaskSource;
   playbookSeed?: string;
   playbookSeedHash?: string;
+  /** Present only when the run improves the playbook for more than one round. */
+  rounds?: number;
+  roundTrainScenarios?: readonly number[];
 }
 
 export interface SavedGate {
@@ -66,6 +69,9 @@ export function fingerprintOf(input: RunFingerprint): string {
       ...(input.source === "test_challenge" ? { source: input.source } : {}),
       ...(input.playbookSeed
         ? { playbookSeed: input.playbookSeed, playbookSeedHash: input.playbookSeedHash ?? "" }
+        : {}),
+      ...(input.rounds !== undefined && input.rounds > 1
+        ? { rounds: input.rounds, roundTrainScenarios: [...(input.roundTrainScenarios ?? [])] }
         : {}),
     }),
   );

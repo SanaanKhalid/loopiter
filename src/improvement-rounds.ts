@@ -112,6 +112,8 @@ export interface ImprovePlaybookOptions {
   /** Traces the first round reflects on. */
   traces?: string;
   onRound(input: ImprovementRoundInput): Promise<ImprovementRoundOutput>;
+  /** Called after each finished round is recorded. A throw here stops the session. */
+  onRecord?(record: ImprovementRoundRecord): void;
 }
 
 export interface PairedScore {
@@ -297,6 +299,8 @@ export async function improvePlaybook(
   options: ImprovePlaybookOptions,
 ): Promise<ImprovementRoundsSummary> {
   if (typeof options.onRound !== "function") fail("invalid_input", "onRound is required.");
+  if (options.onRecord !== undefined && typeof options.onRecord !== "function")
+    fail("invalid_input", "onRecord must be a function.");
   const rounds = options.rounds ?? 1;
   integer(rounds, "rounds", 1);
   let tokenBudget: number | undefined;
@@ -350,6 +354,10 @@ export async function improvePlaybook(
   let stopReason: RoundStopReason = "rounds_complete";
   const records: ImprovementRoundRecord[] = [];
   const acceptedRounds: number[] = [];
+  const pushRecord = (record: ImprovementRoundRecord) => {
+    records.push(record);
+    options.onRecord?.(record);
+  };
 
   const budgetReached = () => {
     if (tokenBudget !== undefined && spent >= tokenBudget) {
@@ -391,7 +399,7 @@ export async function improvePlaybook(
     shownTraces = produced;
 
     if (isNoOp(playbook, merged)) {
-      records.push({
+      pushRecord({
         ...base,
         proposal: proposalDigest(playbook),
         verdict: "no_op",
@@ -408,7 +416,7 @@ export async function improvePlaybook(
     const digest = proposalDigest(proposed);
     if (ledgerBlocks(ledger, digest)) {
       const prior = ledger.entries.find((entry) => entry.proposal === digest);
-      records.push({
+      pushRecord({
         ...base,
         proposal: digest,
         verdict: "rejected",
@@ -461,7 +469,7 @@ export async function improvePlaybook(
       consecutive = 0;
     } else if (decision.outcome === "rejected") consecutive += 1;
     const saved = ledger.entries.find((entry) => entry.proposal === digest);
-    records.push({
+    pushRecord({
       ...base,
       proposal: digest,
       verdict: decision.outcome,

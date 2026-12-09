@@ -50,7 +50,16 @@ import { bulletsFromRules, decodeBullets, encodeBullets, parseBullets, playbookP
 import { runEpisode, type EpisodeResult } from "./react.js";
 import { armReport, closeWarningSummary, PLAYBOOK_DECISION_FILE, readEpisodes, writePlaybookEvidence } from "./report.js";
 import { fingerprintOf, sha256Text } from "./resume.js";
-import { bindRunCap, iclTrainIds, loadDemos, parseArms, runArms } from "./run.js";
+import {
+  assertRoundRequest,
+  bindRunCap,
+  iclTrainIds,
+  loadDemos,
+  parseArms,
+  parseRoundTrainSchedule,
+  parseRounds,
+  runArms,
+} from "./run.js";
 import { resolveSandbox, sandboxProfile, sbplRegex, sbplString } from "./sandbox.js";
 import { STRONG_PROMPT } from "./strong-prompt.js";
 import {
@@ -58,6 +67,7 @@ import {
   heldOutLock,
   locksMatch,
   assertOfficialDemoScenarios,
+  assignRoundTrain,
   planChallengeSplits,
   planSplits,
   scenarioId,
@@ -2988,6 +2998,383 @@ test("the resume fingerprint changes when the invocation changes", () => {
     /--no-sandbox/,
   );
   assert.equal(resolveSandbox({ platform: "darwin", noSandbox: false, sandboxExec: true }).enabled, true);
+});
+
+test("round train schedules are validated and later rounds prefer fresh scenarios", () => {
+  assert.equal(parseRounds(undefined), 1);
+  assert.equal(parseRoundTrainSchedule(undefined, 1), undefined);
+  assert.throws(() => parseRounds("0"), /--rounds/);
+  assert.throws(() => parseRounds("1.5"), /--rounds/);
+  assert.throws(() => parseRoundTrainSchedule("30", 1), /--train-scenarios/);
+  assert.throws(() => parseRoundTrainSchedule(undefined, 3), /required/);
+  assert.throws(() => parseRoundTrainSchedule("30,20", 3), /3 positive integers/);
+  assert.throws(() => parseRoundTrainSchedule("30,,10", 3), /3 positive integers/);
+  assert.throws(() => parseRoundTrainSchedule("30,0,10", 3), /positive integer/);
+  assert.throws(() => parseRoundTrainSchedule("30,-2,10", 3), /positive integer/);
+  assert.deepEqual(parseRoundTrainSchedule("30, 20, 10", 3), [30, 20, 10]);
+  assert.throws(
+    () => assertRoundRequest(3, [1, 1, 1], true, ["baseline", "playbook"]),
+    /cannot be resumed/,
+  );
+  assert.throws(() => assertRoundRequest(2, [1, 1], false, ["baseline"]), /playbook arm/);
+
+  const pool = ["a_1", "a_2", "b_1", "c_1", "d_1", "e_1"];
+  const fresh = assignRoundTrain(pool, [2, 2, 1]);
+  assert.deepEqual(fresh.map((round) => round.scenarios), [
+    ["a", "b"],
+    ["c", "d"],
+    ["e"],
+  ]);
+  assert.deepEqual(fresh.map((round) => round.scenarios.length), [2, 2, 1]);
+  assert.deepEqual(fresh[0]?.taskIds, ["a_1", "a_2", "b_1"]);
+  const seen = new Set<string>();
+  for (const round of fresh) {
+    assert.equal(round.reused.length, 0);
+    for (const scenario of round.scenarios) {
+      assert.equal(seen.has(scenario), false);
+      seen.add(scenario);
+    }
+  }
+  const reused = assignRoundTrain(pool, [3, 3]);
+  assert.deepEqual(reused[0]?.scenarios, ["a", "b", "c"]);
+  assert.deepEqual(reused[1]?.scenarios, ["d", "e", "a"]);
+  assert.deepEqual(reused[1]?.reused, ["a"]);
+  assert.throws(() => assignRoundTrain(pool, [6, 1]), /seeded pool has 5/);
+  const blocked = new Set(["a", "b", "c", "d", "e"]);
+  for (const id of ["v_1", "u_1", "h_1"]) assert.equal(blocked.has(scenarioId(id)), false);
+});
+
+test("one playbook round keeps the single-cycle report", async () => {
+  const shared = {
+    seed: 1,
+    arms: ["baseline", "playbook"] as const,
+    maxSteps: 1,
+    concurrency: 1,
+    demoTokenBudget: 100,
+    reactPromptText: "baseline instructions",
+    perCallTokens: 8_000,
+    prices: TEST_PRICES,
+    runId: "round-default",
+  };
+  const plainDir = await mkdtemp(join(tmpdir(), "appworld-rounds-plain-"));
+  const explicitDir = await mkdtemp(join(tmpdir(), "appworld-rounds-one-"));
+  const plain = await runArms({
+    ...shared,
+    env: new FakeEnv(catalog()),
+    model: bulletModel(true),
+    reportDir: plainDir,
+  });
+  const explicit = await runArms({
+    ...shared,
+    env: new FakeEnv(catalog()),
+    model: bulletModel(true),
+    reportDir: explicitDir,
+    rounds: 1,
+  });
+  assert.equal(explicit.report.playbook?.state, plain.report.playbook?.state);
+  assert.equal(explicit.report.playbook?.reason, plain.report.playbook?.reason);
+  assert.equal(explicit.report.playbook?.servedBaseline, plain.report.playbook?.servedBaseline);
+  assert.equal(explicit.report.playbook?.bulletCount, plain.report.playbook?.bulletCount);
+  assert.equal(explicit.report.playbook?.servedBaseline, false);
+  assert.equal("rounds" in (plain.report.playbook ?? {}), false);
+  assert.equal("rounds" in (explicit.report.playbook ?? {}), false);
+  assert.equal(explicit.report.arms.length, plain.report.arms.length);
+  const plainEpisodes = await readEpisodes(join(plainDir, "episodes.jsonl"));
+  const explicitEpisodes = await readEpisodes(join(explicitDir, "episodes.jsonl"));
+  assert.equal(explicitEpisodes.length, plainEpisodes.length);
+  const once = estimatePlan({ seedCount: 1, arms: ["baseline", "strong", "icl", "playbook"] });
+  const named = estimatePlan({ seedCount: 1, arms: ["baseline", "strong", "icl", "playbook"], rounds: 1 });
+  assert.equal(once.episodeCount, 304);
+  assert.equal(named.episodeCount, once.episodeCount);
+  assert.equal(named.reflectorCalls, once.reflectorCalls);
+  assert.equal(named.episodes.generator, once.episodes.generator);
+  assert.equal(renderEstimate({ plan: once, prices: TEST_PRICES, maxSteps: 50, deployment: "deployment-under-test" }).includes("Playbook rounds"), false);
+});
+
+test("three playbook rounds use disjoint train scenarios and keep only accepted bullets", async () => {
+  const secret = "round-secret-value";
+  const sizes = { train: 3, validation: 6, audit: 6, heldOut: 1 };
+  const ids = [
+    ...Array.from({ length: 3 }, (_, index) => `t${index}_1`),
+    ...Array.from({ length: 6 }, (_, index) => `v${index}_1`),
+    ...Array.from({ length: 6 }, (_, index) => `a${index}_1`),
+    "h0_1",
+  ];
+  const plan = planChallengeSplits(ids, 1, sizes);
+  const validationMiss = plan.validation[plan.validation.length - 1] ?? "";
+  const auditMiss = plan.audit[plan.audit.length - 1] ?? "";
+  const directory = await mkdtemp(join(tmpdir(), "appworld-rounds-"));
+  const model = new FakeChatModel((messages) => {
+    const blob = messages.map((message) => message.content).join("\n");
+    if (blob.includes("You are the curator")) {
+      if (blob.includes("Do not repeat"))
+        return JSON.stringify({ operations: [{ type: "ADD", section: "lessons", text: "lesson-worse" }] });
+      if (blob.includes("lesson-one"))
+        return JSON.stringify({ operations: [{ type: "ADD", section: "lessons", text: "lesson-bad" }] });
+      return JSON.stringify({ operations: [{ type: "ADD", section: "lessons", text: "lesson-one" }] });
+    }
+    if (blob.includes("You are the reflector")) return "Keep the useful step.";
+    if (blob.includes("lesson-bad") || blob.includes("lesson-worse")) return "```python\nprint(1)\n```";
+    if (blob.includes("lesson-one")) {
+      if (blob.includes(validationMiss) || blob.includes(auditMiss)) return "```python\nprint(1)\n```";
+      return "```python\napis.supervisor.complete_task()\n```";
+    }
+    return `\`\`\`python\nprint("${secret}")\n\`\`\``;
+  });
+  const result = await runArms({
+    env: new FakeEnv(
+      catalog(),
+      (taskId) => ({ instruction: taskId, successOnComplete: true }),
+      undefined,
+      "test_challenge",
+      ids,
+    ),
+    model,
+    seed: 1,
+    source: "test_challenge",
+    challengeSizes: sizes,
+    arms: ["baseline", "playbook"],
+    maxSteps: 1,
+    concurrency: 1,
+    demoTokenBudget: 100,
+    reportDir: directory,
+    reactPromptText: "baseline instructions",
+    perCallTokens: 8_000,
+    prices: TEST_PRICES,
+    rounds: 3,
+    roundTrainScenarios: [1, 1, 1],
+    secrets: [secret],
+    runId: "rounds-three",
+  });
+  assert.equal(result.report.complete, true);
+  assert.equal(result.stopped, false);
+  const rounds = result.report.playbook?.rounds ?? [];
+  assert.equal(rounds.length, 3);
+  assert.deepEqual(rounds.map((round) => round.trainCount), [1, 1, 1]);
+  assert.deepEqual(rounds.map((round) => round.verdict), ["accepted", "rejected", "rejected"]);
+  assert.equal(rounds[0]?.gate, "accepted");
+  assert.notEqual(rounds[1]?.gate, "accepted");
+  assert.equal(rounds.every((round) => round.stopReason === "rounds_complete"), true);
+  const scenarios = rounds.flatMap((round) => round.scenarios);
+  assert.equal(new Set(scenarios).size, 3);
+  const assigned = assignRoundTrain(plan.optimization, [1, 1, 1]);
+  assert.deepEqual(scenarios, assigned.flatMap((round) => round.scenarios));
+  const blocked = new Set([...plan.validation, ...plan.audit, ...plan.heldOut].map((id) => scenarioId(id)));
+  for (const scenario of scenarios) assert.equal(blocked.has(scenario), false);
+  assert.equal(result.report.playbook?.bulletCount, 1);
+  assert.equal(result.report.playbook?.servedBaseline, false);
+  const decision = JSON.parse(await readFile(join(directory, "playbook-decision.json"), "utf8")) as {
+    rounds?: { verdict: string }[];
+    audit: { paired: unknown[] } | null;
+  };
+  assert.equal(decision.rounds?.length, 3);
+  assert.ok(decision.audit);
+  const heldOut = result.report.arms.find((arm) => arm.arm === "playbook");
+  assert.equal(heldOut?.tasks, 1);
+  const stored = await readFile(join(directory, "episodes.jsonl"), "utf8");
+  assert.equal(stored.includes(secret), false);
+  assert.equal(JSON.stringify(result.report).includes(secret), false);
+  const candidate = JSON.parse(await readFile(join(directory, "playbook-candidate.json"), "utf8")) as {
+    bullets: { text: string }[];
+  };
+  assert.deepEqual(candidate.bullets.map((bullet) => bullet.text), ["lesson-one"]);
+});
+
+test("the spend ledger stops a multi-round session before later rounds", async () => {
+  const sizes = { train: 3, validation: 1, audit: 1, heldOut: 1 };
+  const ids = ["t0_1", "t1_1", "t2_1", "v0_1", "a0_1", "h0_1"];
+  const directory = await mkdtemp(join(tmpdir(), "appworld-rounds-cap-"));
+  const ledger = await LiveLedger.open(
+    join(directory, "ledger.json"),
+    { totalMicroUsd: 50_000_000, invocationMicroUsd: 50_000_000, warnMicroUsd: 50_000_000 },
+    TEST_PRICES,
+  );
+  const inner = new FakeChatModel((messages) => {
+    const blob = messages.map((message) => message.content).join("\n");
+    if (blob.includes("You are the curator")) return "{\"operations\":[]}";
+    if (blob.includes("You are the reflector")) return "No change.";
+    return "```python\nprint(1)\n```";
+  });
+  const model = new BudgetedModel(inner, ledger, {
+    maxOutputTokens: 32,
+    maxTokensPerMinute: 0,
+    maxRequestsPerMinute: 0,
+    stopAtWarn: false,
+    secrets: [KEY],
+  });
+  const original = ledger.allow.bind(ledger);
+  let remaining = 4;
+  ledger.allow = (tokens, stopAtWarn) => {
+    if (remaining <= 0) {
+      ledger.stopReason = "total_cap";
+      return false;
+    }
+    const allowed = original(tokens, stopAtWarn);
+    if (allowed) remaining -= 1;
+    return allowed;
+  };
+  const result = await runArms({
+    env: new FakeEnv(catalog(), undefined, undefined, "test_challenge", ids),
+    model,
+    seed: 1,
+    source: "test_challenge",
+    challengeSizes: sizes,
+    arms: ["baseline", "playbook"],
+    maxSteps: 1,
+    concurrency: 1,
+    demoTokenBudget: 100,
+    reportDir: directory,
+    reactPromptText: "baseline instructions",
+    perCallTokens: 8_000,
+    prices: TEST_PRICES,
+    rounds: 3,
+    roundTrainScenarios: [1, 1, 1],
+    runId: "rounds-cap",
+  });
+  assert.equal(result.stopped, true);
+  assert.equal(result.report.complete, false);
+  assert.equal(result.report.stopped?.reason, "total_cap");
+  const rounds = result.report.playbook?.rounds ?? [];
+  assert.equal(rounds.length, 1);
+  assert.equal(rounds[0]?.verdict, "no_op");
+  assert.equal(rounds[0]?.trainCount, 1);
+  assert.equal(rounds[0]?.stopReason, "total_cap");
+  assert.equal(result.report.playbook?.state, "failed");
+  assert.equal(inner.calls.length, 4);
+  const stored = await readFile(join(directory, "episodes.jsonl"), "utf8");
+  assert.equal(stored.includes(KEY), false);
+});
+
+test("playbook estimate scales with rounds and the train schedule", () => {
+  const single = estimatePlan({ seedCount: 1, arms: ["baseline", "playbook"] });
+  const triple = estimatePlan({
+    seedCount: 1,
+    arms: ["baseline", "playbook"],
+    rounds: 3,
+    roundTrainTasks: [90, 60, 30],
+  });
+  assert.equal(triple.episodes.generator, 180);
+  assert.equal(triple.episodes.generator, single.episodes.generator * 6);
+  assert.equal(triple.reflectorCalls, 3);
+  assert.equal(triple.curatorCalls, 3);
+  assert.equal(triple.episodes.validationPlaybook, single.episodes.validationPlaybook * 3);
+  assert.equal(triple.episodes.validationBaseline, single.episodes.validationBaseline);
+  assert.equal(triple.episodes.auditPlaybook, single.episodes.auditPlaybook);
+  assert.equal(triple.episodes.auditBaseline, single.episodes.auditBaseline);
+  assert.equal(triple.episodes.playbookHeldOut, single.episodes.playbookHeldOut);
+  assert.equal(triple.episodeCount > single.episodeCount, true);
+  const text = renderEstimate({
+    plan: triple,
+    prices: TEST_PRICES,
+    maxSteps: 8,
+    deployment: "deployment-under-test",
+  });
+  assert.match(text, /Playbook rounds: 3/);
+  assert.match(text, /Train tasks by round: 90, 60, 30/);
+  assert.throws(() => estimatePlan({ seedCount: 1, arms: ["playbook"], rounds: 2, roundTrainTasks: [4] }), /one count per round/);
+  const root = repoRoot(import.meta.url);
+  const estimate = spawnSync(
+    process.execPath,
+    [
+      "dist/benchmarks/appworld/run.js",
+      "--estimate",
+      "--seeds",
+      "1",
+      "--source",
+      "test_challenge",
+      "--arms",
+      "baseline,playbook",
+      "--rounds",
+      "3",
+      "--round-train-scenarios",
+      "30,20,10",
+    ],
+    { cwd: root, encoding: "utf8", env: { ...process.env, ...PRICE_ENV } },
+  );
+  assert.equal(estimate.status, 0, estimate.stderr);
+  assert.match(estimate.stdout, /Playbook rounds: 3/);
+  assert.match(estimate.stdout, /Train tasks by round: 90, 60, 30/);
+  assert.match(estimate.stdout, /Reflector calls: 3/);
+  assert.match(estimate.stdout, /Curator calls: 3/);
+  assert.match(estimate.stdout, /No provider calls were made/);
+  const invalid = spawnSync(
+    process.execPath,
+    [
+      "dist/benchmarks/appworld/run.js",
+      "--estimate",
+      "--seeds",
+      "1",
+      "--arms",
+      "baseline,playbook",
+      "--rounds",
+      "3",
+      "--round-train-scenarios",
+      "30,20",
+    ],
+    { cwd: root, encoding: "utf8", env: { ...process.env, ...PRICE_ENV } },
+  );
+  assert.notEqual(invalid.status, 0);
+  assert.match(`${invalid.stdout}${invalid.stderr}`, /3 positive integers/);
+  const oneRound = spawnSync(
+    process.execPath,
+    [
+      "dist/benchmarks/appworld/run.js",
+      "--estimate",
+      "--seeds",
+      "1",
+      "--arms",
+      "playbook,baseline",
+      "--rounds",
+      "1",
+      "--round-train-scenarios",
+      "30",
+    ],
+    { cwd: root, encoding: "utf8", env: { ...process.env, ...PRICE_ENV } },
+  );
+  assert.notEqual(oneRound.status, 0);
+  assert.match(`${oneRound.stdout}${oneRound.stderr}`, /--train-scenarios/);
+  const official = spawnSync(
+    process.execPath,
+    [
+      "dist/benchmarks/appworld/run.js",
+      "--estimate",
+      "--seeds",
+      "1",
+      "--arms",
+      "baseline,playbook",
+      "--rounds",
+      "2",
+      "--round-train-scenarios",
+      "2,1",
+    ],
+    { cwd: root, encoding: "utf8", env: { ...process.env, ...PRICE_ENV } },
+  );
+  assert.notEqual(official.status, 0);
+  assert.match(`${official.stdout}${official.stderr}`, /requires --source test_challenge/);
+});
+
+test("a train schedule larger than the pool is refused before any episode", async () => {
+  const model = new FakeChatModel(() => "```python\nprint(1)\n```");
+  const directory = await mkdtemp(join(tmpdir(), "appworld-rounds-pool-"));
+  await assert.rejects(
+    () =>
+      runArms({
+        env: new FakeEnv(catalog()),
+        model,
+        seed: 1,
+        arms: ["baseline", "playbook"],
+        maxSteps: 1,
+        concurrency: 1,
+        demoTokenBudget: 100,
+        reportDir: directory,
+        reactPromptText: "baseline instructions",
+        prices: TEST_PRICES,
+        rounds: 2,
+        roundTrainScenarios: [2, 1],
+      }),
+    /seeded pool has 1/,
+  );
+  assert.equal(model.calls.length, 0);
 });
 
 async function speak(
