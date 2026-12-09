@@ -1163,6 +1163,15 @@ def _redact_summary_secrets(text: str, secrets: list[str] | tuple[str, ...]) -> 
     return redact_known_secrets(text, secrets)
 
 
+def _claim_excerpt_key(target: dict, key: object) -> object:
+    if not isinstance(key, str) or key not in target:
+        return key
+    suffix = 2
+    while f"{key}#{suffix}" in target:
+        suffix += 1
+    return f"{key}#{suffix}"
+
+
 def _redact_proposal_text(value: Any, secrets: list[str]) -> Any:
     """Remove declared spellings before canonical JSON escapes them again.
 
@@ -1177,6 +1186,7 @@ def _redact_proposal_text(value: Any, secrets: list[str]) -> Any:
         redacted = {}
         for key, item in value.items():
             next_key = redact_known_secrets(key, secrets) if isinstance(key, str) else key
+            next_key = _claim_excerpt_key(redacted, next_key)
             redacted[next_key] = _redact_proposal_text(item, secrets)
         return redacted
     return value

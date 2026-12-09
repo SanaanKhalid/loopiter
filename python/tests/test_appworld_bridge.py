@@ -862,6 +862,32 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
         self.assertNotIn(secret, result["close_warning"])
         self.assertIn("[redacted]", result["close_warning"])
 
+    def test_empty_credentials_list_still_redacts_a_remembered_password(self):
+        secret = "late-close-password-91"
+
+        class Worker:
+            def call(self, _payload):
+                return {
+                    "success": True,
+                    "pass_count": 1,
+                    "fail_count": 0,
+                    "num_tests": 1,
+                    "difficulty": 1,
+                    "credentials": [],
+                    "close_warning": f"closed {secret} tail",
+                }
+
+            def close(self):
+                return None
+
+            def remembered_credentials(self):
+                return [secret]
+
+        self.bridge.SESSIONS["empty-creds"] = Worker()
+        result = self.bridge.close_world("empty-creds")
+        self.assertNotIn(secret, result["close_warning"])
+        self.assertIn("[redacted]", result["close_warning"])
+
     def test_broken_pipe_on_close_keeps_a_password_learned_mid_episode(self):
         import threading
 
@@ -981,7 +1007,11 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
         )
         self.assertEqual(self.bridge.redact_trace(ordinary, []), ordinary)
         self.assertIn(long_key, self.bridge.redact_trace(f"key{long_key}", []))
-        for key in (long_key, proj_key):
+        short_key = "".join(["sk-", "abcd", "wxyz"])
+        self.assertIn(short_key, self.bridge.redact_trace(f"key{short_key}", []))
+        aws_then_digit = "".join(["AKIA", "ABCDEFGHIJKLMNOP", "9"])
+        self.assertNotIn(aws, self.bridge.redact_trace(aws_then_digit, []))
+        for key in (long_key, proj_key, short_key):
             for escape in ("\\n", "\\t"):
                 self.assertNotIn(key, self.bridge.redact_trace(f"note{escape}{key}", []))
 
@@ -998,6 +1028,12 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
         self.assertNotEqual(self.bridge.redact_trace(doubled, [secret]), "[redacted]")
         self.assertEqual(
             self.bridge.redact_trace(f"{secret[:4]}\r{secret[4:]}", [secret]), "[redacted]"
+        )
+        self.assertEqual(
+            self.bridge.redact_trace(f"{secret[:4]}\t{secret[4:]}", [secret]), "[redacted]"
+        )
+        self.assertNotEqual(
+            self.bridge.redact_trace(f"{secret[:4]}\t\t{secret[4:]}", [secret]), "[redacted]"
         )
 
     def test_a_dead_worker_still_delivers_flushed_close_credentials(self):

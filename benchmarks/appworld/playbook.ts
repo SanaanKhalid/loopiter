@@ -49,7 +49,6 @@ import type { EnvClient } from "./env.js";
 import { appendSystem, playbookBlock, taskCredentialValue, type ChatMessage, type TaskView } from "./messages.js";
 import {
   CapStop,
-  resetHarnessSecretOptOutWarning,
   resolveHarnessSecrets,
   type ChatModel,
   type ModelCallContext,
@@ -443,7 +442,6 @@ export async function runPlaybookGate(input: {
   /** Discard a merge that removes more than this share of the current bullets. Default 0.5. */
   maxRemovalFraction?: number;
 }): Promise<PlaybookGate> {
-  resetHarnessSecretOptOutWarning();
   const harnessSecrets = resolveHarnessSecrets(input.secrets);
   const episodeSecrets = input.secrets !== undefined ? { secrets: harnessSecrets } : {};
   const summarySecrets: string[] = [];

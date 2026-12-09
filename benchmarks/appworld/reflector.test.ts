@@ -419,7 +419,11 @@ test("shaped tokens glued to a word are redacted without a declared secret", () 
   ].join(" ");
   assert.equal(redactStoredText(ordinary, []), ordinary);
   assert.equal(redactStoredText(`key${longKey}`, []).includes(longKey), true);
-  for (const key of [longKey, projKey]) {
+  const shortKey = ["sk-", "abcd", "wxyz"].join("");
+  assert.equal(redactStoredText(`key${shortKey}`, []).includes(shortKey), true);
+  const awsThenDigit = ["AKIA", "ABCDEFGHIJKLMNOP", "9"].join("");
+  assert.equal(redactStoredText(awsThenDigit, []).includes(aws), false);
+  for (const key of [longKey, projKey, shortKey]) {
     for (const escape of ["\\n", "\\t"]) {
       assert.equal(redactStoredText(`note${escape}${key}`, []).includes(key), false);
     }
@@ -441,6 +445,8 @@ test("every single-newline split of an 84-character secret is redacted", () => {
   const doubled = `${secret.slice(0, 4)}\n\n${secret.slice(4)}`;
   assert.notEqual(redactStoredText(doubled, [secret]), "[redacted]");
   assert.equal(redactStoredText(`${secret.slice(0, 4)}\r${secret.slice(4)}`, [secret]), "[redacted]");
+  assert.equal(redactStoredText(`${secret.slice(0, 4)}\t${secret.slice(4)}`, [secret]), "[redacted]");
+  assert.notEqual(redactStoredText(`${secret.slice(0, 4)}\t\t${secret.slice(4)}`, [secret]), "[redacted]");
 });
 
 test("a doubly escaped password is removed from a stored trace and an episode row", async () => {
@@ -769,6 +775,7 @@ test("an explicit empty secret list warns and skips harness secrets", async () =
     assert.ok(warnings.some((line) => line.includes(HARNESS_SECRET_OPT_OUT_WARNING)));
 
     warnings.length = 0;
+    resetHarnessSecretOptOutWarning();
     const seen: string[] = [];
     const gateEnv = new FakeEnv(splits);
     const gateExec = gateEnv.exec.bind(gateEnv);

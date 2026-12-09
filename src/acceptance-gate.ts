@@ -1229,6 +1229,13 @@ function redactSummarySecrets(text: string, secrets: readonly string[]): string 
  * Keys and values are both visited. A spelling that is already escaped stays
  * matched, instead of gaining another escape in the excerpt.
  */
+function claimExcerptKey(target: Record<string, unknown>, key: string): string {
+  if (!Object.hasOwn(target, key)) return key;
+  let suffix = 2;
+  while (Object.hasOwn(target, `${key}#${suffix}`)) suffix += 1;
+  return `${key}#${suffix}`;
+}
+
 function redactProposalText(value: unknown, secrets: readonly string[]): unknown {
   if (typeof value === "string") return redactKnownSecrets(value, secrets);
   if (Array.isArray(value)) return value.map((item) => redactProposalText(item, secrets));
@@ -1237,7 +1244,8 @@ function redactProposalText(value: unknown, secrets: readonly string[]): unknown
     // A plain object would drop a key named __proto__. A null prototype keeps it.
     const redacted: Record<string, unknown> = Object.create(null);
     for (const key of Object.keys(source)) {
-      redacted[redactKnownSecrets(key, secrets)] = redactProposalText(source[key], secrets);
+      const next = claimExcerptKey(redacted, redactKnownSecrets(key, secrets));
+      redacted[next] = redactProposalText(source[key], secrets);
     }
     return redacted;
   }
