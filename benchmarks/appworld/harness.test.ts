@@ -46,6 +46,7 @@ import {
 import { CURATOR_SYSTEM_PROMPT, curatorUserPrompt, emptyPlaybook } from "../../src/playbook.js";
 import { bulletsFromRules, decodeBullets, encodeBullets, parseBullets, playbookPolicy, runPlaybookGate } from "./playbook.js";
 import { runEpisode, type EpisodeResult } from "./react.js";
+import { collectHarnessArtifacts } from "./artifacts.js";
 import { armReport, closeWarningSummary, readEpisodes } from "./report.js";
 import { fingerprintOf, sha256Text } from "./resume.js";
 import { bindRunCap, iclTrainIds, loadDemos, parseArms, runArms } from "./run.js";
@@ -2121,6 +2122,48 @@ test("a hung bridge is restarted and the episode is an infra error", async () =>
   await assert.rejects(() => env.split("train"), /timed out/);
   await assert.rejects(() => env.split("train"), /timed out/);
   await env.closeAll();
+});
+
+test("collecting harness artifacts leaves out raw environment logs", async () => {
+  const root = await mkdtemp(join(tmpdir(), "appworld-artifacts-"));
+  const logs = join(root, "experiments", "outputs", "loopiter-run", "tasks", "task_1", "logs");
+  await mkdir(logs, { recursive: true });
+  await writeFile(join(logs, "environment_io.md"), "raw log");
+  await writeFile(join(logs, "api_calls.jsonl"), "raw log");
+  await writeFile(join(root, "report.json"), "{}\n");
+  await writeFile(join(root, "episodes.jsonl"), "");
+  const collected = (await collectHarnessArtifacts(root)).map((path) => path.replace(/\\/g, "/"));
+  assert.equal(collected.some((path) => path.endsWith("environment_io.md")), false);
+  assert.equal(collected.some((path) => path.endsWith("api_calls.jsonl")), false);
+  assert.ok(collected.some((path) => path.endsWith("report.json")));
+  assert.ok(collected.some((path) => path.endsWith("episodes.jsonl")));
+});
+
+test("resume does not rewrite episode rows already on disk", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-old-rows-"));
+  const options = {
+    env: new FakeEnv(catalog()),
+    model: new FakeChatModel(() => "```python\napis.supervisor.complete_task()\n```"),
+    seed: 1,
+    arms: ["baseline"] as const,
+    maxSteps: 1,
+    concurrency: 1,
+    demoTokenBudget: 100,
+    reportDir: directory,
+    reactPromptText: "baseline instructions",
+    prices: TEST_PRICES,
+  };
+  await runArms(options);
+  const path = join(directory, "episodes.jsonl");
+  const marker = ["prior", "row", "marker"].join("-");
+  const lines = (await readFile(path, "utf8")).trim().split("\n");
+  const first = JSON.parse(lines[0] ?? "") as { error: string | null };
+  first.error = marker;
+  lines[0] = JSON.stringify(first);
+  const stamped = `${lines.join("\n")}\n`;
+  await writeFile(path, stamped);
+  await runArms({ ...options, env: new FakeEnv(catalog()), resume: true });
+  assert.equal(await readFile(path, "utf8"), stamped);
 });
 
 test("a second run does not append duplicate episode rows", async () => {

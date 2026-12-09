@@ -3,6 +3,7 @@
 The fixture is synthetic. This test does not import AppWorld or commit task data.
 """
 
+import base64
 import importlib.util
 import os
 import shutil
@@ -11,7 +12,9 @@ import sys
 import tempfile
 import types
 import unittest
+import warnings
 from pathlib import Path
+from urllib.parse import quote
 
 SPLITS = {
     "train": ["train_000"],
@@ -582,7 +585,173 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
 
         nested = self.bridge.task_credentials(NestedWorld())
         self.assertIn("synthetic-token-91ab", nested)
-        self.assertIn("synthetic-nested-pass-7k", nested)
+        self.assertNotIn("synthetic-nested-pass-7k", nested)
+
+    def test_walk_secrets_keeps_direct_credentials_and_skips_nested_notes(self):
+        direct = "synthetic-direct-pass-1"
+        listed = "synthetic-list-pass-2"
+        nested_note = "synthetic-nested-pass-7k"
+        sibling = "ordinary note beside the password"
+        venmo_pass = "synthetic" + "-venmo-pass-" + "22"
+        inner = "synthetic" + "-inner-pass-" + "3"
+
+        class Task:
+            supervisor = {
+                "password": direct,
+                "access_token": [listed, {"note": "not a credential"}],
+                "api_key": {
+                    "hint": sibling,
+                    "current": nested_note,
+                },
+                "account_passwords": [{"account_name": "venmo", "password": venmo_pass}],
+                "profile": {"name": "Ada Lovelace", "password": [inner]},
+            }
+            ground_truth = None
+
+        class World:
+            task = Task()
+            models = None
+
+        found = self.bridge.task_credentials(World())
+        self.assertIn(direct, found)
+        self.assertIn(listed, found)
+        self.assertIn(venmo_pass, found)
+        self.assertIn(inner, found)
+        self.assertNotIn(nested_note, found)
+        self.assertNotIn(sibling, found)
+        self.assertNotIn("not a credential", found)
+        self.assertNotIn("Ada Lovelace", found)
+        self.assertNotIn("venmo", found)
+
+    def test_each_stored_spelling_of_a_declared_credential_is_redacted(self):
+        secret = "Qw" + " " + "x/y" + "+z"
+        encoded = quote(secret, safe="!~*'()")
+        lowered = self.bridge._percent_lower(encoded)
+        form = encoded.replace("%20", "+")
+        form_lower = lowered.replace("%20", "+")
+        standard = base64.b64encode(secret.encode("utf-8")).decode("ascii")
+        standard_bare = standard.rstrip("=")
+        url = standard.replace("+", "-").replace("/", "_")
+        url_bare = url.rstrip("=")
+        split = secret[:4] + "\n" + secret[4:]
+        changed = secret.upper()
+        self.assertNotEqual(encoded, lowered)
+        self.assertNotEqual(form, encoded)
+        self.assertNotEqual(changed, secret)
+        pieces = [
+            secret,
+            encoded,
+            lowered,
+            form,
+            form_lower,
+            standard,
+            standard_bare,
+            url,
+            url_bare,
+            split,
+            changed,
+        ]
+        redacted = self.bridge.redact_trace("\n".join(["keep", *pieces, "tail"]), [secret])
+        for value in pieces:
+            self.assertNotIn(value, redacted)
+        self.assertIn("keep", redacted)
+        self.assertIn("tail", redacted)
+        self.assertEqual(self.bridge.redact_trace("ada", ["ada"]), "ada")
+        self.assertEqual(self.bridge.redact_trace("ADA", ["ada"]), "ADA")
+
+    def test_an_ordinary_declared_word_is_redacted_everywhere(self):
+        redacted = self.bridge.redact_trace("leave a note and then Note the result", ["note"])
+        self.assertNotIn("note", redacted)
+        self.assertNotIn("Note", redacted)
+        self.assertIn("leave a [redacted] and then [redacted] the result", redacted)
+
+    def test_empty_secret_list_warns_and_omitted_list_does_not(self):
+        with self.assertWarns(UserWarning) as caught:
+            opted_out = self.bridge.resolve_harness_secrets([])
+        self.assertEqual(opted_out, [])
+        self.assertIn("disables harness-secret redaction", str(caught.warning))
+        with warnings.catch_warnings(record=True) as recorded:
+            warnings.simplefilter("always")
+            resolved = self.bridge.resolve_harness_secrets(
+                None, {"OPENAI_API_KEY": "synthetic-key-value"}
+            )
+        self.assertEqual(recorded, [])
+        self.assertEqual(resolved, ["synthetic-key-value"])
+
+    def test_close_recollects_credentials_before_checks_are_stored(self):
+        early = "synthetic-early-pass-11"
+        late = "synthetic-late-pass-22"
+
+        class Task:
+            def __init__(self):
+                self.supervisor = {"password": early}
+                self.ground_truth = None
+
+        class World:
+            def __init__(self):
+                self.task = Task()
+                self.models = None
+                self.closed = False
+
+            def evaluate(self):
+                self.task.supervisor["access_token"] = late
+                tracker = Tracker()
+                tracker.passes = []
+                tracker.failures = [
+                    {
+                        "requirement": f"used {late}",
+                        "trace": f"{early} {late}",
+                        "label": late,
+                    }
+                ]
+                return tracker
+
+            def close(self):
+                self.closed = True
+                raise PermissionError(f"close {late}")
+
+        world = World()
+        self.bridge.worker_state["world"] = world
+        self.bridge.worker_state["credentials"] = [early]
+        result = self.bridge.worker_close()
+        blob = " ".join(
+            [
+                result["checks"][0]["requirement"],
+                result["checks"][0]["message"],
+                result["checks"][0].get("label", ""),
+                result["close_warning"],
+            ]
+        )
+        self.assertNotIn(early, blob)
+        self.assertNotIn(late, blob)
+        self.assertIn(early, result["credentials"])
+        self.assertIn(late, result["credentials"])
+        self.assertIn("[redacted]", blob)
+        self.assertNotIn("credentials", self.bridge.worker_state)
+
+    def test_raw_environment_logs_are_left_out_of_harness_artifacts(self):
+        with tempfile.TemporaryDirectory() as root:
+            logs = (
+                Path(root)
+                / "experiments"
+                / "outputs"
+                / "loopiter-run"
+                / "tasks"
+                / "task_1"
+                / "logs"
+            )
+            logs.mkdir(parents=True)
+            (logs / "environment_io.md").write_text("raw log", encoding="utf-8")
+            (logs / "api_calls.jsonl").write_text("raw log", encoding="utf-8")
+            (Path(root) / "report.json").write_text("{}\n", encoding="utf-8")
+            (Path(root) / "episodes.jsonl").write_text("", encoding="utf-8")
+            collected = [
+                path.replace("\\", "/") for path in self.bridge.collect_harness_artifacts(root)
+            ]
+            self.assertFalse(any(path.endswith("environment_io.md") for path in collected))
+            self.assertFalse(any(path.endswith("api_calls.jsonl") for path in collected))
+            self.assertTrue(any(path.endswith("report.json") for path in collected))
+            self.assertTrue(any(path.endswith("episodes.jsonl") for path in collected))
 
     def test_declared_credentials_use_a_minimum_length_and_encoded_spellings(self):
         self.assertEqual(self.bridge._credential_text("welcome"), "welcome")
@@ -597,6 +766,11 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
         self.assertNotIn(encoded[2], redacted)
         self.assertIn("[redacted]", redacted)
         self.assertIn("keep", redacted)
+
+    def test_credential_length_matches_code_points_and_the_shared_trim(self):
+        self.assertIsNone(self.bridge._credential_text("😀😀"))
+        self.assertEqual(self.bridge._credential_text("\ufeffabcd"), "\ufeffabcd")
+        self.assertEqual(self.bridge._credential_text("\x85abcd\x85"), "abcd")
 
     def test_release_does_not_score_the_task(self):
         world = FakeWorld()

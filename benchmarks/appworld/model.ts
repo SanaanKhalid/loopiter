@@ -646,6 +646,27 @@ export function secretValues(env: NodeJS.ProcessEnv): string[] {
   return values.filter((value): value is string => typeof value === "string" && value.length >= 4);
 }
 
+/** Printed when the caller passes `secrets: []` and turns harness-secret redaction off. */
+export const HARNESS_SECRET_OPT_OUT_WARNING =
+  "An empty secrets list disables harness-secret redaction. Declared task credentials are still redacted.";
+
+/**
+ * Omitted uses the harness secret list. An explicit list replaces that default.
+ * An empty list disables harness-secret redaction and warns. Task credentials
+ * are collected separately and are still redacted.
+ */
+export function resolveHarnessSecrets(
+  explicit: readonly string[] | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  if (explicit === undefined) return secretValues(env);
+  if (explicit.length === 0) {
+    console.warn(HARNESS_SECRET_OPT_OUT_WARNING);
+    return [];
+  }
+  return [...explicit];
+}
+
 export function paceFromEnv(env: NodeJS.ProcessEnv): {
   maxTokensPerMinute: number;
   maxRequestsPerMinute: number;

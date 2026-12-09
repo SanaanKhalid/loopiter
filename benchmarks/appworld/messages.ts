@@ -24,12 +24,37 @@ export interface TaskView {
 }
 
 /**
+ * Characters Python's str.strip() removes. The same set is in bridge.py.
+ * It includes U+0085 and U+001C–U+001F. It does not include U+FEFF.
+ */
+const CREDENTIAL_WHITESPACE = new Set<number>([
+  0x0009, 0x000a, 0x000b, 0x000c, 0x000d, 0x001c, 0x001d, 0x001e, 0x001f, 0x0020, 0x0085, 0x00a0,
+  0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200a,
+  0x2028, 0x2029, 0x202f, 0x205f, 0x3000,
+]);
+
+function stripCredential(value: string): string {
+  const points = [...value];
+  let start = 0;
+  let end = points.length;
+  const space = (point: string) => {
+    const code = point.codePointAt(0);
+    return code !== undefined && CREDENTIAL_WHITESPACE.has(code);
+  };
+  while (start < end && space(points[start]!)) start += 1;
+  while (end > start && space(points[end - 1]!)) end -= 1;
+  return points.slice(start, end).join("");
+}
+
+/**
  * A declared task credential long enough to redact.
- * Values shorter than 4 characters are left alone, matching the harness secret list.
+ * Length is Unicode code points after the shared whitespace trim.
+ * Values shorter than 4 code points are left alone, matching the harness secret list.
+ * A value that is an ordinary word is still removed everywhere it appears in a stored trace.
  */
 export function taskCredentialValue(value: string): string | null {
-  const text = value.trim();
-  return text.length >= 4 ? text : null;
+  const text = stripCredential(value);
+  return [...text].length >= 4 ? text : null;
 }
 
 export interface DemoExample {

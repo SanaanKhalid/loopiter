@@ -24,6 +24,11 @@ export interface TaskScore {
   closeWarning?: string;
   /** Present when the bridge returned per-requirement checks. */
   checks?: RequirementCheck[];
+  /**
+   * Declared credentials on the task at close. They can differ from the list
+   * returned when the task was opened. Not stored on the episode row.
+   */
+  credentials?: readonly string[];
 }
 
 export interface EnvClient {
@@ -303,6 +308,7 @@ export class PythonEnv implements EnvClient {
         scenarioId: session.scenarioId,
         ...(closeWarning ? { closeWarning } : {}),
         ...(checks ? { checks } : {}),
+        ...credentialFields(result.credentials),
       };
     } finally {
       this.sessions.delete(sessionId);
@@ -514,6 +520,11 @@ export class FakeEnv implements EnvClient {
   readonly splitCalls: string[] = [];
   readonly closeAttempts: string[] = [];
   failAllCloses = false;
+  /**
+   * Credentials returned at close. When unset, close returns the task's
+   * declared list. A test can return values that appeared during the episode.
+   */
+  credentialsAtClose: ((taskId: string) => readonly string[]) | null = null;
   private sessions = new Map<
     string,
     { taskId: string; completed: boolean; next: number }
@@ -597,6 +608,9 @@ export class FakeEnv implements EnvClient {
     if (this.failAllCloses) throw new Error("close failed");
     const task = this.tasks(session.taskId);
     const success = session.completed && task.successOnComplete;
+    const credentials = this.credentialsAtClose
+      ? this.credentialsAtClose(session.taskId)
+      : task.credentials;
     return {
       success,
       passCount: success ? 1 : 0,
@@ -607,6 +621,7 @@ export class FakeEnv implements EnvClient {
       checks: success
         ? [{ requirement: "task completed", passed: true, message: "" }]
         : [{ requirement: "task completed", passed: false, message: "agent did not finish the task" }],
+      ...credentialFields(credentials),
     };
   }
 

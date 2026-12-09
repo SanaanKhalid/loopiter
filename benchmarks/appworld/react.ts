@@ -1,5 +1,6 @@
+import { Buffer } from "node:buffer";
 import { experimentName, type ArmName } from "./constants.js";
-import type { EnvClient, RequirementCheck } from "./env.js";
+import type { EnvClient, RequirementCheck, TaskScore } from "./env.js";
 import {
   extractPython,
   observationMessage,
@@ -9,7 +10,13 @@ import {
   type TaskView,
 } from "./messages.js";
 import { redactSecrets } from "../kb-qa/live.js";
-import { AuthStop, CapStop, secretValues, type ChatModel, type ModelCallContext } from "./model.js";
+import {
+  AuthStop,
+  CapStop,
+  resolveHarnessSecrets,
+  type ChatModel,
+  type ModelCallContext,
+} from "./model.js";
 import {
   fitText,
   STORED_TRACE_FIELD_CHARS,
@@ -70,16 +77,46 @@ export async function runEpisode(input: {
   let steps = 0;
   const trace: ReflectorStep[] = [];
   const recordTrace = input.split === "train";
-  const taskSecrets = (opened.credentials ?? []).flatMap((value) => {
-    const credential = taskCredentialValue(value);
-    return credential ? [credential] : [];
-  });
-  const configured = input.secrets ?? secretValues(process.env);
-  const secrets = [...new Set([...configured, ...taskSecrets])];
+  const secretSet = new Set<string>(resolveHarnessSecrets(input.secrets));
+  const absorbCredentials = (values: readonly string[] | undefined) => {
+    for (const value of values ?? []) {
+      const credential = taskCredentialValue(value);
+      if (credential) secretSet.add(credential);
+    }
+  };
+  absorbCredentials(opened.credentials);
+  const secrets = () => [...secretSet];
+  const endSession = async (): Promise<TaskScore | undefined> => {
+    try {
+      const score = await input.env.close(opened.sessionId);
+      absorbCredentials(score.credentials);
+      return score;
+    } catch {
+      return undefined;
+    }
+  };
+  // The trace stays raw until close, when the full credential set is known.
+  // Redaction happens once, before the row is returned for persistence.
   const deliver = (episode: EpisodeResult, checks?: RequirementCheck[]): EpisodeResult => {
-    if (!recordTrace) return episode;
-    const stored = checks?.map((check) => storedCheck(check, secrets));
-    return { ...episode, trace, ...(stored ? { checks: stored } : {}) };
+    const active = secrets();
+    const error = episode.error ? clampError(redactStoredText(episode.error, active)) : null;
+    const closeWarning = episode.closeWarning ? redactStoredText(episode.closeWarning, active) : "";
+    const { closeWarning: _rawWarning, ...rest } = episode;
+    const base: EpisodeResult = {
+      ...rest,
+      error,
+      ...(closeWarning ? { closeWarning } : {}),
+    };
+    if (!recordTrace) return base;
+    const stored = checks?.map((check) => storedCheck(check, active));
+    return {
+      ...base,
+      trace: trace.map((step) => ({
+        action: storedText(step.action, active),
+        output: storedText(step.output, active),
+      })),
+      ...(stored ? { checks: stored } : {}),
+    };
   };
   const blank = (): EpisodeResult => ({
     taskId: input.taskId,
@@ -105,21 +142,21 @@ export async function runEpisode(input: {
     ...blank(),
     incomplete: true,
     stopReason: input.context?.signal?.aborted ? "interrupted" : "error",
-    error: shortError(error, secrets),
+    error: error instanceof Error ? error.message : String(error),
   });
   try {
     let messages = await input.messagesFor(opened);
     let completed = false;
     while (steps < input.maxSteps && !completed) {
       if (input.context?.signal?.aborted) {
-        await input.env.close(opened.sessionId).catch(() => undefined);
+        await endSession();
         return deliver({ ...blank(), stopReason: "interrupted" });
       }
       let reply;
       try {
         reply = await input.model.complete(messages, input.context);
       } catch (error) {
-        await input.env.close(opened.sessionId).catch(() => undefined);
+        await endSession();
         if (error instanceof CapStop)
           return deliver({ ...blank(), stopReason: "cap", capReason: error.reason });
         if (error instanceof AuthStop) throw error;
@@ -136,13 +173,14 @@ export async function runEpisode(input: {
       completed = executed.completed;
       if (recordTrace) {
         trace.push({
-          action: storedText(code.trim() ? code : reply.text, secrets),
-          output: storedText(executed.output, secrets),
+          action: code.trim() ? code : reply.text,
+          output: executed.output,
         });
       }
       messages = [...messages, { role: "user", content: observationMessage(executed.output) }];
     }
     const score = await input.env.close(opened.sessionId);
+    absorbCredentials(score.credentials);
     return deliver(
       {
         ...blank(),
@@ -154,12 +192,12 @@ export async function runEpisode(input: {
         difficulty: score.difficulty,
         incomplete: false,
         stopReason: completed ? "completed" : "step_cap",
-        ...(score.closeWarning ? { closeWarning: redactStoredText(score.closeWarning, secrets) } : {}),
+        ...(score.closeWarning ? { closeWarning: score.closeWarning } : {}),
       },
       score.checks,
     );
   } catch (error) {
-    await input.env.close(opened.sessionId).catch(() => undefined);
+    await endSession();
     if (error instanceof CapStop) return deliver({ ...blank(), stopReason: "cap", capReason: error.reason });
     if (error instanceof AuthStop) throw error;
     return deliver(infra(error));
@@ -169,19 +207,70 @@ export async function runEpisode(input: {
 /** Same shape as the failure-detail JWT rule. Values next to ordinary words are left alone. */
 const STORED_JWT = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
 
-/** Raw value plus its URL-encoded and JSON-escaped spellings. */
-function secretSpellings(secret: string): string[] {
-  if (secret.length < 4) return [];
-  const forms = [secret];
-  const encoded = encodeURIComponent(secret);
-  if (encoded !== secret) forms.push(encoded);
-  const escaped = JSON.stringify(secret).slice(1, -1);
-  if (escaped !== secret) forms.push(escaped);
-  return forms;
+const MIN_DECLARED_SECRET = 4;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
 }
 
+function percentLower(encoded: string): string {
+  return encoded.replace(/%[0-9A-F]{2}/g, (token) => token.toLowerCase());
+}
+
+function codePointLength(value: string): number {
+  return [...value].length;
+}
+
+/**
+ * Spellings of one declared secret. Values shorter than 4 code points are left alone.
+ * Includes URL encoding, lowercase percent-hex, form encoding that uses + for a
+ * space, JSON escaping, base64 (standard and URL-safe, with and without padding),
+ * and a copy split by one newline.
+ */
+export function secretSpellings(secret: string): string[] {
+  const points = [...secret];
+  if (points.length < MIN_DECLARED_SECRET) return [];
+  const forms = new Set<string>([secret]);
+  const encoded = encodeURIComponent(secret);
+  const lower = percentLower(encoded);
+  if (encoded !== secret) forms.add(encoded);
+  if (lower !== encoded) forms.add(lower);
+  if (encoded.includes("%20")) {
+    forms.add(encoded.replaceAll("%20", "+"));
+    forms.add(lower.replaceAll("%20", "+"));
+  }
+  const escaped = JSON.stringify(secret).slice(1, -1);
+  if (escaped !== secret) forms.add(escaped);
+  const standard = Buffer.from(secret, "utf8").toString("base64");
+  const url = standard.replaceAll("+", "-").replaceAll("/", "_");
+  for (const value of [standard, standard.replace(/=+$/u, ""), url, url.replace(/=+$/u, "")]) {
+    if (value.length >= MIN_DECLARED_SECRET) forms.add(value);
+  }
+  for (let index = 1; index < points.length; index += 1) {
+    const head = points.slice(0, index).join("");
+    const tail = points.slice(index).join("");
+    forms.add(`${head}\n${tail}`);
+    forms.add(`${head}\r\n${tail}`);
+  }
+  return [...forms];
+}
+
+function redactCaseInsensitive(text: string, secrets: readonly string[]): string {
+  const ordered = [...new Set(secrets.filter((secret) => codePointLength(secret) >= MIN_DECLARED_SECRET))].sort(
+    (left, right) => codePointLength(right) - codePointLength(left),
+  );
+  if (ordered.length === 0) return text;
+  return text.replace(new RegExp(ordered.map(escapeRegExp).join("|"), "giu"), "[redacted]");
+}
+
+/**
+ * A declared credential is removed everywhere it appears, including when the
+ * value is an ordinary word. That is accepted. Case-changed copies are included.
+ */
 export function redactStoredText(text: string, secrets: readonly string[]): string {
-  return redactSecrets(text, secrets.flatMap(secretSpellings)).replace(STORED_JWT, "[redacted]");
+  const eligible = secrets.filter((secret) => codePointLength(secret) >= MIN_DECLARED_SECRET);
+  const exact = redactSecrets(text, eligible.flatMap(secretSpellings));
+  return redactCaseInsensitive(exact, eligible).replace(STORED_JWT, "[redacted]");
 }
 
 function storedText(text: string, secrets: readonly string[]): string {
@@ -198,8 +287,7 @@ function storedCheck(check: RequirementCheck, secrets: readonly string[]): Refle
   };
 }
 
-function shortError(error: unknown, secrets: readonly string[]): string {
-  const text = redactStoredText(error instanceof Error ? error.message : String(error), secrets);
+function clampError(text: string): string {
   return text.length > 200 ? `${text.slice(0, 197)}...` : text;
 }
 
