@@ -953,11 +953,54 @@ test("a lone surrogate proposal digest matches JSON.stringify", () => {
   );
 });
 
+test("a rejection excerpt redacts a key that starts the next line", () => {
+  const longKey = ["sk-", "abcd", "efghijklmnop"].join("");
+  const projKey = ["sk-", "pro", "j-", "abcd", "efghijklmnop"].join("");
+  const ordinary = [
+    "risk-assessment",
+    "task-runner",
+    "desk-lamp",
+    "risk-assessmentsummary",
+    "task-scheduler-config",
+    "risk-based-approach-for-review",
+    "flask-restful-extension",
+  ].join(" ");
+  assert.equal(redactKnownSecrets(ordinary, []), ordinary);
+  assert.equal(redactKnownSecrets(`key${longKey}`, []).includes(longKey), true);
+  for (const key of [longKey, projKey]) {
+    for (const escape of ["\\n", "\\t"]) {
+      assert.equal(redactKnownSecrets(`note${escape}${key}`, []).includes(key), false);
+    }
+    const summary = rejectionSummary(`intro\n${key}`);
+    assert.equal(summary.includes(key), false);
+    assert.match(summary, /\[redacted\]/);
+  }
+});
+
+test("a rejection excerpt redacts a declared password before serialization", () => {
+  const quoted = 'p"ss\\word';
+  const once = JSON.stringify(quoted).slice(1, -1);
+  const twice = JSON.stringify(once).slice(1, -1);
+  for (const spelling of [quoted, once, twice]) {
+    const parsed = JSON.parse(
+      rejectionSummary({ meta: { note: `pw ${spelling}`, [spelling]: "kept" } }, [quoted]),
+    ) as { meta: { note: string } };
+    assert.equal(parsed.meta.note.includes(quoted), false);
+    assert.equal(parsed.meta.note.includes(once), false);
+    assert.equal(parsed.meta.note.includes(twice), false);
+    assert.match(parsed.meta.note, /\[redacted\]/);
+    assert.equal(
+      Object.keys(parsed).some((key) => key.includes(quoted) || key.includes(once) || key.includes(twice)),
+      false,
+    );
+  }
+});
+
 test("rejection summaries redact shaped tokens, case changes, and a cut marker", () => {
   const jwt = ["eyJ", "hbGciOiJIUzI1NiJ9.", "eyJ", "zdWIiOiJ1c2VyIn0.", "signaturevalue"].join("");
   const aws = ["AKIA", "ABCDEFGHIJKLMNOP"].join("");
-  const sk = "sk-baresecretvalue99";
-  const glued = rejectionSummary(`key${jwt} key${aws} key${sk}`);
+  const sk = ["sk-", "bare", "secretvalue99"].join("");
+  const glued = rejectionSummary(`key${jwt} key${aws} ${sk}`);
   assert.equal(glued.includes(jwt), false);
   assert.equal(glued.includes(aws), false);
   assert.equal(glued.includes(sk), false);
@@ -967,12 +1010,6 @@ test("rejection summaries redact shaped tokens, case changes, and a cut marker",
   ]);
   assert.equal(changed.toLowerCase().includes(secret.toLowerCase()), false);
   assert.equal(changed.includes(Buffer.from(secret).toString("base64")), false);
-  const quoted = 'p"ss\\word';
-  const once = JSON.stringify(quoted).slice(1, -1);
-  const twice = JSON.stringify(once).slice(1, -1);
-  const nested = rejectionSummary(twice, [quoted]);
-  assert.equal(nested.includes(twice), false);
-  assert.equal(nested.includes(quoted), false);
   assert.equal(trimPartialRedactionMarker("Bearer [re"), "Bearer ");
   assert.equal(trimPartialRedactionMarker("done [redacted]"), "done [redacted]");
   const summary = rejectionSummary(`${"a".repeat(230)}Bearer [redacted]TAIL`);
