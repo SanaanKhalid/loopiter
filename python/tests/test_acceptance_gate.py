@@ -802,7 +802,7 @@ class AcceptanceGateTest(unittest.TestCase):
         jwt = "".join(["eyJ", "hbGciOiJIUzI1NiJ9.", "eyJ", "zdWIiOiJ1c2VyIn0.", "signaturevalue"])
         aws = "".join(["AKIA", "ABCDEFGHIJKLMNOP"])
         sk = "sk-baresecretvalue99"
-        glued = rejection_summary(f"key{jwt} key{aws} key{sk}")
+        glued = rejection_summary(f"key{jwt} key{aws} {sk}")
         self.assertNotIn(jwt, glued)
         self.assertNotIn(aws, glued)
         self.assertNotIn(sk, glued)

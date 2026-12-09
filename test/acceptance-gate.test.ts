@@ -957,7 +957,7 @@ test("rejection summaries redact shaped tokens, case changes, and a cut marker",
   const jwt = ["eyJ", "hbGciOiJIUzI1NiJ9.", "eyJ", "zdWIiOiJ1c2VyIn0.", "signaturevalue"].join("");
   const aws = ["AKIA", "ABCDEFGHIJKLMNOP"].join("");
   const sk = "sk-baresecretvalue99";
-  const glued = rejectionSummary(`key${jwt} key${aws} key${sk}`);
+  const glued = rejectionSummary(`key${jwt} key${aws} ${sk}`);
   assert.equal(glued.includes(jwt), false);
   assert.equal(glued.includes(aws), false);
   assert.equal(glued.includes(sk), false);

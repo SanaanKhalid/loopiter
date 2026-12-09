@@ -402,14 +402,13 @@ test("shaped tokens glued to a word are redacted without a declared secret", () 
   const jwt = ["eyJ", "hbGciOiJIUzI1NiJ9.", "eyJ", "zdWIiOiJ1c2VyIn0.", "signaturevalue"].join("");
   const aws = ["AKIA", "ABCDEFGHIJKLMNOP"].join("");
   const sk = "sk-baresecretvalue99";
-  const text = redactStoredText(`key${jwt} key${aws} key${sk}`, []);
+  const text = redactStoredText(`key${jwt} key${aws} ${sk}`, []);
   assert.equal(text.includes(jwt), false);
   assert.equal(text.includes(aws), false);
   assert.equal(text.includes(sk), false);
-  assert.equal(
-    redactStoredText("risk-assessment task-runner desk-lamp", []),
-    "risk-assessment task-runner desk-lamp",
-  );
+  const ordinary = "risk-assessment task-runner desk-lamp risk-assessmentsummary";
+  assert.equal(redactStoredText(ordinary, []), ordinary);
+  assert.equal(redactStoredText(`key${sk}`, []).includes(sk), true);
 });
 
 test("every single-newline split of an 84-character secret is redacted", () => {

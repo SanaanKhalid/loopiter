@@ -68,12 +68,12 @@ function redactCaseInsensitive(text: string, secrets: readonly string[]): string
   return redacted + text.slice(cursor);
 }
 
-/** JWT, AWS access key, and sk- shapes. The leading word boundary is not required. */
+/** JWT, AWS access key, and sk- shapes. A letter immediately before sk- is left alone. */
 export function redactShapedSecrets(text: string): string {
   return text
     .replace(/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[redacted]")
     .replace(/(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[redacted]")
-    .replace(/(?<![A-Za-z])sk-[A-Za-z0-9._~+/-]{8,}|sk-[A-Za-z0-9._~+/-]{16,}/g, "[redacted]");
+    .replace(/(?<![A-Za-z])sk-[A-Za-z0-9._~+/-]{8,}/g, "[redacted]");
 }
 
 /**

@@ -17,7 +17,7 @@ _MIN_DECLARED_SECRET = 4
 _SHAPED = (
     re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
     re.compile(r"(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-    re.compile(r"(?<![A-Za-z])sk-[A-Za-z0-9._~+/-]{8,}|sk-[A-Za-z0-9._~+/-]{16,}"),
+    re.compile(r"(?<![A-Za-z])sk-[A-Za-z0-9._~+/-]{8,}"),
 )
 _MARKERS = ("[redacted]", "[REDACTED]")
 

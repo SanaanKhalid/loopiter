@@ -8,6 +8,7 @@
 
 ### Minor
 
+- An `sk-` key is redacted only when a letter does not immediately precede it. A long ordinary hyphenated word is left unchanged. An `sk-` key glued to a letter can remain.
 - In headroom mode, a candidate with fewer decisive items than the requirement is rejected when it is a net loss or when the bootstrap upper bound is below `minimumEffect`. An upper bound that only ties `minimumEffect` stays insufficient unless that short count is a net loss. The rejection is written to the ledger, so that proposal is not submitted again.
 - Python proposal digests escape a lone surrogate as `\udXXX`, matching Node. An integral float (`1.0` in Python, `1` in Node) and object keys outside the basic multilingual plane can still hash differently.
 - Stored text and rejection summaries redact JWT, `sk-`, and AWS key shapes even when a word character is glued to the front. A length cut does not leave a partial `[redacted]` marker. A declared credential split by one newline is covered at every split position. Node folds dotless i (U+0131) the same way Python does. Rejection summaries include case-changed and base64 spellings. With no known secrets, pattern redaction still applies. Only a known secret outside those patterns can remain. Ledgers and stored rows written before this are not rewritten.

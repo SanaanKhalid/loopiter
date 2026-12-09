@@ -962,14 +962,13 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
         jwt = "".join(["eyJ", "hbGciOiJIUzI1NiJ9.", "eyJ", "zdWIiOiJ1c2VyIn0.", "signaturevalue"])
         aws = "".join(["AKIA", "ABCDEFGHIJKLMNOP"])
         sk = "sk-baresecretvalue99"
-        text = self.bridge.redact_trace(f"key{jwt} key{aws} key{sk}", [])
+        text = self.bridge.redact_trace(f"key{jwt} key{aws} {sk}", [])
         self.assertNotIn(jwt, text)
         self.assertNotIn(aws, text)
         self.assertNotIn(sk, text)
-        self.assertEqual(
-            self.bridge.redact_trace("risk-assessment task-runner desk-lamp", []),
-            "risk-assessment task-runner desk-lamp",
-        )
+        ordinary = "risk-assessment task-runner desk-lamp risk-assessmentsummary"
+        self.assertEqual(self.bridge.redact_trace(ordinary, []), ordinary)
+        self.assertIn(sk, self.bridge.redact_trace(f"key{sk}", []))
 
     def test_every_single_newline_split_of_an_84_character_secret_is_redacted(self):
         alphabet = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
