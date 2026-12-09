@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { repoRoot } from "../public/paths.js";
 import { LiveGateError, LiveLedger, liveCostMicroUsd, redactSecrets, type LivePrices } from "../kb-qa/live.js";
@@ -17,7 +18,9 @@ import {
   CHALLENGE_TASKS_PER_SCENARIO,
   DEFAULT_CHALLENGE_SCENARIOS,
   DEFAULT_SEED,
+  DEV_COUNT,
   DROPPED_ATTEMPT_OUTPUT_TOKENS,
+  TRAIN_COUNT,
   assertExperimentNamesStable,
   experimentName,
   assertImplementedArm,
@@ -26,16 +29,18 @@ import {
   type ArmName,
   type TaskSource,
 } from "./constants.js";
+import { runCrossFit } from "./cross-fit.js";
 import { PythonEnv, type EnvClient } from "./env.js";
 import { estimatePlan, renderEstimate } from "./estimate.js";
 import {
   appendSystem,
   demoBlock,
   packDemos,
-  playbookBlock,
+  placePlaybook,
   plainMessages,
   type ChatMessage,
   type DemoExample,
+  type PlaybookPlacement,
   type TaskView,
 } from "./messages.js";
 import {
@@ -64,6 +69,7 @@ import {
   type PlaybookGate,
 } from "./playbook.js";
 import {
+  appendEpisode,
   armReport,
   closeWarningSummary,
   heldOutComparisons,
@@ -92,8 +98,11 @@ import {
   challengeScenarioSizes,
   ensureHeldOutLock,
   planChallengeSplits,
+  planOfficialSelection,
   planSplits,
+  seededSample,
   type ChallengeScenarioSizes,
+  type OfficialSelection,
   type PilotSplits,
 } from "./splits.js";
 
@@ -142,6 +151,12 @@ export interface RunOptions {
   secrets?: readonly string[];
   /** Stable hash of the invocation. A resume with a different hash is refused. */
   configFingerprint?: string;
+  /** Reflector and curator model. Omitted uses the agent model. */
+  playbookModel?: ChatModel;
+  playbookPlacement?: PlaybookPlacement;
+  stepRatio?: number;
+  maxAdds?: number;
+  officialSelection?: OfficialSelection;
 }
 
 export interface RunResult {
@@ -177,7 +192,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
   const runId = options.runId ?? randomBytes(8).toString("hex");
   assertExperimentNamesStable(runId, options.arms);
   const source = options.source ?? "official";
-  const loaded = await loadPlan(options.env, source, options.seed, options.challengeSizes);
+  const loaded = await loadPlan(options.env, source, options.seed, options.challengeSizes, options.officialSelection);
   const plan = loaded.plan;
   const officialTrain = loaded.officialTrain;
   // Reject a schedule the train pool cannot hold before any arm is scored.
@@ -411,7 +426,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
               curator: "",
               seed: savedGate.incumbent === "strong" ? "strong" : null,
               initialBullets: [],
-              merge: { applied: 0, removed: 0, rejected: false, rejectReason: null, ignored: [] },
+              merge: { applied: 0, removed: 0, rejected: false, rejectReason: null, ignored: [], dropped: [] },
             },
             decision: {
               state: savedGate.state,
@@ -450,6 +465,10 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
                 ...(options.signal ? { signal: options.signal } : {}),
                 runId,
                 ...(options.secrets !== undefined ? { secrets: options.secrets } : {}),
+                ...(options.playbookModel ? { playbookModel: options.playbookModel } : {}),
+                ...(options.playbookPlacement ? { placement: options.playbookPlacement } : {}),
+                ...(options.stepRatio === undefined ? {} : { stepRatio: options.stepRatio }),
+                ...(options.maxAdds === undefined ? {} : { maxAdds: options.maxAdds }),
                 onEpisode: async (episode) => {
                   addSpend(spend, episode, options.prices);
                   await queueEpisode(jsonlPath, episode);
@@ -478,6 +497,10 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
           ...(options.signal ? { signal: options.signal } : {}),
           runId,
           ...(options.secrets !== undefined ? { secrets: options.secrets } : {}),
+          ...(options.playbookModel ? { playbookModel: options.playbookModel } : {}),
+          ...(options.playbookPlacement ? { placement: options.playbookPlacement } : {}),
+          ...(options.stepRatio === undefined ? {} : { stepRatio: options.stepRatio }),
+          ...(options.maxAdds === undefined ? {} : { maxAdds: options.maxAdds }),
           onEpisode: async (episode) => {
             addSpend(spend, episode, options.prices);
             await queueEpisode(jsonlPath, episode);
@@ -562,18 +585,17 @@ async function messagesForArm(
   demos: readonly DemoExample[],
   bullets: readonly string[],
 ): Promise<(task: TaskView & { sessionId: string }) => Promise<ChatMessage[]>> {
-  const extra =
-    arm === "icl" ? demoBlock(demos) : arm === "playbook" ? playbookBlock(bullets) : "";
-  if (arm === "strong") return async (task) => plainMessages(STRONG_PROMPT, task, extra);
+  const placement = options.playbookPlacement ?? "system";
+  const extra = arm === "icl" ? demoBlock(demos) : "";
+  const withPlaybook = async (messages: ChatMessage[] | Promise<ChatMessage[]>) =>
+    arm === "playbook" ? placePlaybook(await messages, bullets, placement) : appendSystem(await messages, extra);
+  if (arm === "strong") return async (task) => withPlaybook(plainMessages(STRONG_PROMPT, task));
   if (options.reactPromptPath) {
     const promptPath = options.reactPromptPath;
-    return async (task) => {
-      const rendered = await options.env.render(task.sessionId, promptPath);
-      return appendSystem(rendered, extra);
-    };
+    return async (task) => withPlaybook(options.env.render(task.sessionId, promptPath));
   }
   const text = options.reactPromptText ?? STRONG_PROMPT;
-  return async (task) => plainMessages(text, task, extra);
+  return async (task) => withPlaybook(plainMessages(text, task));
 }
 
 /** In-context demos always come from the official train split. */
@@ -586,6 +608,7 @@ async function loadPlan(
   source: TaskSource,
   seed: number,
   sizes: ChallengeScenarioSizes | undefined,
+  selection?: OfficialSelection,
 ): Promise<{ plan: PilotSplits; officialTrain: readonly string[] }> {
   if (source === "test_challenge") {
     const ids = await env.split("test_challenge");
@@ -599,7 +622,11 @@ async function loadPlan(
     dev: await env.split("dev"),
     test_normal: await env.split("test_normal"),
   } satisfies Record<AllowedSplit, string[]>;
-  return { plan: planSplits(splits, seed), officialTrain: splits.train };
+  const plan =
+    selection && (selection.train !== undefined || selection.dev !== undefined)
+      ? planOfficialSelection(splits, seed, selection)
+      : planSplits(splits, seed);
+  return { plan, officialTrain: splits.train };
 }
 
 export async function loadDemos(
@@ -823,6 +850,7 @@ function positiveInt(raw: string, name: string, max?: number): number {
 export async function main(argv = process.argv, env = process.env): Promise<number> {
   const secrets = secretValues(env);
   let azure: AzureChatModel | undefined;
+  let playbookAzure: AzureChatModel | undefined;
   try {
     if (argv.includes("--help")) {
       process.stdout.write(
@@ -841,6 +869,12 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
           "",
         ].join("\n"),
       );
+      return 0;
+    }
+    if (argv.includes("--bundle-reports")) {
+      const bundleDir = option(argv, "--report-dir");
+      if (!bundleDir) throw new Error("--report-dir is required.");
+      process.stdout.write(`${bundleReportDir(bundleDir, option(argv, "--bundle-path"))}\n`);
       return 0;
     }
     const arms = parseArms(option(argv, "--arms"));
@@ -863,8 +897,19 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
     };
     if (source === "official" && Object.values(scenarioFlags).some((value) => value !== undefined))
       throw new Error("Scenario sizes are only used with --source test_challenge.");
+    const officialSelection = parseOfficialSelection(option(argv, "--train"), option(argv, "--dev"), source);
+    const crossFit = argv.includes("--cross-fit");
+    const baselineRepeats = parseOptionalRepeats(option(argv, "--baseline-repeats"), "--baseline-repeats");
+    const systemRepeats = parseOptionalRepeats(option(argv, "--system-repeats"), "--system-repeats");
+    const userRepeats = parseOptionalRepeats(option(argv, "--user-repeats"), "--user-repeats");
+    const playbookPlacement = parsePlacement(option(argv, "--playbook-placement"));
+    const stepRatio = parseStepRatio(option(argv, "--step-ratio"));
+    const maxAdds = option(argv, "--max-adds");
+    if ((baselineRepeats !== undefined || systemRepeats !== undefined || userRepeats !== undefined) && !crossFit)
+      throw new Error("Repeat flags are only used with --cross-fit.");
     const challengeSizes = source === "test_challenge" ? challengeScenarioSizes(scenarioFlags) : undefined;
     const rounds = parseRounds(option(argv, "--rounds"));
+    if (crossFit && rounds > 1) throw new Error("--cross-fit does not use --rounds.");
     const roundTrainScenarios = parseRoundTrainSchedule(option(argv, "--round-train-scenarios"), rounds);
     assertRoundRequest(rounds, roundTrainScenarios, argv.includes("--resume"), arms);
     if (roundTrainScenarios && challengeSizes) {
@@ -874,6 +919,34 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
             `--round-train-scenarios entry ${count} is larger than the train pool of ${challengeSizes.train}.`,
           );
       }
+    }
+    if (argv.includes("--estimate") && crossFit) {
+      const train =
+        officialSelection?.train === "all" || officialSelection?.train === undefined
+          ? TRAIN_COUNT
+          : officialSelection.train;
+      const dev =
+        officialSelection?.dev === "all" || officialSelection?.dev === undefined
+          ? DEV_COUNT
+          : officialSelection.dev;
+      const tasks = train + dev;
+      const baselineN = baselineRepeats ?? 2;
+      const systemN = systemRepeats ?? 2;
+      const userN = userRepeats ?? 0;
+      process.stdout.write(
+        [
+          "AppWorld cross-fit estimate",
+          `Tasks: ${tasks}`,
+          `Baseline episodes: ${tasks * baselineN}`,
+          `System placement episodes: ${tasks * systemN}`,
+          `User placement episodes: ${tasks * userN}`,
+          "Reflector calls: 2",
+          "Curator calls: 2",
+          "No provider calls were made.",
+          "",
+        ].join("\n"),
+      );
+      return 0;
     }
     if (argv.includes("--estimate") && rounds > 1 && source !== "test_challenge")
       throw new Error(
@@ -957,6 +1030,18 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
       timeoutMs: positiveInt(option(argv, "--request-timeout-seconds") ?? "120", "--request-timeout-seconds") * 1000,
       ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
     });
+    const playbookDeployment = option(argv, "--playbook-model");
+    if (playbookDeployment) {
+      playbookAzure = new AzureChatModel({
+        endpoint,
+        apiKey,
+        deployment: playbookDeployment,
+        apiVersion: env.AZURE_OPENAI_API_VERSION?.trim() || AZURE_API_VERSION,
+        maxOutputTokens: maxOutput,
+        timeoutMs: positiveInt(option(argv, "--request-timeout-seconds") ?? "120", "--request-timeout-seconds") * 1000,
+        ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+      });
+    }
     const model = new BudgetedModel(azure, ledger, {
       maxOutputTokens: maxOutput,
       droppedOutputTokens,
@@ -965,6 +1050,15 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
       stopAtWarn: argv.includes("--stop-at-warn"),
       secrets: [apiKey, ...secrets],
     });
+    const budgetOptions = {
+      maxOutputTokens: maxOutput,
+      droppedOutputTokens,
+      maxTokensPerMinute: pace.maxTokensPerMinute,
+      maxRequestsPerMinute: pace.maxRequestsPerMinute,
+      stopAtWarn: argv.includes("--stop-at-warn"),
+      secrets: [apiKey, ...secrets],
+    };
+    const playbookModel = playbookAzure ? new BudgetedModel(playbookAzure, ledger, budgetOptions) : model;
     const bridgeTimeoutMs =
       positiveInt(
         option(argv, "--bridge-timeout-seconds") ?? String(DEFAULT_BRIDGE_TIMEOUT_MS / 1000),
@@ -1034,9 +1128,39 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
         });
         return capped ? 1 : 0;
       }
+      if (crossFit) {
+        await bindRunCap(ledger, reportDir, `cross-fit\n${seed}\n${hardCap}\n${warn}`, false);
+        const baselineMessages = (task: { sessionId: string }) => world.render(task.sessionId, prompt);
+        const jsonlPath = join(reportDir, "episodes.jsonl");
+        const cross = await runCrossFit({
+          env: world,
+          model,
+          playbookModel,
+          taskIds: await crossFitPool(world, seed, officialSelection),
+          seed,
+          maxSteps,
+          concurrency: positiveInt(option(argv, "--concurrency") ?? String(DEFAULT_CONCURRENCY), "--concurrency", 8),
+          ...(baselineRepeats === undefined ? {} : { baselineRepeats }),
+          ...(systemRepeats === undefined ? {} : { systemRepeats }),
+          ...(userRepeats === undefined ? {} : { userRepeats }),
+          baselineMessages,
+          reportDir,
+          runId,
+          signal: abort.signal,
+          secrets: [apiKey, ...secrets],
+          ...(stepRatio === undefined ? {} : { stepRatio }),
+          ...(maxAdds === undefined ? {} : { maxAdds: positiveInt(maxAdds, "--max-adds") }),
+          onEpisode: async (episode) => {
+            await appendEpisode(jsonlPath, episode);
+          },
+        });
+        process.stdout.write(`${cross.complete ? "complete" : "incomplete"} ${join(reportDir, "report.json")}\n`);
+        return cross.complete ? 0 : 1;
+      }
       const result = await runArms({
         env: world,
         model,
+        playbookModel,
         source,
         ...(challengeSizes ? { challengeSizes } : {}),
         seed,
@@ -1064,6 +1188,10 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
         sandbox: sandbox.enabled,
         ...(playbookSeed ? { playbookSeed } : {}),
         ...(rounds > 1 && roundTrainScenarios ? { rounds, roundTrainScenarios } : {}),
+        ...(officialSelection ? { officialSelection } : {}),
+        ...(playbookPlacement ? { playbookPlacement } : {}),
+        ...(stepRatio === undefined ? {} : { stepRatio }),
+        ...(maxAdds === undefined ? {} : { maxAdds: positiveInt(maxAdds, "--max-adds") }),
         secrets: [apiKey, ...secrets],
         onProgress: (line) => process.stderr.write(`${redactSecrets(line, [apiKey])}\n`),
       });
@@ -1080,6 +1208,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
     process.stderr.write(`${redactSecrets(errorText(error), secrets)}\n`);
     return error instanceof CapStop ? 1 : 2;
   } finally {
+    await playbookAzure?.close();
     await azure?.close();
   }
 }
@@ -1171,6 +1300,67 @@ export function resolveReactPrompt(root: string, explicit: string | undefined): 
   throw new Error(
     "ReAct prompt file was not found under the AppWorld root. Pass --react-prompt.",
   );
+}
+
+export function parseOfficialSelection(
+  train: string | undefined,
+  dev: string | undefined,
+  source: TaskSource,
+): OfficialSelection | undefined {
+  if (train === undefined && dev === undefined) return undefined;
+  if (source !== "official") throw new Error("--train and --dev are only used with --source official.");
+  return {
+    ...(train === undefined ? {} : { train: parseSplitSelection(train, "--train") }),
+    ...(dev === undefined ? {} : { dev: parseSplitSelection(dev, "--dev") }),
+  };
+}
+
+function parseSplitSelection(raw: string, name: string): number | "all" {
+  if (raw.trim() === "all") return "all";
+  return positiveInt(raw, name);
+}
+
+function parseOptionalRepeats(raw: string | undefined, name: string): number | undefined {
+  if (raw === undefined) return undefined;
+  if (!/^\d+$/.test(raw.trim())) throw new Error(`${name} must be a non-negative integer.`);
+  return Number(raw.trim());
+}
+
+export function parsePlacement(raw: string | undefined): PlaybookPlacement | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === "system" || raw === "user") return raw;
+  throw new Error("--playbook-placement must be system or user.");
+}
+
+export function parseStepRatio(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0 || value > 1)
+    throw new Error("--step-ratio must be a number greater than 0 and at most 1.");
+  return value;
+}
+
+async function crossFitPool(
+  env: EnvClient,
+  seed: number,
+  selection: OfficialSelection | undefined,
+): Promise<string[]> {
+  const train = await env.split("train");
+  const dev = await env.split("dev");
+  const trainCount = selection?.train === undefined || selection.train === "all" ? train.length : selection.train;
+  const devCount = selection?.dev === undefined || selection.dev === "all" ? dev.length : selection.dev;
+  return [...seededSample(train, trainCount, seed), ...seededSample(dev, devCount, seed)];
+}
+
+/** Bundle a report directory so episodes and the report can be copied off a machine. */
+export function bundleReportDir(reportDir: string, archivePath?: string): string {
+  const resolved = realpathSync(reportDir);
+  const archive = archivePath ?? `${resolved}.tar.gz`;
+  const result = spawnSync("tar", ["-czf", archive, "-C", dirname(resolved), basename(resolved)], {
+    stdio: "inherit",
+  });
+  if (result.status !== 0) throw new Error("Could not bundle the report directory.");
+  return archive;
 }
 
 const invoked =

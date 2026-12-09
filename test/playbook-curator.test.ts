@@ -4,13 +4,17 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   CURATOR_SYSTEM_PROMPT,
+  DEFAULT_MAX_ADDS,
   applyCuratorText,
   bulletTexts,
   codePointLength,
   curatorUserPrompt,
   fitPlaybook,
+  isAnswerGating,
+  lintPlaybookBullet,
   loadPlaybook,
   mergePlaybook,
+  prunePlaybook,
   recordBulletFeedback,
   serializePlaybook,
   type LoadPlaybookOptions,
@@ -132,7 +136,7 @@ function run(spec: FixtureCase): void {
       section: "lessons",
       text: `Lesson ${index}`,
     }));
-    const merged = mergePlaybook(playbook, operations, limits(spec));
+    const merged = mergePlaybook(playbook, operations, { ...limits(spec), maxAdds: 256 });
     assert.equal(merged.applied, 128);
     assert.equal(merged.playbook.bullets.length, 128);
     assert.deepEqual(merged.ignored, [{ index: 128, reason: "too_many" }]);
@@ -237,6 +241,85 @@ test("curator prompt matches the shared fixture", () => {
     curatorUserPrompt(fixture.prompt.playbook, fixture.prompt.lessons),
     fixture.prompt.user,
   );
+});
+
+test("the curator lint drops task ids, evaluator wording, literals, and answer gating", () => {
+  const playbook = loadPlaybook([]);
+  const operations = [
+    { type: "ADD", section: "lists", text: "Page through list endpoints until a page comes back empty." },
+    { type: "ADD", section: "notes", text: "Task face123 should be retried." },
+    { type: "ADD", section: "notes", text: "Remember deadbee_2 when the call fails." },
+    { type: "ADD", section: "deadbee_2", text: "Read the docs before calling." },
+    { type: "ADD", section: "checks", text: "Compare the result with the ground truth." },
+    { type: "ADD", section: "checks", text: "private_data is not visible at runtime." },
+    { type: "ADD", section: "checks", text: "Match the expected answer before finishing." },
+    { type: "ADD", section: "money", text: "The balance was $42.50." },
+    { type: "ADD", section: "quality", text: "Add unit tests for the helper." },
+    {
+      type: "ADD",
+      section: "finish",
+      text: "Only pass an answer to complete_task when the task expects one.",
+    },
+    { type: "ADD", section: "finish", text: "Call complete_task after the requested change is done." },
+  ];
+  const merged = mergePlaybook(playbook, operations);
+  assert.deepEqual(bulletTexts(merged.playbook.bullets), [
+    "Page through list endpoints until a page comes back empty.",
+    "Call complete_task after the requested change is done.",
+  ]);
+  assert.deepEqual(
+    merged.dropped.map((bullet) => bullet.reason),
+    [
+      "task_id",
+      "task_id",
+      "task_section",
+      "evaluator_wording",
+      "evaluator_wording",
+      "evaluator_wording",
+      "trace_literal",
+      "not_actionable",
+      "answer_gating",
+    ],
+  );
+  assert.equal(isAnswerGating("Finish with complete_task."), false);
+  assert.equal(lintPlaybookBullet("lists", "Write tests for this app."), "not_actionable");
+});
+
+test("adds per update default to 8", () => {
+  const operations = Array.from({ length: 10 }, (_, index) => ({
+    type: "ADD",
+    section: "lists",
+    text: `Keep list page ${index} moving until it is empty.`,
+  }));
+  const merged = mergePlaybook(loadPlaybook([]), operations);
+  assert.equal(DEFAULT_MAX_ADDS, 8);
+  assert.equal(merged.applied, 8);
+  assert.equal(merged.ignored.filter((item) => item.reason === "add_cap").length, 2);
+});
+
+test("harmful bullets are pruned when they exceed helpful", () => {
+  const playbook = loadPlaybook([
+    {
+      id: "b-00001",
+      section: "lists",
+      text: "Page through list endpoints.",
+      helpful: 1,
+      harmful: 3,
+      seeded: false,
+    },
+    {
+      id: "b-00002",
+      section: "auth",
+      text: "Read credentials from the supervisor app.",
+      helpful: 2,
+      harmful: 2,
+      seeded: false,
+    },
+  ]);
+  const pruned = prunePlaybook(playbook);
+  assert.deepEqual(bulletTexts(pruned.playbook.bullets), ["Read credentials from the supervisor app."]);
+  assert.equal(pruned.pruned.length, 1);
+  assert.equal(prunePlaybook(playbook, { margin: 3 }).playbook.bullets.length, 2);
 });
 
 for (const spec of fixture.cases) {

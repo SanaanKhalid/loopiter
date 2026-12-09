@@ -1,7 +1,7 @@
 """Several playbook rounds in one call.
 
 The caller supplies each round. This module does not call a model.
-Helpful and harmful counters on bullets are left unchanged.
+Helpful and harmful counters change only when a round returns bullet marks.
 """
 
 from __future__ import annotations
@@ -26,7 +26,13 @@ from .declared_secrets import (
     rejection_secret_list,
     trim_partial_redaction_marker,
 )
-from .playbook import apply_curator_text, load_playbook, serialize_playbook
+from .playbook import (
+    apply_curator_text,
+    load_playbook,
+    prune_playbook,
+    record_bullet_feedback,
+    serialize_playbook,
+)
 
 # Code points of trace text kept for the next round and for the round record.
 TRACE_TEXT_LIMIT = 8_000
@@ -119,10 +125,36 @@ def _paired(incumbent: dict[str, float], candidate: dict[str, float]) -> list[di
 
 def _is_no_op(before: dict[str, Any], merge: dict[str, Any]) -> bool:
     return bool(
-        merge["rejected"]
-        or merge["applied"] == 0
-        or serialize_playbook(merge["playbook"]) == serialize_playbook(before)
+        merge["rejected"] or serialize_playbook(merge["playbook"]) == serialize_playbook(before)
     )
+
+
+def _prepare_playbook(playbook: dict[str, Any], output: dict[str, Any]) -> dict[str, Any]:
+    if "bullet_marks" in output and type(output["bullet_marks"]) is not list:
+        v.fail("invalid_input", "bullet marks must be a list.")
+    if "prune_margin" in output and type(output["prune_margin"]) is not int:
+        v.fail("invalid_input", "prune margin must be an integer.")
+    if "force_reject" in output and type(output["force_reject"]) is not str:
+        v.fail("invalid_input", "force_reject must be a string.")
+    current = playbook
+    marks = output.get("bullet_marks")
+    if isinstance(marks, list) and marks:
+        current = record_bullet_feedback(current, marks)["playbook"]
+    if "prune_margin" in output or (isinstance(marks, list) and marks):
+        current = prune_playbook(current, output.get("prune_margin"))["playbook"]
+    return current
+
+
+def _broken_task_ids(items: list[dict[str, Any]], direction: str) -> list[str]:
+    worse = []
+    for item in items:
+        candidate = item["candidate"]
+        incumbent = item["incumbent"]
+        if direction == "maximize" and candidate < incumbent:
+            worse.append(item["id"])
+        elif direction == "minimize" and candidate > incumbent:
+            worse.append(item["id"])
+    return worse
 
 
 def _no_op_reason(merge: dict[str, Any]) -> str:
@@ -180,6 +212,8 @@ async def improve_playbook(
     task_credentials: Callable[[], list] | None = None,
     rejection_summary: bool = False,
     traces: str = "",
+    max_adds: int | None = None,
+    adds_only: bool = False,
 ) -> dict[str, Any]:
     """Run ``rounds`` playbook proposals. The default is one round."""
     if not callable(on_round):
@@ -198,6 +232,8 @@ async def improve_playbook(
         v.obj(gate, "gate")
     if type(rejection_summary) is not bool:
         v.fail("invalid_input", "rejection_summary must be boolean.")
+    if type(adds_only) is not bool:
+        v.fail("invalid_input", "adds_only must be a boolean.")
     if task_credentials is not None and not callable(task_credentials):
         v.fail("invalid_input", "task_credentials must be a function.")
     if secrets is None:
@@ -262,7 +298,13 @@ async def improve_playbook(
         spent += charged
         known = append_secrets(known, _round_credentials(output))
         produced = _redact(output["traces"], known)
-        merged = apply_curator_text(current, output["curator_text"])
+        prepared = _prepare_playbook(current, output)
+        merged = apply_curator_text(
+            prepared,
+            output["curator_text"],
+            max_adds=max_adds,
+            adds_only=adds_only,
+        )
         shown = produced
         base = {"round": index, "tokens": charged, "traces": produced}
 
@@ -304,6 +346,27 @@ async def improve_playbook(
                 break
             continue
 
+        forced = output.get("force_reject")
+        if type(forced) is str and forced.strip():
+            records.append(
+                {
+                    **base,
+                    "proposal": digest,
+                    "verdict": "rejected",
+                    "reason": forced.strip(),
+                    "scores": [],
+                    "summary": "",
+                    **_NO_GATE,
+                }
+            )
+            consecutive += 1
+            if budget_reached():
+                break
+            if max_consecutive_rejections is not None and consecutive >= max_consecutive_rejections:
+                stop_reason = "consecutive_rejections"
+                break
+            continue
+
         proposal_scores = _read_scores(output.get("scores"), "scores")
         if baseline_scores is None or best_scores is None:
             incumbent = _read_scores(output.get("incumbent_scores"), "incumbent scores")
@@ -327,6 +390,7 @@ async def improve_playbook(
                     include_summary=rejection_summary,
                     proposal_key=digest,
                     secrets=known,
+                    broken_tasks=_broken_task_ids(items, direction),
                 ),
             )
         if decision["accept"]:

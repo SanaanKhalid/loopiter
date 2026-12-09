@@ -212,6 +212,97 @@ export function assertSplitCounts(splits: Record<AllowedSplit, readonly string[]
     );
 }
 
+export type SplitSelection = number | "all";
+
+export interface OfficialSelection {
+  train?: SplitSelection;
+  dev?: SplitSelection;
+}
+
+/**
+ * Official train and dev counts. Omitted fields keep the pilot defaults:
+ * 30 train tasks, and the full dev list split into validation and audit.
+ * `all` uses every id in that split. Held-out stays a seeded normal-test sample.
+ */
+export function planOfficialSelection(
+  splits: Record<AllowedSplit, readonly string[]>,
+  seed: number,
+  selection: OfficialSelection,
+): PilotSplits {
+  assertSplitCounts(splits);
+  const trainCount = resolveSelection(selection.train, OPTIMIZATION_COUNT, splits.train.length, "train");
+  const devCount = resolveSelection(selection.dev, splits.dev.length, splits.dev.length, "dev");
+  const optimization = seededSample(splits.train, trainCount, seed);
+  const devIds =
+    devCount === splits.dev.length ? [...splits.dev] : seededSample(splits.dev, devCount, seed);
+  const dev = splitCountedDev(devIds);
+  const heldOut = seededSample(splits.test_normal, HELD_OUT_COUNT, seed);
+  assertDisjoint([
+    { name: "optimization", ids: optimization },
+    { name: "validation", ids: dev.validation },
+    { name: "audit", ids: dev.audit },
+    { name: "held-out", ids: heldOut },
+  ]);
+  return {
+    seed,
+    optimization,
+    validation: dev.validation,
+    audit: dev.audit,
+    heldOut,
+    lock: heldOutLock(heldOut, seed),
+  };
+}
+
+function resolveSelection(
+  value: SplitSelection | undefined,
+  fallback: number,
+  available: number,
+  name: string,
+): number {
+  if (value === undefined) return fallback;
+  if (value === "all") return available;
+  if (!Number.isInteger(value) || value < 1)
+    throw new Error(`--${name} must be a positive integer or all.`);
+  if (value > available) throw new Error(`--${name} asks for ${value} tasks and ${available} are available.`);
+  return value;
+}
+
+/** First half of the sorted ids is validation. The rest is audit. A 57-id dev list stays 28 and 29. */
+export function splitCountedDev(ids: readonly string[]): { validation: string[]; audit: string[] } {
+  const sorted = [...ids].sort();
+  if (sorted.length < 2) throw new Error("The dev selection needs at least two tasks.");
+  const validationCount = Math.floor(sorted.length / 2);
+  return {
+    validation: sorted.slice(0, validationCount),
+    audit: sorted.slice(validationCount),
+  };
+}
+
+/**
+ * Two folds that do not share a scenario. Scenarios are shuffled with `seed`
+ * and dealt alternately so the folds stay close in size.
+ */
+export function splitScenarioFolds(taskIds: readonly string[], seed: number): [string[], string[]] {
+  if (!Number.isInteger(seed)) throw new Error("Fold seed must be an integer.");
+  const groups = new Map<string, string[]>();
+  for (const id of taskIds) {
+    const scenario = scenarioId(id);
+    const list = groups.get(scenario);
+    if (list) list.push(id);
+    else groups.set(scenario, [id]);
+  }
+  for (const list of groups.values()) list.sort();
+  const scenarios = shuffle([...groups.keys()].sort(), mulberry32(seed));
+  if (scenarios.length < 2) throw new Error("A two-fold split needs at least two scenarios.");
+  const folds: [string[], string[]] = [[], []];
+  scenarios.forEach((scenario, index) => {
+    folds[index % 2]!.push(...(groups.get(scenario) ?? []));
+  });
+  if (folds[0].length === 0 || folds[1].length === 0)
+    throw new Error("A two-fold split left an empty fold.");
+  return folds;
+}
+
 export function planSplits(
   splits: Record<AllowedSplit, readonly string[]>,
   seed: number,

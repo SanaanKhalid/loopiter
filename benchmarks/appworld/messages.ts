@@ -118,9 +118,37 @@ export function demoBlock(demos: readonly DemoExample[]): string {
     .join("\n\n");
 }
 
+export type PlaybookPlacement = "system" | "user";
+
+/** Shown in both placements so the agent reads the playbook before acting. */
+export const PLAYBOOK_USAGE_LINE =
+  "Read the playbook first and apply the sections that match this task.";
+
 export function playbookBlock(bullets: readonly string[]): string {
   if (bullets.length === 0) return "";
-  return `Playbook:\n${bullets.map((bullet) => `- ${bullet}`).join("\n")}`;
+  return `${PLAYBOOK_USAGE_LINE}\nPlaybook:\n${bullets.map((bullet) => `- ${bullet}`).join("\n")}`;
+}
+
+/**
+ * `system` appends the playbook to the system turn.
+ * `user` inserts the same block as a user-turn notes message before the task.
+ */
+export function placePlaybook(
+  messages: readonly ChatMessage[],
+  bullets: readonly string[],
+  placement: PlaybookPlacement = "system",
+): ChatMessage[] {
+  const block = playbookBlock(bullets);
+  if (!block) return messages.map((message) => ({ ...message }));
+  if (placement === "user") {
+    const copy = messages.map((message) => ({ ...message }));
+    const index = copy.findIndex((message) => message.role === "user");
+    const note: ChatMessage = { role: "user", content: block };
+    if (index === -1) copy.push(note);
+    else copy.splice(index, 0, note);
+    return copy;
+  }
+  return appendSystem(messages, block);
 }
 
 /**

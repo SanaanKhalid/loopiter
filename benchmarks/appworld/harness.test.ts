@@ -680,8 +680,11 @@ test("seed bullets survive a curator pass that only adds", async () => {
     initialBullets: seeds,
     maxRemovalFraction: 0.5,
   });
-  assert.equal(removed.evidence.candidate.merge.rejected, true);
-  assert.equal(removed.evidence.candidate.merge.rejectReason, "max_removal");
+  assert.equal(removed.evidence.candidate.merge.rejected, false);
+  assert.deepEqual(
+    removed.evidence.candidate.merge.ignored.map((item) => item.reason),
+    ["not_add", "not_add"],
+  );
   assert.deepEqual(
     removed.evidence.candidate.bullets.map((bullet) => bullet.text),
     seeds,
@@ -720,7 +723,7 @@ test("an add that does not fit is not proposed", async () => {
   assert.equal(gate.evidence.candidate.bullets[0]?.id, "b-00001");
 });
 
-test("an edit, a removal, and a partial fit are still proposed", async () => {
+test("edit and remove are ignored and a partial add is still proposed", async () => {
   const ids = {
     optimization: ["train_000", "train_001", "train_002", "train_003", "train_004"],
     validation: ["dev_000", "dev_001", "dev_002", "dev_003", "dev_004"],
@@ -746,15 +749,17 @@ test("an edit, a removal, and a partial fit are still proposed", async () => {
   const edited = await gateFor(["Keep the seed."], [
     { type: "EDIT", id: "b-00001", text: "Read the docs first." },
   ]);
-  assert.equal(edited.evidence.candidate.bullets[0]?.text, "Read the docs first.");
+  assert.equal(edited.evidence.candidate.bullets[0]?.text, "Keep the seed.");
+  assert.equal(edited.evidence.candidate.merge.ignored[0]?.reason, "not_add");
   const removed = await gateFor(
     ["Keep this seed.", "Drop this seed."],
     [{ type: "REMOVE", id: "b-00002" }],
   );
   assert.deepEqual(
     removed.evidence.candidate.bullets.map((bullet) => bullet.text),
-    ["Keep this seed."],
+    ["Keep this seed.", "Drop this seed."],
   );
+  assert.equal(removed.evidence.candidate.merge.ignored[0]?.reason, "not_add");
   const seed = "k".repeat(60_000);
   const kept = "m".repeat(2_000);
   const partial = await gateFor(

@@ -6,13 +6,17 @@ import loopiter
 from loopiter._validation import LoopiterError
 from loopiter.playbook import (
     CURATOR_SYSTEM_PROMPT,
+    DEFAULT_MAX_ADDS,
     apply_curator_text,
     bullet_texts,
     code_point_length,
     curator_user_prompt,
     fit_playbook,
+    is_answer_gating,
+    lint_playbook_bullet,
     load_playbook,
     merge_playbook,
+    prune_playbook,
     record_bullet_feedback,
     serialize_playbook,
 )
@@ -73,6 +77,116 @@ class PlaybookCuratorTest(unittest.TestCase):
             self.assertEqual(caught.exception.code, "invalid_input")
         merged = merge_playbook(playbook, [], max_operations=2**53 - 1, max_text_length=2**53 - 1)
         self.assertEqual(merged["applied"], 0)
+
+    def test_lint_drops_task_ids_evaluator_wording_literals_and_answer_gating(self):
+        operations = [
+            {
+                "type": "ADD",
+                "section": "lists",
+                "text": "Page through list endpoints until a page comes back empty.",
+            },
+            {"type": "ADD", "section": "notes", "text": "Task face123 should be retried."},
+            {"type": "ADD", "section": "notes", "text": "Remember deadbee_2 when the call fails."},
+            {"type": "ADD", "section": "deadbee_2", "text": "Read the docs before calling."},
+            {
+                "type": "ADD",
+                "section": "checks",
+                "text": "Compare the result with the ground truth.",
+            },
+            {"type": "ADD", "section": "checks", "text": "private_data is not visible at runtime."},
+            {
+                "type": "ADD",
+                "section": "checks",
+                "text": "Match the expected answer before finishing.",
+            },
+            {"type": "ADD", "section": "money", "text": "The balance was $42.50."},
+            {"type": "ADD", "section": "quality", "text": "Add unit tests for the helper."},
+            {
+                "type": "ADD",
+                "section": "finish",
+                "text": "Only pass an answer to complete_task when the task expects one.",
+            },
+            {
+                "type": "ADD",
+                "section": "finish",
+                "text": "Call complete_task after the requested change is done.",
+            },
+        ]
+        merged = merge_playbook(load_playbook([]), operations)
+        self.assertEqual(
+            bullet_texts(merged["playbook"]["bullets"]),
+            [
+                "Page through list endpoints until a page comes back empty.",
+                "Call complete_task after the requested change is done.",
+            ],
+        )
+        self.assertEqual(
+            [bullet["reason"] for bullet in merged["dropped"]],
+            [
+                "task_id",
+                "task_id",
+                "task_section",
+                "evaluator_wording",
+                "evaluator_wording",
+                "evaluator_wording",
+                "trace_literal",
+                "not_actionable",
+                "answer_gating",
+            ],
+        )
+        self.assertFalse(is_answer_gating("Finish with complete_task."))
+        self.assertEqual(
+            lint_playbook_bullet("lists", "Write tests for this app."), "not_actionable"
+        )
+
+    def test_adds_per_update_default_to_8(self):
+        operations = [
+            {
+                "type": "ADD",
+                "section": "lists",
+                "text": f"Keep list page {index} moving until it is empty.",
+            }
+            for index in range(10)
+        ]
+        merged = merge_playbook(load_playbook([]), operations)
+        self.assertEqual(DEFAULT_MAX_ADDS, 8)
+        self.assertEqual(merged["applied"], 8)
+        self.assertEqual(
+            [item for item in merged["ignored"] if item["reason"] == "add_cap"],
+            [
+                {"index": 8, "reason": "add_cap"},
+                {"index": 9, "reason": "add_cap"},
+            ],
+        )
+
+    def test_harmful_bullets_are_pruned_when_they_exceed_helpful(self):
+        playbook = load_playbook(
+            [
+                {
+                    "id": "b-00001",
+                    "section": "lists",
+                    "text": "Page through list endpoints.",
+                    "helpful": 1,
+                    "harmful": 3,
+                    "seeded": False,
+                },
+                {
+                    "id": "b-00002",
+                    "section": "auth",
+                    "text": "Read credentials from the supervisor app.",
+                    "helpful": 2,
+                    "harmful": 2,
+                    "seeded": False,
+                },
+            ]
+        )
+        pruned = prune_playbook(playbook)
+        self.assertEqual(
+            bullet_texts(pruned["playbook"]["bullets"]),
+            ["Read credentials from the supervisor app."],
+        )
+        self.assertEqual(len(pruned["pruned"]), 1)
+        self.assertEqual(len(prune_playbook(playbook, 3)["playbook"]["bullets"]), 2)
 
     def test_prompt_matches_the_shared_fixture(self):
         prompt = FIXTURE["prompt"]
@@ -159,7 +273,11 @@ class PlaybookCuratorTest(unittest.TestCase):
                 for index in range(count)
             ]
             merged = merge_playbook(
-                playbook, operations, spec.get("maxRemovalFraction"), **_limits(spec)
+                playbook,
+                operations,
+                spec.get("maxRemovalFraction"),
+                max_adds=256,
+                **_limits(spec),
             )
             self.assertEqual(merged["applied"], 128)
             self.assertEqual(len(merged["playbook"]["bullets"]), 128)

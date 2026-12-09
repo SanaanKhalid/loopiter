@@ -1065,7 +1065,9 @@ def _ordered_scores(items: list[dict[str, Any]], label: str) -> list[dict[str, A
 REJECTION_LEDGER_LIMIT = 20
 
 # Code points kept from a proposal so the ledger can show what was refused.
-REJECTION_SUMMARY_LIMIT = 240
+# Code points kept from a proposal so the ledger can show what was refused.
+# Callers may pass a smaller limit. The loader refuses a longer summary.
+REJECTION_SUMMARY_LIMIT = 4_000
 
 _REJECTION_REASONS = {
     "below_minimum_effect",
@@ -1217,12 +1219,20 @@ def _cap_summary(text: str, secrets: list[str] | tuple[str, ...], limit: int) ->
     return trim_partial_redaction_marker("".join(chars[: max(0, end)]))
 
 
-def rejection_summary(proposal: Any, secrets: list[str] | tuple[str, ...] | None = None) -> str:
+def rejection_summary(
+    proposal: Any,
+    secrets: list[str] | tuple[str, ...] | None = None,
+    *,
+    limit: int | None = None,
+) -> str:
     known = [] if secrets is None else list(secrets)
+    cap = REJECTION_SUMMARY_LIMIT if limit is None else limit
+    if type(cap) is not int or isinstance(cap, bool) or cap < 0 or cap > REJECTION_SUMMARY_LIMIT:
+        raise ValueError("Rejection summary limit is out of range.")
     cleaned = _strip_summary_controls(proposal_canonical(_redact_proposal_text(proposal, known)))
     hidden = _redact_summary_secrets(cleaned, known)
     patterned = _redact_summary_patterns(hidden)
-    return _cap_summary(patterned, known, REJECTION_SUMMARY_LIMIT)
+    return _cap_summary(patterned, known, cap)
 
 
 def rejection_edit(
@@ -1239,6 +1249,8 @@ def rejection_edit(
     include_summary: bool = False,
     proposal_key: str | None = None,
     secrets: list[str] | tuple[str, ...] | None = None,
+    broken_tasks: list[str] | None = None,
+    summary_limit: int | None = None,
 ) -> dict[str, Any]:
     """Build one ledger entry.
 
@@ -1263,7 +1275,9 @@ def rejection_edit(
     return {
         "proposal": key,
         "summary": (
-            rejection_summary(proposal, secrets) if include_summary and proposal is not None else ""
+            rejection_summary(proposal, secrets, limit=summary_limit)
+            if include_summary and proposal is not None
+            else ""
         ),
         "reason": reason,
         "effect": effect,
@@ -1273,6 +1287,7 @@ def rejection_edit(
         "required": required,
         "regressions": regressions,
         "item_count": item_count,
+        "broken_tasks": _broken_task_list(broken_tasks),
     }
 
 
@@ -1342,7 +1357,34 @@ def _load_rejected_edit(value: Any, index: int) -> dict[str, Any]:
             value["item_count"] if "item_count" in value else value.get("itemCount"),
             index,
         ),
+        "broken_tasks": _load_broken_tasks(
+            value["broken_tasks"] if "broken_tasks" in value else value.get("brokenTasks"),
+            index,
+            "broken_tasks" in value or "brokenTasks" in value,
+        ),
     }
+
+
+def _broken_task_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if type(value) is not list:
+        raise ValueError("Rejection broken tasks must be a list.")
+    tasks: list[str] = []
+    for task in value:
+        if type(task) is not str or not task or len(task) > 200:
+            raise ValueError("Rejection broken task ids must be short strings.")
+        tasks.append(task)
+    return tasks
+
+
+def _load_broken_tasks(value: Any, index: int, present: bool) -> list[str]:
+    if not present:
+        return []
+    try:
+        return _broken_task_list(value)
+    except ValueError as error:
+        raise ValueError(f"Rejection ledger entry {index} has invalid broken tasks.") from error
 
 
 def _optional_finite(value: Any, index: int, name: str) -> float | None:
