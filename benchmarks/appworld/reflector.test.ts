@@ -388,6 +388,73 @@ test("declared credential length matches code points and the shared trim", () =>
   const dotted = "\u0130nside";
   assert.equal(redactStoredText(`see ${dotted} now`, ["inside"]).includes(dotted), false);
   assert.match(redactStoredText(`see ${dotted} now`, ["inside"]), /\[redacted\]/);
+  const dotless = "l\u0131mit";
+  assert.equal(redactStoredText(`see ${dotless} now`, ["limit"]).includes(dotless), false);
+  assert.match(redactStoredText(`see ${dotless} now`, ["limit"]), /\[redacted\]/);
+});
+
+test("shaped tokens glued to a word are redacted without a declared secret", () => {
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signaturevalue";
+  const aws = "AKIAABCDEFGHIJKLMNOP";
+  const sk = "sk-baresecretvalue99";
+  const text = redactStoredText(`key${jwt} key${aws} key${sk}`, []);
+  assert.equal(text.includes(jwt), false);
+  assert.equal(text.includes(aws), false);
+  assert.equal(text.includes(sk), false);
+  assert.equal(redactStoredText("task-runner disk-usage ask-me", []), "task-runner disk-usage ask-me");
+});
+
+test("every single-newline split of an 84-character secret is redacted", () => {
+  const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  let secret = "";
+  while ([...secret].length < 84) secret += alphabet;
+  secret = [...secret].slice(0, 84).join("");
+  assert.equal(secretSpellings(secret).some((value) => value.includes("\n")), false);
+  for (let index = 1; index < [...secret].length; index += 1) {
+    const head = [...secret].slice(0, index).join("");
+    const tail = [...secret].slice(index).join("");
+    assert.equal(redactStoredText(`${head}\n${tail}`, [secret]), "[redacted]");
+    assert.equal(redactStoredText(`${head}\r\n${tail}`, [secret]), "[redacted]");
+  }
+  const doubled = `${secret.slice(0, 4)}\n\n${secret.slice(4)}`;
+  assert.notEqual(redactStoredText(doubled, [secret]), "[redacted]");
+});
+
+test("a worker death still redacts credentials carried on the close error", async () => {
+  const late = "late-close-credential-91";
+  const env = new FakeEnv(splits, () => ({
+    instruction: "Complete the task.",
+    successOnComplete: false,
+  }));
+  env.failAllCloses = true;
+  env.credentialsAtClose = () => [late];
+  const exec = env.exec.bind(env);
+  env.exec = async (sessionId, code) => {
+    const result = await exec(sessionId, code);
+    return { ...result, output: `${result.output}\n${late}` };
+  };
+  const original = env.close.bind(env);
+  env.close = async (sessionId) => {
+    try {
+      return await original(sessionId);
+    } catch (error) {
+      if (error instanceof Error) error.message = "Worker closed its result pipe.";
+      throw error;
+    }
+  };
+  const episode = await runEpisode({
+    env,
+    model: new FakeChatModel(() => "```python\nprint(1)\n```"),
+    taskId: "train_000",
+    arm: "baseline",
+    split: "train",
+    maxSteps: 1,
+    messagesFor: () => [{ role: "user", content: "Task" }],
+  });
+  const stored = JSON.stringify(episode);
+  assert.equal(stored.includes(late), false);
+  assert.match(stored, /\[redacted\]/);
+  assert.equal(episode.stopReason, "error");
 });
 
 test("a thrown close still redacts credentials read for that close", async () => {
@@ -416,16 +483,6 @@ test("a thrown close still redacts credentials read for that close", async () =>
   assert.equal(stored.includes(late), false);
   assert.match(stored, /\[redacted\]/);
   assert.equal(episode.stopReason, "error");
-});
-
-test("newline spellings of a long credential stay bounded", () => {
-  const secret = "k".repeat(64);
-  const splits = secretSpellings(secret).filter((value) => value.includes("\n"));
-  assert.ok(splits.length > 0);
-  assert.ok(splits.length <= 16);
-  assert.ok(splits.length < secret.length - 1);
-  const sample = splits[0] ?? "";
-  assert.equal(redactStoredText(sample, [secret]).includes(sample), false);
 });
 
 test("each stored spelling of a declared credential is redacted", () => {

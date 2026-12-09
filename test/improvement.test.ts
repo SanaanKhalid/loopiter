@@ -917,6 +917,72 @@ test("an insufficient batch still records the rejected proposal", async () => {
   assert.equal(second.reason === "insufficient_decisive" || seen.length === 2, true);
 });
 
+test("a short headroom net loss is ledgered and not proposed again", async () => {
+  const seen: RejectionLedger[] = [];
+  let generation = 0;
+  const x = setup({ name: "repeat", scores: [0], errors: 0 });
+  x.data.validation = x.data.validation.slice(0, 10);
+  x.workflow.policy.minimumValidationUnits = 10;
+  x.workflow.policy.objective = {
+    ...x.workflow.policy.objective,
+    acceptance: "confidence",
+    minimumEffect: 0,
+    minimumImprovement: 0,
+    confidence: 0.9,
+    bootstrapSamples: 500,
+    bootstrapSeed: 17,
+    decisiveFloor: "headroom",
+  };
+  x.workflow.policy.maximumProposalCalls = 1;
+  x.workflow.policy.maximumCandidates = 1;
+  x.workflow.policy.daily = { modelRequests: 20, tokens: 5000, deployments: 2 };
+  const baseDataset = x.workflow.dataset;
+  x.workflow.dataset = async (context) => {
+    const snapshot = await baseDataset(context);
+    generation += 1;
+    snapshot.optimization = snapshot.optimization.map((row, index) => ({
+      ...row,
+      id: `customer-train-${generation}-${index}`,
+      episodeId: `ticket-train-${generation}-${index}`,
+      entityId: `person-train-${generation}-${index}`,
+    }));
+    snapshot.validation = snapshot.validation.slice(0, 10);
+    return snapshot;
+  };
+  x.workflow.propose = async (input, context) => {
+    seen.push(input.rejections ?? { entries: [] });
+    return context.meter(100, async () => ({ value: [{ score: 0 }], tokens: 40 }));
+  };
+  x.workflow.evaluate = async (input) => ({
+    cases: input.examples.map((row, index) => {
+      if (index === 0) return { id: row.id, baseline: 1, candidate: 0 };
+      if (index < 4) return { id: row.id, baseline: 0, candidate: 0 };
+      return { id: row.id, baseline: 1, candidate: 1 };
+    }),
+    metrics: { errors: 0 },
+    estimatedServingCost: 1,
+  });
+  let first = await x.controller().tick("classification");
+  for (let i = 0; i < 8 && first.reason !== "validation_failed"; i++)
+    first = await x.controller().tick("classification");
+  assert.equal(first.state, "no_improvement");
+  assert.equal(first.reason, "validation_failed");
+  const proposalKey = rejectionProposalKey({ score: 0 });
+  const coordination = await x.loop.list("coordination", { limit: 10 });
+  const target = coordination.items.find((row) => String(row.id).startsWith("target:"));
+  const ledger = loadRejectionLedger(target?.data.rejections);
+  assert.equal(ledger.entries.length, 1);
+  assert.equal(ledger.entries[0]!.proposal, proposalKey);
+  assert.equal(ledger.entries[0]!.reason, "below_minimum_effect");
+  let second = await x.controller().tick("classification");
+  for (let i = 0; i < 6 && seen.length < 2; i++)
+    second = await x.controller().tick("classification");
+  assert.equal(seen.length, 2);
+  assert.equal(ledgerBlocks(seen[1]!, proposalKey), true);
+  assert.equal(second.candidateIds.length, 0);
+  assert.equal(second.reason, "no_proposal");
+});
+
 test("headroom rejects a total loss three times and then pauses", async () => {
   let generation = 0;
   const x = setup({ name: "repeat", scores: [0], errors: 0 });

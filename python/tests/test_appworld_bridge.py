@@ -850,16 +850,53 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
         dotted = "\u0130nside"
         self.assertNotIn(dotted, self.bridge.redact_trace(f"see {dotted} now", ["inside"]))
         self.assertIn("[redacted]", self.bridge.redact_trace(f"see {dotted} now", ["inside"]))
+        dotless = "l\u0131mit"
+        self.assertNotIn(dotless, self.bridge.redact_trace(f"see {dotless} now", ["limit"]))
+        self.assertIn("[redacted]", self.bridge.redact_trace(f"see {dotless} now", ["limit"]))
 
-    def test_newline_spellings_of_a_long_credential_stay_bounded(self):
-        secret = "k" * 64
-        spellings = self.bridge._secret_spellings(secret)
-        splits = [value for value in spellings if "\n" in value]
-        self.assertGreater(len(splits), 0)
-        self.assertLessEqual(len(splits), self.bridge._NEWLINE_SPLIT_LIMIT)
-        self.assertLess(len(splits), len(secret) - 1)
-        sample = splits[0]
-        self.assertNotIn(sample, self.bridge.redact_trace(sample, [secret]))
+    def test_shaped_tokens_glued_to_a_word_are_redacted(self):
+        jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signaturevalue"
+        aws = "AKIAABCDEFGHIJKLMNOP"
+        sk = "sk-baresecretvalue99"
+        text = self.bridge.redact_trace(f"key{jwt} key{aws} key{sk}", [])
+        self.assertNotIn(jwt, text)
+        self.assertNotIn(aws, text)
+        self.assertNotIn(sk, text)
+        self.assertEqual(
+            self.bridge.redact_trace("task-runner disk-usage ask-me", []),
+            "task-runner disk-usage ask-me",
+        )
+
+    def test_every_single_newline_split_of_an_84_character_secret_is_redacted(self):
+        alphabet = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        secret = (alphabet * 2)[:84]
+        self.assertEqual(len(secret), 84)
+        self.assertFalse(any("\n" in value for value in self.bridge._secret_spellings(secret)))
+        for index in range(1, len(secret)):
+            head, tail = secret[:index], secret[index:]
+            self.assertEqual(self.bridge.redact_trace(f"{head}\n{tail}", [secret]), "[redacted]")
+            self.assertEqual(self.bridge.redact_trace(f"{head}\r\n{tail}", [secret]), "[redacted]")
+        doubled = f"{secret[:4]}\n\n{secret[4:]}"
+        self.assertNotEqual(self.bridge.redact_trace(doubled, [secret]), "[redacted]")
+
+    def test_a_dead_worker_still_delivers_flushed_close_credentials(self):
+        late = "late-close-credential-91"
+
+        class DeadWorker:
+            def call(self, _payload):
+                raise RuntimeError("Worker closed its result pipe.")
+
+            def close_credentials_from_stderr(self):
+                return [late]
+
+            def close(self):
+                return None
+
+        self.bridge.SESSIONS["dead-session"] = DeadWorker()
+        with self.assertRaises(self.bridge.BridgeError) as caught:
+            self.bridge.close_world("dead-session")
+        self.assertIn(late, caught.exception.credentials)
+        self.assertIn("result pipe", str(caught.exception))
 
     def test_release_does_not_score_the_task(self):
         world = FakeWorld()

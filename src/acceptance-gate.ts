@@ -1,3 +1,4 @@
+import { redactKnownSecrets, secretSpellings, trimPartialRedactionMarker } from "./declared-secrets.js";
 import failureDetailRuleFile from "./failure-detail-rules.js";
 import { redactCapture } from "./integrations/privacy.js";
 import { hash, stableJson } from "./utils.js";
@@ -13,15 +14,18 @@ import { hash, stableJson } from "./utils.js";
  * accept a one-sided difference; callers that need a floor set `minimumItems`
  * or the policy unit counts. `minimumDecisive` counts items whose scores
  * differ. Below that count the outcome is `insufficient` and the interval is
- * not used. 0 leaves that guard off. `decisiveFloor: "headroom"` caps that
- * count at the items the incumbent has not already solved, which cannot
- * exceed the set size. The sign-test count stays the ceiling, and it stays
- * in force when nothing is left to gain. With that cap, an omitted or zero
- * `minimumDecisive` means the sign-test ceiling, not an off guard. If headroom
- * is below that ceiling and the lower bound does not clear, the result stays
- * `insufficient` only when the bootstrap upper bound is still at or above
- * `minimumEffect`. That is not a rejection. If the upper bound is below
- * `minimumEffect`, the result is a rejection. The lower bound is not relaxed.
+ * not used, except in headroom mode. 0 leaves that guard off.
+ * `decisiveFloor: "headroom"` caps that count at the items the incumbent has
+ * not already solved, which cannot exceed the set size. The sign-test count
+ * stays the ceiling, and it stays in force when nothing is left to gain.
+ * With that cap, an omitted or zero `minimumDecisive` means the sign-test
+ * ceiling, not an off guard. If headroom is below that ceiling and the lower
+ * bound does not clear, the result stays `insufficient` only when the
+ * bootstrap upper bound is still at or above `minimumEffect` and the point
+ * estimate is not a loss. That is not a rejection. If the upper bound is
+ * below `minimumEffect`, the result is a rejection. A short decisive count
+ * uses the same upper bound, and a net loss is a rejection even when that
+ * bound only ties `minimumEffect`. The lower bound is not relaxed.
  * `maxRegressions` rejects a candidate that makes more solved items worse
  * than that count. Omitted, the regression guard is off. Aggregate counts,
  * used only when no paired items are supplied, use a Newcombe interval built
@@ -347,8 +351,34 @@ function decidePaired(
       ...noiseFields(noise),
     };
   }
-  if (required !== null && decisive < required)
+  if (required !== null && decisive < required) {
+    // Headroom still rejects a net loss, and a candidate whose best case
+    // cannot reach minimumEffect, before returning insufficient. An upper
+    // bound that only ties minimumEffect stays insufficient when the point
+    // estimate is not a loss.
+    if (headroomMode) {
+      const interval = bootstrapMeanInterval(diffs, parameters);
+      const netLoss = interval.effect < 0 && interval.effect < parameters.minimumEffect;
+      const unreachable = interval.upper < parameters.minimumEffect;
+      if (netLoss || unreachable) {
+        return {
+          accept: false,
+          outcome: "rejected",
+          reason: "below_minimum_effect",
+          lower: interval.lower,
+          upper: interval.upper,
+          effect: interval.effect,
+          method: "paired-bootstrap",
+          itemCount: diffs.length,
+          decisive,
+          required,
+          ...stats,
+          ...noiseFields(noise),
+        };
+      }
+    }
     return insufficient(meanOf(diffs), diffs.length, decisive, required, "paired-bootstrap", noise, stats);
+  }
   if (parameters.minimumItems > 0 && diffs.length < parameters.minimumItems)
     return blocked(
       "minimum_items",
@@ -1166,22 +1196,9 @@ export function rejectionProposalKey(proposal: unknown): string {
 
 const summarySpace =
   /[\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/g;
-const summaryJwt =
-  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
 const summaryRules = failureDetailRuleFile.rules.map(
   (rule) => [new RegExp(rule.pattern, rule.flags), rule.replace] as const,
 );
-
-/** Spellings stored trace text replaces: the value, its URL encoding, and its JSON escaping. */
-function secretSpellings(secret: string): string[] {
-  if (secret.length < 4) return [];
-  const forms = [secret];
-  const encoded = encodeURIComponent(secret);
-  if (encoded !== secret) forms.push(encoded);
-  const escaped = JSON.stringify(secret).slice(1, -1);
-  if (escaped !== secret) forms.push(escaped);
-  return forms;
-}
 
 function stripSummaryControls(text: string): string {
   let cleaned = "";
@@ -1202,14 +1219,9 @@ function redactSummaryPatterns(text: string): string {
     .trim();
 }
 
-/** Same literal replacement as stored trace text, including encoded spellings. */
+/** Declared spellings, case changes, one newline split, and shaped tokens. */
 function redactSummarySecrets(text: string, secrets: readonly string[]): string {
-  const forms = secrets
-    .flatMap(secretSpellings)
-    .sort((left, right) => right.length - left.length);
-  let redacted = text;
-  for (const form of forms) redacted = redacted.split(form).join("[redacted]");
-  return redacted.replace(summaryJwt, "[redacted]");
+  return redactKnownSecrets(text, secrets);
 }
 
 /**
@@ -1237,7 +1249,7 @@ function capSummary(text: string, secrets: readonly string[], limit: number): st
     if (trim === 0) break;
     end -= trim;
   }
-  return chars.slice(0, Math.max(0, end)).join("");
+  return trimPartialRedactionMarker(chars.slice(0, Math.max(0, end)).join(""));
 }
 
 export function rejectionSummary(proposal: unknown, secrets: readonly string[] = []): string {

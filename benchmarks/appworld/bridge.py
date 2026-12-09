@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import traceback
 import warnings
 from functools import lru_cache
@@ -130,10 +131,6 @@ _SECRET_KEYS = frozenset(
         "password_reset_code",
     }
 )
-# Same JWT shape the failure-detail rules use. Ordinary words are not matched.
-_JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
-
-
 def _secret_key(key: object) -> bool:
     name = str(key).strip().lower()
     if name in _SECRET_KEYS:
@@ -147,8 +144,13 @@ _CREDENTIAL_WHITESPACE = (
     "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
     "\u2028\u2029\u202f\u205f\u3000\ufeff"
 )
-# Both newline styles count. A long value keeps a bounded sample of split points.
-_NEWLINE_SPLIT_LIMIT = 16
+# One optional newline between characters. A doubled newline at one position does not match.
+_SHAPED_SECRETS = (
+    re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    re.compile(r"sk-[A-Za-z0-9._~+/-]{8,}"),
+)
+_CLOSE_CREDENTIALS_MARK = "LOOPITER_CLOSE_CREDENTIALS "
 
 
 def _credential_text(value: object) -> str | None:
@@ -174,8 +176,9 @@ def _secret_spellings(secret: str) -> list[str]:
 
     That includes URL encoding, lowercase percent-hex, form encoding that uses
     ``+`` for a space, JSON escaping, base64 (standard and URL-safe, with and
-    without padding), and a copy split by one newline. Values shorter than 4
-    characters are left alone.
+    without padding). A single newline between characters is matched by the
+    redaction pattern, not listed here. Values shorter than 4 characters are
+    left alone.
     """
     from urllib.parse import quote
 
@@ -201,36 +204,12 @@ def _secret_spellings(secret: str) -> list[str]:
     for value in (standard, standard.rstrip("="), urlsafe, urlsafe.rstrip("=")):
         if len(value) >= 4 and value not in forms:
             forms.append(value)
-    newline_forms = 0
-    for index in _newline_split_indexes(len(secret)):
-        if newline_forms >= _NEWLINE_SPLIT_LIMIT:
-            break
-        for newline in ("\n", "\r\n"):
-            if newline_forms >= _NEWLINE_SPLIT_LIMIT:
-                break
-            split = secret[:index] + newline + secret[index:]
-            if split not in forms:
-                forms.append(split)
-            newline_forms += 1
     return forms
 
 
-def _newline_split_indexes(length: int) -> list[int]:
-    """Split points for a credential. At most half the newline-form cap, spread across the value."""
-    count = length - 1
-    if count <= 0:
-        return []
-    positions = max(1, _NEWLINE_SPLIT_LIMIT // 2)
-    if count <= positions:
-        return list(range(1, length))
-    if positions == 1:
-        return [length // 2]
-    indexes: list[int] = []
-    for step in range(positions):
-        index = 1 + round(step * (length - 2) / (positions - 1))
-        if index not in indexes:
-            indexes.append(index)
-    return indexes
+def _newline_tolerant(secret: str) -> str:
+    """Optional CR LF between characters. Every single-newline split matches."""
+    return r"\r?\n?".join(re.escape(char) for char in secret)
 
 
 def _add_secret(value: object, found: set[str]) -> None:
@@ -240,7 +219,7 @@ def _add_secret(value: object, found: set[str]) -> None:
 
 
 def _walk_secrets(value: object, found: set[str], depth: int, secret: bool = False) -> None:
-    """Collect string leaves under a secret-named key, at any depth.
+    """Collect string leaves under a secret-named key, through container depth 6.
 
     A string whose key is not secret-named, and that has no secret-named
     ancestor, is left alone. That is a sibling, not a nested credential.
@@ -395,12 +374,16 @@ def _redaction_patterns(
 ) -> tuple[re.Pattern[str] | None, re.Pattern[str] | None]:
     """One exact pattern and one case-folded pattern for this credential set."""
     spellings: list[str] = []
+    tolerant: list[str] = []
     for secret in credentials:
         spellings.extend(_secret_spellings(secret))
+        if len(secret) >= 4:
+            tolerant.append(_newline_tolerant(secret))
     exact = None
-    ordered = sorted(set(spellings), key=len, reverse=True)
-    if ordered:
-        exact = re.compile("|".join(re.escape(item) for item in ordered))
+    parts = [re.escape(item) for item in sorted(set(spellings), key=len, reverse=True)]
+    parts.extend(tolerant)
+    if parts:
+        exact = re.compile("|".join(parts))
     raw = sorted(set(credentials), key=len, reverse=True)
     folded = re.compile("|".join(re.escape(item) for item in raw), re.IGNORECASE) if raw else None
     return exact, folded
@@ -411,7 +394,8 @@ def redact_trace(text: str, secrets: object) -> str:
 
     A declared credential is removed in every spelling, including a different case.
     An ordinary word that was declared is removed everywhere it appears.
-    A single newline split is covered. Two or more newlines are not.
+    A single ``\\n`` or ``\\r\\n`` between two adjacent characters is covered at
+    every split position. A doubled newline at one position is not.
     Base64 of the credential itself is covered. Base64 of a larger text that
     only contains the credential is not.
     """
@@ -427,7 +411,9 @@ def redact_trace(text: str, secrets: object) -> str:
     redacted = exact.sub("[redacted]", text) if exact is not None else text
     if folded is not None:
         redacted = folded.sub("[redacted]", redacted)
-    return _JWT.sub("[redacted]", redacted)
+    for pattern in _SHAPED_SECRETS:
+        redacted = pattern.sub("[redacted]", redacted)
+    return redacted
 
 
 def _union_credentials(*groups: object) -> list[str]:
@@ -573,6 +559,32 @@ class SessionWorker:
             close_fds=True,
             env=env,
         )
+        self._stderr_text = ""
+        self._stderr_lock = threading.Lock()
+        stderr = self._proc.stderr
+
+        def _drain() -> None:
+            if stderr is None:
+                return
+            while True:
+                chunk = stderr.read(4096)
+                if not chunk:
+                    break
+                text = chunk.decode("utf-8", "replace")
+                with self._stderr_lock:
+                    self._stderr_text = (self._stderr_text + text)[-8000:]
+
+        self._stderr_thread = threading.Thread(
+            target=_drain, name="loopiter-worker-stderr", daemon=True
+        )
+        self._stderr_thread.start()
+
+    def close_credentials_from_stderr(self) -> list[str]:
+        if self._proc.poll() is not None:
+            self._stderr_thread.join(timeout=1)
+        with self._stderr_lock:
+            text = self._stderr_text
+        return _credentials_marked(text)
 
     def call(self, payload: dict) -> dict:
         if self._proc.stdin is None or self._proc.stdout is None:
@@ -581,7 +593,7 @@ class SessionWorker:
         self._proc.stdin.flush()
         line = self._proc.stdout.readline()
         if not line:
-            raise RuntimeError("Worker closed its result pipe.")
+            raise attach_close_credentials(self, RuntimeError("Worker closed its result pipe."))
         parsed = json.loads(line.decode())
         if not isinstance(parsed, dict):
             raise RuntimeError("Worker result was not an object.")
@@ -695,14 +707,60 @@ def release_world(session: str) -> dict:
     return result if isinstance(result, dict) else {"released": True}
 
 
+def _credentials_marked(text: str) -> list[str]:
+    found: list[str] = []
+    for line in text.splitlines():
+        if not line.startswith(_CLOSE_CREDENTIALS_MARK):
+            continue
+        try:
+            parsed = json.loads(line[len(_CLOSE_CREDENTIALS_MARK) :])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, list):
+            found = [item for item in parsed if isinstance(item, str)]
+    return found
+
+
+def _emit_close_credentials(credentials: list[str]) -> None:
+    """A side channel. The result pipe can close before the reply is written."""
+    if "--worker" not in sys.argv or not credentials:
+        return
+    sys.stderr.write(_CLOSE_CREDENTIALS_MARK + json.dumps(credentials) + "\n")
+    sys.stderr.flush()
+
+
+def attach_close_credentials(worker: object, error: BaseException) -> BaseException:
+    """Keep credentials that were flushed even when the worker result pipe breaks."""
+    existing = getattr(error, "credentials", None)
+    if isinstance(existing, list) and any(isinstance(item, str) and item for item in existing):
+        return error
+    read = getattr(worker, "close_credentials_from_stderr", None)
+    found = read() if callable(read) else []
+    if not isinstance(found, list):
+        return error
+    creds = [item for item in found if isinstance(item, str) and item]
+    if not creds:
+        return error
+    if isinstance(error, BridgeError):
+        error.credentials = creds
+        return error
+    return BridgeError(str(error) or error.__class__.__name__, creds)
+
+
 def close_world(session: str) -> dict:
     worker = SESSIONS.pop(session, None)
-    if not isinstance(worker, SessionWorker):
+    if worker is None or not callable(getattr(worker, "call", None)):
         raise RuntimeError("Unknown environment session.")
     try:
         result = worker.call({"op": "close"})
+    except Exception as error:  # noqa: BLE001
+        attached = attach_close_credentials(worker, error)
+        if attached is error:
+            raise
+        raise attached from error
     finally:
-        warning = worker.close()
+        close = getattr(worker, "close", None)
+        warning = close() if callable(close) else None
     if warning:
         existing = result.get("close_warning")
         if isinstance(existing, str) and existing:
@@ -1102,6 +1160,9 @@ def worker_close() -> dict:
         except Exception:  # noqa: BLE001
             pass
         worker_state["close_credentials"] = credentials
+        # Flushed before the world close and the stdout reply. A kill before
+        # this line still loses credentials learned only at close.
+        _emit_close_credentials(credentials if isinstance(credentials, list) else [])
         warning = _close_world(world)
         worker_state.pop("world", None)
         worker_state.pop("credentials", None)

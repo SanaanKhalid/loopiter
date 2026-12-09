@@ -2228,7 +2228,7 @@ test("executed code cannot forge a protocol reply", async () => {
 });
 
 test("runArms redacts a harness secret when secrets is omitted", async () => {
-  const secret = "sk-harness-configured-secret";
+  const secret = "harness-configured-secret-value";
   const previous = process.env.OPENAI_API_KEY;
   process.env.OPENAI_API_KEY = secret;
   const challengeIds = Array.from({ length: 12 }, (_, index) => `ch${index}_1`);

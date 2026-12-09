@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import subprocess
@@ -616,6 +617,35 @@ class AcceptanceGateTest(unittest.TestCase):
         self.assertEqual(certified["headroom"], 3)
         self.assertTrue(certified["accept"])
         self.assertGreater(certified["lower"], 0)
+        short = [
+            *self._rows(1, 1, 0),
+            *self._rows(3, 0, 0, start=1),
+            *self._rows(6, 1, 1, start=4),
+        ]
+        short_base = {
+            "decisive_floor": "headroom",
+            "solved_score": 1,
+            "samples": 500,
+            "seed": 17,
+        }
+        for extra in ({}, {"max_regressions": 1}):
+            decision = decide_acceptance(short, parameters={**short_base, **extra})
+            self.assertEqual(decision["decisive"], 1)
+            self.assertEqual(decision["headroom"], 3)
+            self.assertEqual(decision["required"], 3)
+            self.assertEqual(decision["item_count"], 10)
+            self.assertLess(decision["effect"], 0)
+            self.assertEqual(decision["upper"], 0)
+            self.assertFalse(decision["accept"])
+            self.assertEqual(decision["outcome"], "rejected")
+            self.assertEqual(decision["reason"], "below_minimum_effect")
+        blocked = decide_acceptance(short, parameters={**short_base, "max_regressions": 0})
+        self.assertEqual(blocked["outcome"], "rejected")
+        self.assertEqual(blocked["reason"], "regression_guard")
+        tied = decide_acceptance(self._rows(10, 1, 1), parameters=short_base)
+        self.assertEqual(tied["outcome"], "insufficient")
+        self.assertEqual(tied["reason"], "insufficient_decisive")
+        self.assertIsNone(tied["upper"])
         harmful_items = [*self._rows(18, 1, 0), *self._rows(2, 0, 0, start=18)]
         harmful = decide_acceptance(
             harmful_items,
@@ -759,6 +789,41 @@ class AcceptanceGateTest(unittest.TestCase):
         aliased["itemCount"] = aliased.pop("item_count")
         loaded = load_rejection_ledger({"entries": [aliased]})
         self.assertEqual(loaded["entries"][0]["item_count"], edit["item_count"])
+
+    def test_a_lone_surrogate_proposal_digest_matches_node(self):
+        self.assertEqual(
+            rejection_proposal_key({"note": "\ud800"}),
+            "af7f162b2ae90c8ba6787b8dec2650a37e9e87e2e562cb0f6dea276d081bd033",
+        )
+
+    def test_rejection_summaries_redact_shaped_tokens_case_and_a_cut_marker(self):
+        from loopiter.declared_secrets import redact_known_secrets, trim_partial_redaction_marker
+
+        jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signaturevalue"
+        aws = "AKIAABCDEFGHIJKLMNOP"
+        sk = "sk-baresecretvalue99"
+        glued = rejection_summary(f"key{jwt} key{aws} key{sk}")
+        self.assertNotIn(jwt, glued)
+        self.assertNotIn(aws, glued)
+        self.assertNotIn(sk, glued)
+        secret = "Welcomepass99"
+        encoded = base64.b64encode(secret.encode()).decode("ascii")
+        changed = rejection_summary(f"see {secret.lower()} {encoded}", [secret])
+        self.assertNotIn(secret.lower(), changed.lower())
+        self.assertNotIn(encoded, changed)
+        self.assertEqual(trim_partial_redaction_marker("Bearer [re"), "Bearer ")
+        self.assertEqual(trim_partial_redaction_marker("done [redacted]"), "done [redacted]")
+        summary = rejection_summary("a" * 230 + "Bearer [redacted]TAIL")
+        self.assertFalse(summary.endswith(("[re", "[red", "[reda")))
+        self.assertNotIn("TAIL", summary)
+        alphabet = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        long_secret = (alphabet * 2)[:84]
+        for index in range(1, 84):
+            head, tail = long_secret[:index], long_secret[index:]
+            self.assertEqual(
+                redact_known_secrets(f"{head}\n{tail}", [long_secret]),
+                "[redacted]",
+            )
 
     def test_proposal_digests_match_for_non_ascii_text_and_negative_zero(self):
         self.assertIs(loopiter.rejection_edit, rejection_edit)

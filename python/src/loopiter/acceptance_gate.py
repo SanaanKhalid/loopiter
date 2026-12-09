@@ -8,13 +8,16 @@ before resampling, so the bound does not depend on input order.
 ``minimum_items`` defaults to 0. A percentile interval on one or two items can
 accept a one-sided difference. ``minimum_decisive`` counts items whose scores
 differ. Below that count the outcome is ``insufficient`` and the interval is
-not used. 0 leaves that guard off. ``decisive_floor`` of ``headroom`` caps that
-count at the items the incumbent has not already solved, which cannot exceed
-the set size. The sign-test count stays the ceiling, and it stays in force when
-nothing is left to gain. If headroom is below that ceiling and the lower bound
-does not clear, the result stays ``insufficient`` when the bootstrap upper bound
-is still at or above ``minimum_effect``. If the upper bound is below
-``minimum_effect``, the result is a rejection. The lower bound is not relaxed.
+not used, except in headroom mode. 0 leaves that guard off. ``decisive_floor``
+of ``headroom`` caps that count at the items the incumbent has not already
+solved, which cannot exceed the set size. The sign-test count stays the
+ceiling, and it stays in force when nothing is left to gain. If headroom is
+below that ceiling and the lower bound does not clear, the result stays
+``insufficient`` when the bootstrap upper bound is still at or above
+``minimum_effect`` and the point estimate is not a loss. If the upper bound is
+below ``minimum_effect``, the result is a rejection. A short decisive count
+uses the same upper bound, and a net loss is a rejection even when that bound
+only ties ``minimum_effect``. The lower bound is not relaxed.
 ``max_regressions`` rejects a candidate that makes more solved items worse than that count.
 Omitted, the regression guard is off. Aggregate counts, used only when no
 paired items are supplied, use a Newcombe interval built from Wilson bounds.
@@ -35,9 +38,13 @@ import math
 import re
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 from ._validation import proposal_canonical, proposal_fingerprint
+from .declared_secrets import (
+    redact_known_secrets,
+    secret_spellings,
+    trim_partial_redaction_marker,
+)
 
 MAX_BOOTSTRAP_SAMPLES = 100_000
 
@@ -348,6 +355,32 @@ def _decide_paired(
             **_noise_fields(noise),
         }
     if required is not None and decisive < required:
+        # Headroom still rejects a net loss, and a candidate whose best case
+        # cannot reach minimum_effect, before returning insufficient. An upper
+        # bound that only ties minimum_effect stays insufficient when the point
+        # estimate is not a loss.
+        if headroom_mode:
+            interval = bootstrap_mean_interval(diffs, parameters)
+            effect = interval["effect"]
+            upper = interval["upper"]
+            bar = parameters["minimum_effect"]
+            net_loss = effect < 0 and effect < bar
+            unreachable = upper < bar
+            if net_loss or unreachable:
+                return {
+                    "accept": False,
+                    "outcome": "rejected",
+                    "reason": "below_minimum_effect",
+                    "lower": interval["lower"],
+                    "upper": upper,
+                    "effect": effect,
+                    "method": "paired-bootstrap",
+                    "item_count": len(diffs),
+                    "decisive": decisive,
+                    "required": required,
+                    **stats,
+                    **_noise_fields(noise),
+                }
         return _insufficient(
             sum(diffs) / len(diffs),
             len(diffs),
@@ -1109,16 +1142,7 @@ _SUMMARY_RULES = _summary_rules()
 
 
 def _secret_spellings(secret: str) -> list[str]:
-    if len(secret) < 4:
-        return []
-    forms = [secret]
-    encoded = quote(secret, safe="-_.!~*'()")
-    if encoded != secret:
-        forms.append(encoded)
-    escaped = json.dumps(secret, ensure_ascii=False)[1:-1]
-    if escaped != secret:
-        forms.append(escaped)
-    return forms
+    return secret_spellings(secret)
 
 
 def _strip_summary_controls(text: str) -> str:
@@ -1136,15 +1160,7 @@ def _redact_summary_patterns(text: str) -> str:
 
 
 def _redact_summary_secrets(text: str, secrets: list[str] | tuple[str, ...]) -> str:
-    forms = sorted(
-        (form for secret in secrets for form in _secret_spellings(secret)),
-        key=len,
-        reverse=True,
-    )
-    redacted = text
-    for form in forms:
-        redacted = redacted.replace(form, "[redacted]")
-    return _SUMMARY_JWT.sub("[redacted]", redacted)
+    return redact_known_secrets(text, secrets)
 
 
 def _cap_summary(text: str, secrets: list[str] | tuple[str, ...], limit: int) -> str:
@@ -1169,7 +1185,7 @@ def _cap_summary(text: str, secrets: list[str] | tuple[str, ...], limit: int) ->
         if trim == 0:
             break
         end -= trim
-    return "".join(chars[: max(0, end)])
+    return trim_partial_redaction_marker("".join(chars[: max(0, end)]))
 
 
 def rejection_summary(proposal: Any, secrets: list[str] | tuple[str, ...] | None = None) -> str:

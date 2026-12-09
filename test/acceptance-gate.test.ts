@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
+import { redactKnownSecrets, trimPartialRedactionMarker } from "../src/declared-secrets.js";
 import {
   decideAcceptance,
   headroomDecisiveRequirement,
@@ -698,6 +699,44 @@ test("small headroom stays uncertified unless the lower bound clears", () => {
   assert.ok((certified.lower ?? 0) > 0);
 });
 
+test("a short headroom count still rejects a net loss and ledgers it", () => {
+  // 1 previously solved item broken, 3 unsolved, 6 unchanged.
+  const items = pairs([
+    ...repeated(1, [1, 0]),
+    ...repeated(3, [0, 0]),
+    ...repeated(6, [1, 1]),
+  ]);
+  const base = { decisiveFloor: "headroom" as const, solvedScore: 1, samples: 500, seed: 17 };
+  for (const maxRegressions of [undefined, 1] as const) {
+    const decision = decideAcceptance({
+      items,
+      parameters: maxRegressions === undefined ? base : { ...base, maxRegressions },
+    });
+    assert.equal(decision.decisive, 1);
+    assert.equal(decision.headroom, 3);
+    assert.equal(decision.required, 3);
+    assert.equal(decision.itemCount, 10);
+    assert.ok(decision.effect < 0);
+    assert.equal(decision.upper, 0);
+    assert.equal(decision.accept, false);
+    assert.equal(decision.outcome, "rejected");
+    assert.equal(decision.reason, "below_minimum_effect");
+  }
+  const blocked = decideAcceptance({
+    items,
+    parameters: { ...base, maxRegressions: 0 },
+  });
+  assert.equal(blocked.outcome, "rejected");
+  assert.equal(blocked.reason, "regression_guard");
+  const tied = decideAcceptance({
+    items: pairs(repeated(10, [1, 1])),
+    parameters: base,
+  });
+  assert.equal(tied.outcome, "insufficient");
+  assert.equal(tied.reason, "insufficient_decisive");
+  assert.equal(tied.upper, null);
+});
+
 test("headroom rejects a loss whose upper bound is below the minimum effect", () => {
   const items = pairs([...repeated(18, [1, 0]), ...repeated(2, [0, 0])]);
   const harmful = decideAcceptance({
@@ -906,6 +945,43 @@ const proposalCorpus = {
   zero: -0,
   nested: [-0, "é"],
 };
+
+test("a lone surrogate proposal digest matches JSON.stringify", () => {
+  assert.equal(
+    rejectionProposalKey({ note: "\uD800" }),
+    "af7f162b2ae90c8ba6787b8dec2650a37e9e87e2e562cb0f6dea276d081bd033",
+  );
+});
+
+test("rejection summaries redact shaped tokens, case changes, and a cut marker", () => {
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signaturevalue";
+  const aws = "AKIAABCDEFGHIJKLMNOP";
+  const sk = "sk-baresecretvalue99";
+  const glued = rejectionSummary(`key${jwt} key${aws} key${sk}`);
+  assert.equal(glued.includes(jwt), false);
+  assert.equal(glued.includes(aws), false);
+  assert.equal(glued.includes(sk), false);
+  const secret = "Welcomepass99";
+  const changed = rejectionSummary(`see ${secret.toLowerCase()} ${Buffer.from(secret).toString("base64")}`, [
+    secret,
+  ]);
+  assert.equal(changed.toLowerCase().includes(secret.toLowerCase()), false);
+  assert.equal(changed.includes(Buffer.from(secret).toString("base64")), false);
+  assert.equal(trimPartialRedactionMarker("Bearer [re"), "Bearer ");
+  assert.equal(trimPartialRedactionMarker("done [redacted]"), "done [redacted]");
+  const summary = rejectionSummary(`${"a".repeat(230)}Bearer [redacted]TAIL`);
+  assert.equal(summary.endsWith("[re") || summary.endsWith("[red") || summary.endsWith("[reda"), false);
+  assert.equal(summary.includes("TAIL"), false);
+  const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  let longSecret = "";
+  while ([...longSecret].length < 84) longSecret += alphabet;
+  longSecret = [...longSecret].slice(0, 84).join("");
+  for (let index = 1; index < 84; index += 1) {
+    const head = [...longSecret].slice(0, index).join("");
+    const tail = [...longSecret].slice(index).join("");
+    assert.equal(redactKnownSecrets(`${head}\n${tail}`, [longSecret]), "[redacted]");
+  }
+});
 
 test("proposal digests match for non-ASCII text and negative zero", () => {
   assert.equal(
