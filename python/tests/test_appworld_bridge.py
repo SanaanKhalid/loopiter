@@ -591,7 +591,7 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
         class Task:
             supervisor = {
                 "access_token": ["synthetic-token-91ab"],
-                "password": {"current": "synthetic-nested-pass-7k"},
+                "password": {"value": "synthetic-nested-pass-7k"},
                 "note": "Ada Lovelace",
             }
             ground_truth = None
@@ -747,29 +747,7 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
         self.assertIn("[redacted]", blob)
         self.assertNotIn("credentials", self.bridge.worker_state)
 
-    def test_raw_environment_logs_are_left_out_of_harness_artifacts(self):
-        with tempfile.TemporaryDirectory() as root:
-            logs = (
-                Path(root)
-                / "experiments"
-                / "outputs"
-                / "loopiter-run"
-                / "tasks"
-                / "task_1"
-                / "logs"
-            )
-            logs.mkdir(parents=True)
-            (logs / "environment_io.md").write_text("raw log", encoding="utf-8")
-            (logs / "api_calls.jsonl").write_text("raw log", encoding="utf-8")
-            (Path(root) / "report.json").write_text("{}\n", encoding="utf-8")
-            (Path(root) / "episodes.jsonl").write_text("", encoding="utf-8")
-            collected = [
-                path.replace("\\", "/") for path in self.bridge.collect_harness_artifacts(root)
-            ]
-            self.assertFalse(any(path.endswith("environment_io.md") for path in collected))
-            self.assertFalse(any(path.endswith("api_calls.jsonl") for path in collected))
-            self.assertTrue(any(path.endswith("report.json") for path in collected))
-            self.assertTrue(any(path.endswith("episodes.jsonl") for path in collected))
+    def test_raw_log_names_count_only_under_experiment_outputs(self):
         self.assertTrue(
             self.bridge.is_raw_appworld_log(
                 "experiments/outputs/run/tasks/t/logs/environment_io.md"
@@ -778,8 +756,23 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
         self.assertTrue(
             self.bridge.is_raw_appworld_log("experiments/outputs/run/tasks/t/logs/api_calls.jsonl")
         )
+        self.assertTrue(
+            self.bridge.is_raw_appworld_log("experiments/outputs/run/tasks/t/logs/other.log")
+        )
         self.assertFalse(self.bridge.is_raw_appworld_log("reports/environment_io.md"))
         self.assertFalse(self.bridge.is_raw_appworld_log("reports/api_calls.jsonl"))
+        self.assertFalse(self.bridge.is_raw_appworld_log("/tmp/environment_io.md"))
+
+    def test_missing_appworld_root_is_not_the_current_directory(self):
+        previous = os.environ.pop("APPWORLD_ROOT", None)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "APPWORLD_ROOT"):
+                self.bridge.require_appworld_root()
+            with self.assertRaisesRegex(RuntimeError, "APPWORLD_ROOT"):
+                self.bridge.task_base_copy_dir("task_1", "loopiter-run")
+        finally:
+            if previous is not None:
+                os.environ["APPWORLD_ROOT"] = previous
 
     def test_declared_credentials_use_a_minimum_length_and_encoded_spellings(self):
         self.assertEqual(self.bridge._credential_text("welcome"), "welcome")
@@ -799,6 +792,9 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
         self.assertIsNone(self.bridge._credential_text("😀😀"))
         self.assertEqual(self.bridge._credential_text("\ufeffabcd"), "abcd")
         self.assertEqual(self.bridge._credential_text("\x85abcd\x85"), "abcd")
+        dotted = "\u0130nside"
+        self.assertNotIn(dotted, self.bridge.redact_trace(f"see {dotted} now", ["inside"]))
+        self.assertIn("[redacted]", self.bridge.redact_trace(f"see {dotted} now", ["inside"]))
 
     def test_newline_spellings_of_a_long_credential_stay_bounded(self):
         secret = "k" * 64

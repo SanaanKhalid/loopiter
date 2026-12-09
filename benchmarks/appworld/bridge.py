@@ -19,6 +19,7 @@ import subprocess
 import sys
 import traceback
 import warnings
+from functools import lru_cache
 
 ALLOWED_SPLITS = ("train", "dev", "test_normal")
 FORBIDDEN_SPLIT = "test_challenge"
@@ -63,8 +64,19 @@ def fail(request_id: object, message: str) -> None:
     emit({"id": request_id, "ok": False, "error": text})
 
 
+def require_appworld_root() -> str:
+    """The AppWorld install directory. Missing or blank is an error, not the current directory."""
+    root = os.environ.get("APPWORLD_ROOT", "")
+    if not isinstance(root, str):
+        root = ""
+    root = root.strip()
+    if not root:
+        raise RuntimeError("APPWORLD_ROOT is required.")
+    return root
+
+
 def appworld_modules():
-    os.environ.setdefault("APPWORLD_ROOT", os.getcwd())
+    os.environ["APPWORLD_ROOT"] = require_appworld_root()
     from appworld import AppWorld, load_task_ids
     from appworld.task import Task, task_id_to_generator_id
 
@@ -364,12 +376,21 @@ def resolve_harness_secrets(explicit: object, environ: object | None = None) -> 
     return []
 
 
-def _case_insensitive(text: str, secrets: list[str]) -> str:
-    ordered = sorted({secret for secret in secrets if len(secret) >= 4}, key=len, reverse=True)
-    if not ordered:
-        return text
-    pattern = "|".join(re.escape(secret) for secret in ordered)
-    return re.sub(pattern, "[redacted]", text, flags=re.IGNORECASE)
+@lru_cache(maxsize=64)
+def _redaction_patterns(
+    credentials: tuple[str, ...],
+) -> tuple[re.Pattern[str] | None, re.Pattern[str] | None]:
+    """One exact pattern and one case-folded pattern for this credential set."""
+    spellings: list[str] = []
+    for secret in credentials:
+        spellings.extend(_secret_spellings(secret))
+    exact = None
+    ordered = sorted(set(spellings), key=len, reverse=True)
+    if ordered:
+        exact = re.compile("|".join(re.escape(item) for item in ordered))
+    raw = sorted(set(credentials), key=len, reverse=True)
+    folded = re.compile("|".join(re.escape(item) for item in raw), re.IGNORECASE) if raw else None
+    return exact, folded
 
 
 def redact_trace(text: str, secrets: object) -> str:
@@ -377,22 +398,23 @@ def redact_trace(text: str, secrets: object) -> str:
 
     A declared credential is removed in every spelling, including a different case.
     An ordinary word that was declared is removed everywhere it appears.
+    A single newline split is covered. Two or more newlines are not.
+    Base64 of the credential itself is covered. Base64 of a larger text that
+    only contains the credential is not.
     """
     if not isinstance(text, str):
         return ""
-    values: list[str] = []
-    raw: list[str] = []
+    found: list[str] = []
     if isinstance(secrets, (list, tuple, set)):
         for item in secrets:
             credential = _credential_text(item)
-            if credential:
-                raw.append(credential)
-                values.extend(_secret_spellings(credential))
-    ordered = sorted(set(values), key=len, reverse=True)
-    redacted = text
-    for secret in ordered:
-        redacted = redacted.replace(secret, "[redacted]")
-    return _JWT.sub("[redacted]", _case_insensitive(redacted, raw))
+            if credential and credential not in found:
+                found.append(credential)
+    exact, folded = _redaction_patterns(tuple(sorted(found)))
+    redacted = exact.sub("[redacted]", text) if exact is not None else text
+    if folded is not None:
+        redacted = folded.sub("[redacted]", redacted)
+    return _JWT.sub("[redacted]", redacted)
 
 
 def _union_credentials(*groups: object) -> list[str]:
@@ -419,22 +441,6 @@ def is_raw_appworld_log(path: str) -> bool:
     if base in _RAW_LOG_NAMES:
         return True
     return "logs" in rest.split("/")
-
-
-def collect_harness_artifacts(root: str) -> list[str]:
-    """Files that may be copied into a report or an upload.
-
-    Raw logs under experiments/outputs, including environment_io.md and
-    api_calls.jsonl, are left out.
-    """
-    found: list[str] = []
-    for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
-        for name in filenames:
-            path = os.path.join(dirpath, name)
-            if os.path.islink(path) or is_raw_appworld_log(path):
-                continue
-            found.append(path)
-    return found
 
 
 def plain_apps(value: object) -> dict:
@@ -818,7 +824,7 @@ def task_base_copy_dir(task_id: str, experiment_name: str) -> str:
         or ".." in task_id
     ):
         raise RuntimeError("Task id is not valid for a per-task copy.")
-    root = os.environ.get("APPWORLD_ROOT") or os.getcwd()
+    root = require_appworld_root()
     name = sanitize_experiment_name(experiment_name)
     output_dir = os.path.realpath(os.path.join(root, "experiments", "outputs", name))
     dest = os.path.realpath(os.path.join(output_dir, "base_db_copies", task_id, "base_dbs"))
@@ -834,7 +840,7 @@ def copy_base_dbs(task_id: str, experiment_name: str) -> str | None:
     access even when the file is only read. The originals under data/base_dbs
     stay read-only. get_db_home_path(..., type="base") is then pointed at the copy.
     """
-    root = os.environ.get("APPWORLD_ROOT") or os.getcwd()
+    root = require_appworld_root()
     source = os.path.join(root, "data", "base_dbs")
     if not os.path.isdir(source):
         return None
@@ -1052,37 +1058,47 @@ def worker_close() -> dict:
         worker_state.pop("base_dbs", None)
         _remove_task_base_dbs(base_dbs)
         raise RuntimeError("Worker has no task.")
+    credentials = _union_credentials(previous)
+    tracker = None
+    eval_error: Exception | None = None
+    warning: str | None = None
     try:
         try:
-            # Credentials can appear or change during the episode. Read them again
-            # before checks or the close warning are kept.
             before = task_credentials(world)
             tracker = world.evaluate()  # type: ignore[attr-defined]
             after = task_credentials(world)
-        except Exception:
-            _close_world(world)
-            raise
-        credentials = _union_credentials(previous, before, after)
-        result = {
-            "success": bool(tracker.success),
-            "pass_count": int(tracker.pass_count),
-            "fail_count": int(tracker.fail_count),
-            "num_tests": int(tracker.num_tests),
-            "difficulty": tracker.difficulty if isinstance(tracker.difficulty, int) else None,
-            "credentials": credentials,
-        }
-        checks = requirement_checks(tracker, credentials)
-        if checks is not None:
-            result["checks"] = checks
-        warning = _close_world(world)
-        if warning:
-            result["close_warning"] = redact_trace(warning, credentials)[:500]
-        return result
+            credentials = _union_credentials(previous, before, after)
+        except Exception as error:  # noqa: BLE001
+            eval_error = error
     finally:
+        # Read again even when closing the world raises. The world is still open here.
+        try:
+            credentials = _union_credentials(credentials, task_credentials(world))
+        except Exception:  # noqa: BLE001
+            pass
+        warning = _close_world(world)
         worker_state.pop("world", None)
         worker_state.pop("credentials", None)
         worker_state.pop("base_dbs", None)
         _remove_task_base_dbs(base_dbs)
+    if eval_error is not None:
+        raise eval_error
+    if tracker is None:
+        raise RuntimeError("Worker has no task.")
+    result = {
+        "success": bool(tracker.success),
+        "pass_count": int(tracker.pass_count),
+        "fail_count": int(tracker.fail_count),
+        "num_tests": int(tracker.num_tests),
+        "difficulty": tracker.difficulty if isinstance(tracker.difficulty, int) else None,
+        "credentials": credentials,
+    }
+    checks = requirement_checks(tracker, credentials)
+    if checks is not None:
+        result["checks"] = checks
+    if warning:
+        result["close_warning"] = redact_trace(warning, credentials)[:500]
+    return result
 
 
 def worker_release() -> dict:

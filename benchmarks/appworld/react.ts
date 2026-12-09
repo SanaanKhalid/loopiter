@@ -86,13 +86,22 @@ export async function runEpisode(input: {
   };
   absorbCredentials(opened.credentials);
   const secrets = () => [...secretSet];
-  const endSession = async (): Promise<TaskScore | undefined> => {
+  let closedOnce = false;
+  let closeFailure: unknown;
+  const takeClose = async (): Promise<TaskScore | undefined> => {
+    if (closedOnce) return undefined;
+    closedOnce = true;
+    let score: TaskScore | undefined;
     try {
-      const score = await input.env.close(opened.sessionId);
-      absorbCredentials(score.credentials);
+      score = await input.env.close(opened.sessionId);
       return score;
-    } catch {
+    } catch (error) {
+      closeFailure = error;
       return undefined;
+    } finally {
+      // A thrown close still carries the credentials read before it failed.
+      absorbCredentials(score?.credentials);
+      absorbCredentials(credentialsOn(closeFailure));
     }
   };
   // The trace stays raw until close, when the full credential set is known.
@@ -149,14 +158,14 @@ export async function runEpisode(input: {
     let completed = false;
     while (steps < input.maxSteps && !completed) {
       if (input.context?.signal?.aborted) {
-        await endSession();
+        await takeClose();
         return deliver({ ...blank(), stopReason: "interrupted" });
       }
       let reply;
       try {
         reply = await input.model.complete(messages, input.context);
       } catch (error) {
-        await endSession();
+        await takeClose();
         if (error instanceof CapStop)
           return deliver({ ...blank(), stopReason: "cap", capReason: error.reason });
         if (error instanceof AuthStop) throw error;
@@ -179,8 +188,8 @@ export async function runEpisode(input: {
       }
       messages = [...messages, { role: "user", content: observationMessage(executed.output) }];
     }
-    const score = await input.env.close(opened.sessionId);
-    absorbCredentials(score.credentials);
+    const score = await takeClose();
+    if (!score) return deliver(infra(closeFailure ?? new Error("close failed")));
     return deliver(
       {
         ...blank(),
@@ -197,7 +206,7 @@ export async function runEpisode(input: {
       score.checks,
     );
   } catch (error) {
-    await endSession();
+    await takeClose();
     if (error instanceof CapStop) return deliver({ ...blank(), stopReason: "cap", capReason: error.reason });
     if (error instanceof AuthStop) throw error;
     return deliver(infra(error));
@@ -276,12 +285,37 @@ function newlineSplitIndexes(length: number): number[] {
   return indexes;
 }
 
+/** Python's IGNORECASE matches U+0130 as i. The regex flag here does not, so fold it first. */
+function foldDottedI(value: string): string {
+  return value.replaceAll("\u0130", "i");
+}
+
+function credentialsOn(error: unknown): readonly string[] | undefined {
+  if (!error || typeof error !== "object" || !("credentials" in error)) return undefined;
+  const value = (error as { credentials?: unknown }).credentials;
+  if (!Array.isArray(value)) return undefined;
+  return value.filter((item): item is string => typeof item === "string");
+}
+
 function redactCaseInsensitive(text: string, secrets: readonly string[]): string {
   const ordered = [...new Set(secrets.filter((secret) => codePointLength(secret) >= MIN_DECLARED_SECRET))].sort(
     (left, right) => codePointLength(right) - codePointLength(left),
   );
   if (ordered.length === 0) return text;
-  return text.replace(new RegExp(ordered.map(escapeRegExp).join("|"), "giu"), "[redacted]");
+  const folded = foldDottedI(text);
+  const pattern = new RegExp(ordered.map((secret) => escapeRegExp(foldDottedI(secret))).join("|"), "giu");
+  const matches = folded.matchAll(pattern);
+  let redacted = "";
+  let cursor = 0;
+  for (const match of matches) {
+    const start = match.index;
+    if (start === undefined) continue;
+    const end = start + match[0].length;
+    redacted += text.slice(cursor, start) + "[redacted]";
+    cursor = end;
+  }
+  if (cursor === 0) return text;
+  return redacted + text.slice(cursor);
 }
 
 /**

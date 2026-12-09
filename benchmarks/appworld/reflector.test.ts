@@ -385,6 +385,37 @@ test("declared credential length matches code points and the shared trim", () =>
   assert.equal(taskCredentialValue("😀😀"), null);
   assert.equal(taskCredentialValue("\ufeffabcd"), "abcd");
   assert.equal(taskCredentialValue("\x85abcd\x85"), "abcd");
+  const dotted = "\u0130nside";
+  assert.equal(redactStoredText(`see ${dotted} now`, ["inside"]).includes(dotted), false);
+  assert.match(redactStoredText(`see ${dotted} now`, ["inside"]), /\[redacted\]/);
+});
+
+test("a thrown close still redacts credentials read for that close", async () => {
+  const late = ["late", "close", "credential"].join("-");
+  const env = new FakeEnv(splits, () => ({
+    instruction: "Complete the task.",
+    successOnComplete: false,
+  }));
+  env.failAllCloses = true;
+  env.credentialsAtClose = () => [late];
+  const exec = env.exec.bind(env);
+  env.exec = async (sessionId, code) => {
+    const result = await exec(sessionId, code);
+    return { ...result, output: `${result.output}\n${late}` };
+  };
+  const episode = await runEpisode({
+    env,
+    model: new FakeChatModel(() => "```python\nprint(1)\n```"),
+    taskId: "train_000",
+    arm: "baseline",
+    split: "train",
+    maxSteps: 1,
+    messagesFor: () => [{ role: "user", content: "Task" }],
+  });
+  const stored = JSON.stringify(episode);
+  assert.equal(stored.includes(late), false);
+  assert.match(stored, /\[redacted\]/);
+  assert.equal(episode.stopReason, "error");
 });
 
 test("newline spellings of a long credential stay bounded", () => {

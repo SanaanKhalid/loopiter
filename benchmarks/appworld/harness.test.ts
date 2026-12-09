@@ -46,7 +46,7 @@ import {
 import { CURATOR_SYSTEM_PROMPT, curatorUserPrompt, emptyPlaybook } from "../../src/playbook.js";
 import { bulletsFromRules, decodeBullets, encodeBullets, parseBullets, playbookPolicy, runPlaybookGate } from "./playbook.js";
 import { runEpisode, type EpisodeResult } from "./react.js";
-import { collectHarnessArtifacts, isRawAppWorldLog } from "./artifacts.js";
+import { isRawAppWorldLog } from "./artifacts.js";
 import { armReport, closeWarningSummary, readEpisodes } from "./report.js";
 import { fingerprintOf, sha256Text } from "./resume.js";
 import { bindRunCap, iclTrainIds, loadDemos, parseArms, runArms } from "./run.js";
@@ -2159,33 +2159,13 @@ test("a hung bridge is restarted and the episode is an infra error", async () =>
   await env.closeAll();
 });
 
-test("collecting harness artifacts leaves out raw environment logs", async () => {
-  const root = await mkdtemp(join(tmpdir(), "appworld-artifacts-"));
-  const logs = join(root, "experiments", "outputs", "loopiter-run", "tasks", "task_1", "logs");
-  await mkdir(logs, { recursive: true });
-  await writeFile(join(logs, "environment_io.md"), "raw log");
-  await writeFile(join(logs, "api_calls.jsonl"), "raw log");
-  await writeFile(join(root, "environment_io.md"), "kept");
-  await writeFile(join(root, "api_calls.jsonl"), "kept");
-  await writeFile(join(root, "report.json"), "{}\n");
-  await writeFile(join(root, "episodes.jsonl"), "");
-  const collected = (await collectHarnessArtifacts(root)).map((path) => path.replace(/\\/g, "/"));
-  assert.equal(
-    collected.some((path) => path.includes("experiments/outputs/") && path.endsWith("environment_io.md")),
-    false,
-  );
-  assert.equal(
-    collected.some((path) => path.includes("experiments/outputs/") && path.endsWith("api_calls.jsonl")),
-    false,
-  );
-  assert.ok(collected.some((path) => path.endsWith("/environment_io.md") && !path.includes("experiments/outputs/")));
-  assert.ok(collected.some((path) => path.endsWith("/api_calls.jsonl") && !path.includes("experiments/outputs/")));
+test("raw log names count only under experiments/outputs", () => {
   assert.equal(isRawAppWorldLog("experiments/outputs/run/tasks/t/logs/environment_io.md"), true);
   assert.equal(isRawAppWorldLog("experiments/outputs/run/tasks/t/logs/api_calls.jsonl"), true);
+  assert.equal(isRawAppWorldLog("experiments/outputs/run/tasks/t/logs/other.log"), true);
   assert.equal(isRawAppWorldLog("reports/environment_io.md"), false);
   assert.equal(isRawAppWorldLog("reports/api_calls.jsonl"), false);
-  assert.ok(collected.some((path) => path.endsWith("report.json")));
-  assert.ok(collected.some((path) => path.endsWith("episodes.jsonl")));
+  assert.equal(isRawAppWorldLog("/tmp/environment_io.md"), false);
 });
 
 test("resume does not rewrite episode rows already on disk", async () => {

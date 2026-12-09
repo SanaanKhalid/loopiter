@@ -93,8 +93,8 @@ The playbook proposal is one controller step. Held-out scoring uses `--concurren
 
 Stored train traces, requirement checks, close warnings, and episode errors are redacted before they are written. When `secrets` is omitted, the harness secret list is used. An explicit list replaces that default. `secrets: []` disables harness-secret redaction and the harness prints a warning. Declared task credentials are still redacted. Those credentials are read again when the episode closes, because they can change or appear during the episode, and the full set is applied before the row is saved.
 
-A declared credential is removed everywhere it appears in a stored trace, including when that value is an ordinary word. That is accepted.
+A declared credential is removed everywhere it appears in a stored trace, including when that value is an ordinary word. That is accepted. A copy split by one newline is covered. A copy split by two or more newlines is not. Base64 of the credential itself is covered. Base64 of a larger text that only contains the credential is not.
 
 Rows already in `episodes.jsonl` are not rewritten. A row saved before this redaction is not retro-redacted. A reused row is redacted again only when it is fed back into a prompt.
 
-Raw environment logs under `experiments/outputs/` are not copied into harness artifacts, reports, or uploads. The collector leaves those files out.
+`experiments/outputs/` is gitignored. Raw logs there, including `environment_io.md` and `api_calls.jsonl`, are not harness artifacts. The same file names outside that directory are left alone. `APPWORLD_ROOT` is required. The bridge does not use the current directory when it is unset.

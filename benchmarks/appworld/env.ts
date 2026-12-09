@@ -605,12 +605,16 @@ export class FakeEnv implements EnvClient {
     if (!session) throw new Error("Unknown environment session.");
     this.closeAttempts.push(session.taskId);
     this.sessions.delete(sessionId);
-    if (this.failAllCloses) throw new Error("close failed");
     const task = this.tasks(session.taskId);
     const success = session.completed && task.successOnComplete;
     const credentials = this.credentialsAtClose
       ? this.credentialsAtClose(session.taskId)
       : task.credentials;
+    if (this.failAllCloses) {
+      const error = new Error("close failed");
+      Object.assign(error, credentialFields(credentials));
+      throw error;
+    }
     return {
       success,
       passCount: success ? 1 : 0,
