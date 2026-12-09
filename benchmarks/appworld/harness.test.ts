@@ -3333,6 +3333,48 @@ test("playbook estimate scales with rounds and the train schedule", () => {
   );
   assert.notEqual(oneRound.status, 0);
   assert.match(`${oneRound.stdout}${oneRound.stderr}`, /--train-scenarios/);
+  const official = spawnSync(
+    process.execPath,
+    [
+      "dist/benchmarks/appworld/run.js",
+      "--estimate",
+      "--seeds",
+      "1",
+      "--arms",
+      "baseline,playbook",
+      "--rounds",
+      "2",
+      "--round-train-scenarios",
+      "2,1",
+    ],
+    { cwd: root, encoding: "utf8", env: { ...process.env, ...PRICE_ENV } },
+  );
+  assert.notEqual(official.status, 0);
+  assert.match(`${official.stdout}${official.stderr}`, /requires --source test_challenge/);
+});
+
+test("a train schedule larger than the pool is refused before any episode", async () => {
+  const model = new FakeChatModel(() => "```python\nprint(1)\n```");
+  const directory = await mkdtemp(join(tmpdir(), "appworld-rounds-pool-"));
+  await assert.rejects(
+    () =>
+      runArms({
+        env: new FakeEnv(catalog()),
+        model,
+        seed: 1,
+        arms: ["baseline", "playbook"],
+        maxSteps: 1,
+        concurrency: 1,
+        demoTokenBudget: 100,
+        reportDir: directory,
+        reactPromptText: "baseline instructions",
+        prices: TEST_PRICES,
+        rounds: 2,
+        roundTrainScenarios: [2, 1],
+      }),
+    /seeded pool has 1/,
+  );
+  assert.equal(model.calls.length, 0);
 });
 
 async function speak(

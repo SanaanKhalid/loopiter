@@ -88,6 +88,7 @@ import {
 import { resolvePythonRoots, resolveSandbox, sandboxProfile } from "./sandbox.js";
 import {
   assertOfficialDemoScenarios,
+  assignRoundTrain,
   challengeScenarioSizes,
   ensureHeldOutLock,
   planChallengeSplits,
@@ -179,6 +180,9 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
   const loaded = await loadPlan(options.env, source, options.seed, options.challengeSizes);
   const plan = loaded.plan;
   const officialTrain = loaded.officialTrain;
+  // Reject a schedule the train pool cannot hold before any arm is scored.
+  if ((options.rounds ?? 1) > 1)
+    assignRoundTrain(plan.optimization, options.roundTrainScenarios ?? []);
   const lockPath = join(options.reportDir, "held-out.lock.json");
   await ensureHeldOutLock(lockPath, plan.lock);
   const jsonlPath = join(options.reportDir, "episodes.jsonl");
@@ -871,7 +875,11 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
           );
       }
     }
-    const tasksPerScenario = source === "test_challenge" ? CHALLENGE_TASKS_PER_SCENARIO : 1;
+    if (argv.includes("--estimate") && rounds > 1 && source !== "test_challenge")
+      throw new Error(
+        "--estimate with --rounds greater than 1 requires --source test_challenge. The official train list is not loaded, so a scenario count cannot be turned into task counts.",
+      );
+    const tasksPerScenario = CHALLENGE_TASKS_PER_SCENARIO;
     if (argv.includes("--estimate")) {
       const counts =
         source === "test_challenge" && challengeSizes
