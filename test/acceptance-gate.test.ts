@@ -977,6 +977,11 @@ test("a rejection excerpt redacts a key that starts the next line", () => {
   }
 });
 
+test("a rejection excerpt keeps a prototype-named key", () => {
+  const summary = rejectionSummary({ ["__proto__"]: { note: "kept-value" } });
+  assert.equal(summary, '{"__proto__":{"note":"kept-value"}}');
+});
+
 test("a rejection excerpt redacts a declared password before serialization", () => {
   const quoted = 'p"ss\\word';
   const once = JSON.stringify(quoted).slice(1, -1);

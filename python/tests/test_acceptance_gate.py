@@ -821,6 +821,10 @@ class AcceptanceGateTest(unittest.TestCase):
             self.assertNotIn(key, summary)
             self.assertIn("[redacted]", summary)
 
+    def test_rejection_excerpt_keeps_a_prototype_named_key(self):
+        summary = rejection_summary({"__proto__": {"note": "kept-value"}})
+        self.assertEqual(summary, '{"__proto__":{"note":"kept-value"}}')
+
     def test_rejection_excerpt_redacts_a_declared_password_before_serialization(self):
         quoted = 'p"ss\\word'
         once = json.dumps(quoted)[1:-1]

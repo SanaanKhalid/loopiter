@@ -1234,7 +1234,8 @@ function redactProposalText(value: unknown, secrets: readonly string[]): unknown
   if (Array.isArray(value)) return value.map((item) => redactProposalText(item, secrets));
   if (value !== null && typeof value === "object") {
     const source = value as Record<string, unknown>;
-    const redacted: Record<string, unknown> = {};
+    // A plain object would drop a key named __proto__. A null prototype keeps it.
+    const redacted: Record<string, unknown> = Object.create(null);
     for (const key of Object.keys(source)) {
       redacted[redactKnownSecrets(key, secrets)] = redactProposalText(source[key], secrets);
     }
