@@ -14,10 +14,10 @@ solved, which cannot exceed the set size. The sign-test count stays the
 ceiling, and it stays in force when nothing is left to gain. If headroom is
 below that ceiling and the lower bound does not clear, the result stays
 ``insufficient`` when the bootstrap upper bound is still at or above
-``minimum_effect`` and the point estimate is not a loss. If the upper bound is
-below ``minimum_effect``, the result is a rejection. A short decisive count
-uses the same upper bound, and a net loss is a rejection even when that bound
-only ties ``minimum_effect``. The lower bound is not relaxed.
+``minimum_effect``. If the upper bound is below ``minimum_effect``, the result
+is a rejection. A short decisive count is also a rejection when the point
+estimate is a net loss, even when the upper bound only ties
+``minimum_effect``. The lower bound is not relaxed.
 ``max_regressions`` rejects a candidate that makes more solved items worse than that count.
 Omitted, the regression guard is off. Aggregate counts, used only when no
 paired items are supplied, use a Newcombe interval built from Wilson bounds.

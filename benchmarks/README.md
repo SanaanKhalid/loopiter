@@ -24,10 +24,10 @@ failure stop is not incremented. `compare()` also requires the policy's
 validation and audit unit counts, which must be at least that floor.
 `decisiveFloor: "headroom"` caps the decisive count at the items the incumbent
 has not solved. The sign-test count stays the ceiling. A short headroom whose
-bootstrap upper bound is still at or above `minimumEffect` stays insufficient
-when the point estimate is not a loss. An upper bound below `minimumEffect`
-is a rejection, and so is a net loss even when that upper bound only ties
-`minimumEffect`. `maxRegressions` rejects
+bootstrap upper bound is still at or above `minimumEffect` stays insufficient.
+An upper bound below `minimumEffect` is a rejection. A decisive count below
+the headroom requirement is also a rejection when the point estimate is a net
+loss, even when that upper bound only ties `minimumEffect`. `maxRegressions` rejects
 a candidate that makes more solved items worse than that count. The public
 benchmark policy leaves both unset, so its call plan is unchanged. The AppWorld
 playbook sets the headroom cap and a regression limit, and its decision file

@@ -20,12 +20,12 @@ import { hash, stableJson } from "./utils.js";
  * stays the ceiling, and it stays in force when nothing is left to gain.
  * With that cap, an omitted or zero `minimumDecisive` means the sign-test
  * ceiling, not an off guard. If headroom is below that ceiling and the lower
- * bound does not clear, the result stays `insufficient` only when the
- * bootstrap upper bound is still at or above `minimumEffect` and the point
- * estimate is not a loss. That is not a rejection. If the upper bound is
- * below `minimumEffect`, the result is a rejection. A short decisive count
- * uses the same upper bound, and a net loss is a rejection even when that
- * bound only ties `minimumEffect`. The lower bound is not relaxed.
+ * bound does not clear, the result stays `insufficient` when the bootstrap
+ * upper bound is still at or above `minimumEffect`. That is not a rejection.
+ * If the upper bound is below `minimumEffect`, the result is a rejection.
+ * A short decisive count is also a rejection when the point estimate is a
+ * net loss, even when the upper bound only ties `minimumEffect`. The lower
+ * bound is not relaxed.
  * `maxRegressions` rejects a candidate that makes more solved items worse
  * than that count. Omitted, the regression guard is off. Aggregate counts,
  * used only when no paired items are supplied, use a Newcombe interval built
