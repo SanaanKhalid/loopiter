@@ -796,12 +796,37 @@ class AcceptanceGateTest(unittest.TestCase):
             "af7f162b2ae90c8ba6787b8dec2650a37e9e87e2e562cb0f6dea276d081bd033",
         )
 
+    def test_rejection_excerpt_redacts_a_key_that_starts_the_next_line(self):
+        from loopiter.declared_secrets import redact_known_secrets
+
+        long_key = "".join(["sk-", "abcd", "efghijklmnop"])
+        proj_key = "".join(["sk-", "pro", "j-", "abcd", "efghijklmnop"])
+        ordinary = " ".join(
+            [
+                "risk-assessment",
+                "task-runner",
+                "desk-lamp",
+                "risk-assessmentsummary",
+                "task-scheduler-config",
+                "risk-based-approach-for-review",
+                "flask-restful-extension",
+            ]
+        )
+        self.assertEqual(redact_known_secrets(ordinary, []), ordinary)
+        self.assertIn(long_key, redact_known_secrets(f"key{long_key}", []))
+        for key in (long_key, proj_key):
+            for escape in ("\\n", "\\t"):
+                self.assertNotIn(key, redact_known_secrets(f"note{escape}{key}", []))
+            summary = rejection_summary(f"intro\n{key}")
+            self.assertNotIn(key, summary)
+            self.assertIn("[redacted]", summary)
+
     def test_rejection_summaries_redact_shaped_tokens_case_and_a_cut_marker(self):
         from loopiter.declared_secrets import redact_known_secrets, trim_partial_redaction_marker
 
         jwt = "".join(["eyJ", "hbGciOiJIUzI1NiJ9.", "eyJ", "zdWIiOiJ1c2VyIn0.", "signaturevalue"])
         aws = "".join(["AKIA", "ABCDEFGHIJKLMNOP"])
-        sk = "sk-baresecretvalue99"
+        sk = "".join(["sk-", "bare", "secretvalue99"])
         glued = rejection_summary(f"key{jwt} key{aws} {sk}")
         self.assertNotIn(jwt, glued)
         self.assertNotIn(aws, glued)

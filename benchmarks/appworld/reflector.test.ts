@@ -401,14 +401,29 @@ test("declared credential length matches code points and the shared trim", () =>
 test("shaped tokens glued to a word are redacted without a declared secret", () => {
   const jwt = ["eyJ", "hbGciOiJIUzI1NiJ9.", "eyJ", "zdWIiOiJ1c2VyIn0.", "signaturevalue"].join("");
   const aws = ["AKIA", "ABCDEFGHIJKLMNOP"].join("");
-  const sk = "sk-baresecretvalue99";
+  const sk = ["sk-", "bare", "secretvalue99"].join("");
+  const longKey = ["sk-", "abcd", "efghijklmnop"].join("");
+  const projKey = ["sk-", "pro", "j-", "abcd", "efghijklmnop"].join("");
   const text = redactStoredText(`key${jwt} key${aws} ${sk}`, []);
   assert.equal(text.includes(jwt), false);
   assert.equal(text.includes(aws), false);
   assert.equal(text.includes(sk), false);
-  const ordinary = "risk-assessment task-runner desk-lamp risk-assessmentsummary";
+  const ordinary = [
+    "risk-assessment",
+    "task-runner",
+    "desk-lamp",
+    "risk-assessmentsummary",
+    "task-scheduler-config",
+    "risk-based-approach-for-review",
+    "flask-restful-extension",
+  ].join(" ");
   assert.equal(redactStoredText(ordinary, []), ordinary);
-  assert.equal(redactStoredText(`key${sk}`, []).includes(sk), true);
+  assert.equal(redactStoredText(`key${longKey}`, []).includes(longKey), true);
+  for (const key of [longKey, projKey]) {
+    for (const escape of ["\\n", "\\t"]) {
+      assert.equal(redactStoredText(`note${escape}${key}`, []).includes(key), false);
+    }
+  }
 });
 
 test("every single-newline split of an 84-character secret is redacted", () => {

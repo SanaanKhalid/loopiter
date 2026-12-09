@@ -953,10 +953,20 @@ test("a lone surrogate proposal digest matches JSON.stringify", () => {
   );
 });
 
+test("a rejection excerpt redacts a key that starts the next line", () => {
+  const longKey = ["sk-", "abcd", "efghijklmnop"].join("");
+  const projKey = ["sk-", "pro", "j-", "abcd", "efghijklmnop"].join("");
+  for (const key of [longKey, projKey]) {
+    const summary = rejectionSummary(`intro\n${key}`);
+    assert.equal(summary.includes(key), false);
+    assert.match(summary, /\[redacted\]/);
+  }
+});
+
 test("rejection summaries redact shaped tokens, case changes, and a cut marker", () => {
   const jwt = ["eyJ", "hbGciOiJIUzI1NiJ9.", "eyJ", "zdWIiOiJ1c2VyIn0.", "signaturevalue"].join("");
   const aws = ["AKIA", "ABCDEFGHIJKLMNOP"].join("");
-  const sk = "sk-baresecretvalue99";
+  const sk = ["sk-", "bare", "secretvalue99"].join("");
   const glued = rejectionSummary(`key${jwt} key${aws} ${sk}`);
   assert.equal(glued.includes(jwt), false);
   assert.equal(glued.includes(aws), false);

@@ -961,14 +961,29 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
     def test_shaped_tokens_glued_to_a_word_are_redacted(self):
         jwt = "".join(["eyJ", "hbGciOiJIUzI1NiJ9.", "eyJ", "zdWIiOiJ1c2VyIn0.", "signaturevalue"])
         aws = "".join(["AKIA", "ABCDEFGHIJKLMNOP"])
-        sk = "sk-baresecretvalue99"
+        sk = "".join(["sk-", "bare", "secretvalue99"])
+        long_key = "".join(["sk-", "abcd", "efghijklmnop"])
+        proj_key = "".join(["sk-", "pro", "j-", "abcd", "efghijklmnop"])
         text = self.bridge.redact_trace(f"key{jwt} key{aws} {sk}", [])
         self.assertNotIn(jwt, text)
         self.assertNotIn(aws, text)
         self.assertNotIn(sk, text)
-        ordinary = "risk-assessment task-runner desk-lamp risk-assessmentsummary"
+        ordinary = " ".join(
+            [
+                "risk-assessment",
+                "task-runner",
+                "desk-lamp",
+                "risk-assessmentsummary",
+                "task-scheduler-config",
+                "risk-based-approach-for-review",
+                "flask-restful-extension",
+            ]
+        )
         self.assertEqual(self.bridge.redact_trace(ordinary, []), ordinary)
-        self.assertIn(sk, self.bridge.redact_trace(f"key{sk}", []))
+        self.assertIn(long_key, self.bridge.redact_trace(f"key{long_key}", []))
+        for key in (long_key, proj_key):
+            for escape in ("\\n", "\\t"):
+                self.assertNotIn(key, self.bridge.redact_trace(f"note{escape}{key}", []))
 
     def test_every_single_newline_split_of_an_84_character_secret_is_redacted(self):
         alphabet = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"

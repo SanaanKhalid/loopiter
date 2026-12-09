@@ -68,12 +68,20 @@ function redactCaseInsensitive(text: string, secrets: readonly string[]): string
   return redacted + text.slice(cursor);
 }
 
-/** JWT, AWS access key, and sk- shapes. A letter immediately before sk- is left alone. */
+/**
+ * JWT, AWS access key, and sk- shapes.
+ * A letter immediately before sk- is left alone, unless a backslash precedes
+ * that letter and the key runs at least 16 characters. That keeps a long key
+ * after escaped newline or tab text, and leaves a hyphenated word unchanged.
+ */
 export function redactShapedSecrets(text: string): string {
   return text
     .replace(/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[redacted]")
     .replace(/(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[redacted]")
-    .replace(/(?<![A-Za-z])sk-[A-Za-z0-9._~+/-]{8,}/g, "[redacted]");
+    .replace(
+      /(?<![A-Za-z])sk-[A-Za-z0-9._~+/-]{8,}|(?<=\\[A-Za-z])sk-[A-Za-z0-9._~+/-]{16,}/g,
+      "[redacted]",
+    );
 }
 
 /**
