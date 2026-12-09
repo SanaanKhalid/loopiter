@@ -821,6 +821,21 @@ class AcceptanceGateTest(unittest.TestCase):
             self.assertNotIn(key, summary)
             self.assertIn("[redacted]", summary)
 
+    def test_rejection_excerpt_redacts_a_declared_password_before_serialization(self):
+        quoted = 'p"ss\\word'
+        once = json.dumps(quoted)[1:-1]
+        twice = json.dumps(once)[1:-1]
+        for spelling in (quoted, once, twice):
+            parsed = json.loads(
+                rejection_summary({"meta": {"note": f"pw {spelling}"}, spelling: "kept"}, [quoted])
+            )
+            note = parsed["meta"]["note"]
+            self.assertNotIn(quoted, note)
+            self.assertNotIn(once, note)
+            self.assertNotIn(twice, note)
+            self.assertIn("[redacted]", note)
+            self.assertFalse(any(quoted in key or once in key or twice in key for key in parsed))
+
     def test_rejection_summaries_redact_shaped_tokens_case_and_a_cut_marker(self):
         from loopiter.declared_secrets import redact_known_secrets, trim_partial_redaction_marker
 
@@ -836,12 +851,6 @@ class AcceptanceGateTest(unittest.TestCase):
         changed = rejection_summary(f"see {secret.lower()} {encoded}", [secret])
         self.assertNotIn(secret.lower(), changed.lower())
         self.assertNotIn(encoded, changed)
-        quoted = 'p"ss\\word'
-        once = json.dumps(quoted)[1:-1]
-        twice = json.dumps(once)[1:-1]
-        nested = rejection_summary(twice, [quoted])
-        self.assertNotIn(twice, nested)
-        self.assertNotIn(quoted, nested)
         self.assertEqual(trim_partial_redaction_marker("Bearer [re"), "Bearer ")
         self.assertEqual(trim_partial_redaction_marker("done [redacted]"), "done [redacted]")
         summary = rejection_summary("a" * 230 + "Bearer [redacted]TAIL")

@@ -1225,6 +1225,25 @@ function redactSummarySecrets(text: string, secrets: readonly string[]): string 
 }
 
 /**
+ * Remove declared spellings from strings before canonical JSON escapes them again.
+ * Keys and values are both visited. A spelling that is already escaped stays
+ * matched, instead of gaining another escape in the excerpt.
+ */
+function redactProposalText(value: unknown, secrets: readonly string[]): unknown {
+  if (typeof value === "string") return redactKnownSecrets(value, secrets);
+  if (Array.isArray(value)) return value.map((item) => redactProposalText(item, secrets));
+  if (value !== null && typeof value === "object") {
+    const source = value as Record<string, unknown>;
+    const redacted: Record<string, unknown> = {};
+    for (const key of Object.keys(source)) {
+      redacted[redactKnownSecrets(key, secrets)] = redactProposalText(source[key], secrets);
+    }
+    return redacted;
+  }
+  return value;
+}
+
+/**
  * Keep at most `limit` code points. A known secret that would be cut in half
  * is dropped instead of leaving its prefix.
  */
@@ -1253,7 +1272,7 @@ function capSummary(text: string, secrets: readonly string[], limit: number): st
 }
 
 export function rejectionSummary(proposal: unknown, secrets: readonly string[] = []): string {
-  const cleaned = stripSummaryControls(stableJson(proposal));
+  const cleaned = stripSummaryControls(stableJson(redactProposalText(proposal, secrets)));
   const hidden = redactSummarySecrets(cleaned, secrets);
   const patterned = redactSummaryPatterns(hidden);
   return capSummary(patterned, secrets, REJECTION_SUMMARY_LIMIT);
