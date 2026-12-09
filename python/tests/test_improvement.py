@@ -416,6 +416,87 @@ class ImprovementTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ledger_blocks(seen[1], rejected_key))
         self.assertTrue(again["reason"] == "insufficient_decisive" or len(seen) == 2)
 
+    async def test_a_short_headroom_net_loss_is_ledgered_and_not_proposed_again(self):
+        self.setup_workflow({"name": "repeat", "scores": [0], "errors": 0})
+        self.data["validation"] = self.data["validation"][:10]
+        self.workflow.policy["minimum_validation_units"] = 10
+        self.workflow.policy["objective"] = {
+            **self.workflow.policy["objective"],
+            "acceptance": "confidence",
+            "minimum_effect": 0,
+            "minimum_improvement": 0,
+            "confidence": 0.9,
+            "bootstrap_samples": 500,
+            "bootstrap_seed": 17,
+            "decisive_floor": "headroom",
+        }
+        self.workflow.policy["maximum_proposal_calls"] = 1
+        self.workflow.policy["maximum_candidates"] = 1
+        self.workflow.policy["daily"] = {"model_requests": 20, "tokens": 5000, "deployments": 2}
+        seen = []
+        generation = {"n": 0}
+        base_dataset = self.workflow.dataset
+
+        async def dataset(context):
+            snapshot = await base_dataset(context)
+            generation["n"] += 1
+            n = generation["n"]
+            snapshot["optimization"] = [
+                {
+                    **row,
+                    "id": f"customer-train-{n}-{index}",
+                    "episode_id": f"ticket-train-{n}-{index}",
+                    "entity_id": f"person-train-{n}-{index}",
+                }
+                for index, row in enumerate(snapshot["optimization"])
+            ]
+            snapshot["validation"] = snapshot["validation"][:10]
+            return snapshot
+
+        async def propose(request, context):
+            seen.append(request.get("rejections") or {"entries": []})
+
+            async def call():
+                return {"value": [{"score": 0}], "tokens": 40}
+
+            return await context.meter(100, call)
+
+        async def evaluate(input_, _context):
+            cases = []
+            for index, row in enumerate(input_["examples"]):
+                if index == 0:
+                    cases.append({"id": row["id"], "baseline": 1, "candidate": 0})
+                elif index < 4:
+                    cases.append({"id": row["id"], "baseline": 0, "candidate": 0})
+                else:
+                    cases.append({"id": row["id"], "baseline": 1, "candidate": 1})
+            return {"cases": cases, "metrics": {"errors": 0}, "estimated_serving_cost": 1}
+
+        self.workflow = replace(self.workflow, dataset=dataset, propose=propose, evaluate=evaluate)
+        result = await self.controller().tick("classification")
+        for _ in range(8):
+            if result["reason"] == "validation_failed":
+                break
+            result = await self.controller().tick("classification")
+        self.assertEqual(result["state"], "no_improvement")
+        self.assertEqual(result["reason"], "validation_failed")
+        proposal_key = rejection_proposal_key({"score": 0})
+        listed = await self.loop.list("coordination", limit=10)
+        target = next(row for row in listed["items"] if str(row["id"]).startswith("target:"))
+        ledger = load_rejection_ledger(target["data"].get("rejections"))
+        self.assertEqual(len(ledger["entries"]), 1)
+        self.assertEqual(ledger["entries"][0]["proposal"], proposal_key)
+        self.assertEqual(ledger["entries"][0]["reason"], "below_minimum_effect")
+        again = await self.controller().tick("classification")
+        for _ in range(6):
+            if len(seen) >= 2:
+                break
+            again = await self.controller().tick("classification")
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(ledger_blocks(seen[1], proposal_key))
+        self.assertEqual(again["candidate_ids"], [])
+        self.assertEqual(again["reason"], "no_proposal")
+
     async def test_headroom_rejects_a_total_loss_three_times_and_then_pauses(self):
         self.setup_workflow({"name": "repeat", "scores": [0], "errors": 0})
         self.workflow.policy["objective"] = {
@@ -490,6 +571,74 @@ class ImprovementTests(unittest.IsolatedAsyncioTestCase):
         for entry in ledger["entries"]:
             self.assertEqual(entry["reason"], "below_minimum_effect")
             self.assertEqual(entry["summary"], "")
+
+    async def test_omitted_rejection_secrets_redact_harness_and_task_values(self):
+        harness = "harness-provider-secret"
+        task = "task-credential-value"
+        previous = os.environ.get("OPENAI_API_KEY")
+        os.environ["OPENAI_API_KEY"] = harness
+        try:
+            self.setup_workflow({"name": "repeat", "scores": [0], "errors": 0})
+            self.workflow.policy["objective"] = {
+                **self.workflow.policy["objective"],
+                "acceptance": "confidence",
+                "minimum_effect": 0,
+                "minimum_improvement": 0,
+                "confidence": 0.9,
+                "bootstrap_samples": 200,
+                "bootstrap_seed": 17,
+                "rejection_summary": True,
+            }
+            self.workflow.policy["maximum_proposal_calls"] = 1
+            self.workflow.policy["daily"] = {"model_requests": 20, "tokens": 5000, "deployments": 2}
+            self.workflow.policy["change_schema"]["properties"]["note"] = {
+                "type": "string",
+                "maxLength": 120,
+            }
+
+            async def propose(_request, context):
+                async def call():
+                    return {
+                        "value": [{"score": 0, "note": f"see {harness} and {task}"}],
+                        "tokens": 40,
+                    }
+
+                return await context.meter(100, call)
+
+            async def evaluate(input_, _context):
+                return {
+                    "cases": [
+                        {"id": row["id"], "baseline": 1, "candidate": 0}
+                        for row in input_["examples"]
+                    ],
+                    "metrics": {"errors": 0},
+                    "estimated_serving_cost": 1,
+                }
+
+            self.workflow = replace(
+                self.workflow,
+                propose=propose,
+                evaluate=evaluate,
+                task_credentials=lambda: [task],
+            )
+            result = await self.controller().tick("classification")
+            for _ in range(8):
+                if result["reason"] == "validation_failed":
+                    break
+                result = await self.controller().tick("classification")
+            self.assertEqual(result["reason"], "validation_failed")
+            listed = await self.loop.list("coordination", limit=10)
+            target = next(row for row in listed["items"] if str(row["id"]).startswith("target:"))
+            ledger = load_rejection_ledger(target["data"].get("rejections"))
+            summary = ledger["entries"][0]["summary"]
+            self.assertNotIn(harness, summary)
+            self.assertNotIn(task, summary)
+            self.assertIn("[redacted]", summary)
+        finally:
+            if previous is None:
+                os.environ.pop("OPENAI_API_KEY", None)
+            else:
+                os.environ["OPENAI_API_KEY"] = previous
 
     async def test_rejection_summary_is_opt_in_and_redacted(self):
         secret = "sk-rejectionsecretvalue"

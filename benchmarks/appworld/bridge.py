@@ -11,12 +11,14 @@ model credentials.
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import traceback
 import warnings
 from functools import lru_cache
@@ -130,10 +132,6 @@ _SECRET_KEYS = frozenset(
         "password_reset_code",
     }
 )
-# Same JWT shape the failure-detail rules use. Ordinary words are not matched.
-_JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
-
-
 def _secret_key(key: object) -> bool:
     name = str(key).strip().lower()
     if name in _SECRET_KEYS:
@@ -147,8 +145,13 @@ _CREDENTIAL_WHITESPACE = (
     "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
     "\u2028\u2029\u202f\u205f\u3000\ufeff"
 )
-# Both newline styles count. A long value keeps a bounded sample of split points.
-_NEWLINE_SPLIT_LIMIT = 16
+# One optional newline between characters. A doubled newline at one position does not match.
+_SHAPED_SECRETS = (
+    re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    re.compile(r"(?<![A-Za-z])sk-[A-Za-z0-9._~+/-]{8,}|sk-[A-Za-z0-9._~+/-]{16,}"),
+)
+_CLOSE_CREDENTIALS_MARK = "LOOPITER_CLOSE_CREDENTIALS "
 
 
 def _credential_text(value: object) -> str | None:
@@ -174,8 +177,9 @@ def _secret_spellings(secret: str) -> list[str]:
 
     That includes URL encoding, lowercase percent-hex, form encoding that uses
     ``+`` for a space, JSON escaping, base64 (standard and URL-safe, with and
-    without padding), and a copy split by one newline. Values shorter than 4
-    characters are left alone.
+    without padding). A single newline between characters is matched by the
+    redaction pattern, not listed here. Values shorter than 4 characters are
+    left alone.
     """
     from urllib.parse import quote
 
@@ -195,42 +199,21 @@ def _secret_spellings(secret: str) -> list[str]:
     escaped = json.dumps(secret, ensure_ascii=False)[1:-1]
     if escaped != secret and escaped not in forms:
         forms.append(escaped)
+    doubled = json.dumps(escaped, ensure_ascii=False)[1:-1]
+    if doubled not in (escaped, secret) and doubled not in forms:
+        forms.append(doubled)
     raw = secret.encode("utf-8")
     standard = base64.b64encode(raw).decode("ascii")
     urlsafe = base64.urlsafe_b64encode(raw).decode("ascii")
     for value in (standard, standard.rstrip("="), urlsafe, urlsafe.rstrip("=")):
         if len(value) >= 4 and value not in forms:
             forms.append(value)
-    newline_forms = 0
-    for index in _newline_split_indexes(len(secret)):
-        if newline_forms >= _NEWLINE_SPLIT_LIMIT:
-            break
-        for newline in ("\n", "\r\n"):
-            if newline_forms >= _NEWLINE_SPLIT_LIMIT:
-                break
-            split = secret[:index] + newline + secret[index:]
-            if split not in forms:
-                forms.append(split)
-            newline_forms += 1
     return forms
 
 
-def _newline_split_indexes(length: int) -> list[int]:
-    """Split points for a credential. At most half the newline-form cap, spread across the value."""
-    count = length - 1
-    if count <= 0:
-        return []
-    positions = max(1, _NEWLINE_SPLIT_LIMIT // 2)
-    if count <= positions:
-        return list(range(1, length))
-    if positions == 1:
-        return [length // 2]
-    indexes: list[int] = []
-    for step in range(positions):
-        index = 1 + round(step * (length - 2) / (positions - 1))
-        if index not in indexes:
-            indexes.append(index)
-    return indexes
+def _newline_tolerant(secret: str) -> str:
+    """One LF, CR, or CRLF between characters. A doubled break does not match."""
+    return "(?:\\r\\n|\\r|\\n)?".join(re.escape(char) for char in secret)
 
 
 def _add_secret(value: object, found: set[str]) -> None:
@@ -240,10 +223,11 @@ def _add_secret(value: object, found: set[str]) -> None:
 
 
 def _walk_secrets(value: object, found: set[str], depth: int, secret: bool = False) -> None:
-    """Collect string leaves under a secret-named key, at any depth.
+    """Collect string values under secret-named dict keys, at most six levels.
 
-    A string whose key is not secret-named, and that has no secret-named
-    ancestor, is left alone. That is a sibling, not a nested credential.
+    Only dict keys are secret names. A list keeps the parent flag and does not
+    name its own entries. A string nested deeper than six containers is not
+    collected.
     """
     if depth > 6 or value is None:
         return
@@ -357,7 +341,15 @@ HARNESS_SECRET_OPT_OUT_WARNING = (
     "An empty secrets list disables harness-secret redaction. "
     "Declared task credentials are still redacted."
 )
-_RAW_LOG_NAMES = frozenset({"environment_io.md", "api_calls.jsonl"})
+_CLOSE_WARNING_LIMIT = 500
+_REDACTION_MARKERS = ("[redacted]", "[REDACTED]")
+_OPT_OUT_WARNED = False
+
+
+def reset_harness_opt_out_warning() -> None:
+    """Test hook. A process warns at most once until this is called."""
+    global _OPT_OUT_WARNED
+    _OPT_OUT_WARNED = False
 
 
 def _env_secret_values(environ: object) -> list[str]:
@@ -382,7 +374,10 @@ def resolve_harness_secrets(explicit: object, environ: object | None = None) -> 
     if explicit is None:
         return _env_secret_values(source)
     if isinstance(explicit, (list, tuple, set)) and len(list(explicit)) == 0:
-        warnings.warn(HARNESS_SECRET_OPT_OUT_WARNING, stacklevel=2)
+        global _OPT_OUT_WARNED
+        if not _OPT_OUT_WARNED:
+            _OPT_OUT_WARNED = True
+            warnings.warn(HARNESS_SECRET_OPT_OUT_WARNING, stacklevel=2)
         return []
     if isinstance(explicit, (list, tuple, set)):
         return [item for item in explicit if isinstance(item, str)]
@@ -395,12 +390,16 @@ def _redaction_patterns(
 ) -> tuple[re.Pattern[str] | None, re.Pattern[str] | None]:
     """One exact pattern and one case-folded pattern for this credential set."""
     spellings: list[str] = []
+    tolerant: list[str] = []
     for secret in credentials:
         spellings.extend(_secret_spellings(secret))
+        if len(secret) >= 4:
+            tolerant.append(_newline_tolerant(secret))
     exact = None
-    ordered = sorted(set(spellings), key=len, reverse=True)
-    if ordered:
-        exact = re.compile("|".join(re.escape(item) for item in ordered))
+    parts = [re.escape(item) for item in sorted(set(spellings), key=len, reverse=True)]
+    parts.extend(tolerant)
+    if parts:
+        exact = re.compile("|".join(parts))
     raw = sorted(set(credentials), key=len, reverse=True)
     folded = re.compile("|".join(re.escape(item) for item in raw), re.IGNORECASE) if raw else None
     return exact, folded
@@ -411,7 +410,8 @@ def redact_trace(text: str, secrets: object) -> str:
 
     A declared credential is removed in every spelling, including a different case.
     An ordinary word that was declared is removed everywhere it appears.
-    A single newline split is covered. Two or more newlines are not.
+    A single ``\\n`` or ``\\r\\n`` between two adjacent characters is covered at
+    every split position. A doubled newline at one position is not.
     Base64 of the credential itself is covered. Base64 of a larger text that
     only contains the credential is not.
     """
@@ -427,7 +427,9 @@ def redact_trace(text: str, secrets: object) -> str:
     redacted = exact.sub("[redacted]", text) if exact is not None else text
     if folded is not None:
         redacted = folded.sub("[redacted]", redacted)
-    return _JWT.sub("[redacted]", redacted)
+    for pattern in _SHAPED_SECRETS:
+        redacted = pattern.sub("[redacted]", redacted)
+    return redacted
 
 
 def _union_credentials(*groups: object) -> list[str]:
@@ -437,23 +439,6 @@ def _union_credentials(*groups: object) -> list[str]:
             for item in group:
                 _add_secret(item, found)
     return sorted(found, key=lambda item: (-len(item), item))
-
-
-def is_raw_appworld_log(path: str) -> bool:
-    """Raw environment logs under experiments/outputs stay out of harness artifacts.
-
-    The same file name outside that directory is not treated as one of those logs.
-    """
-    normalized = str(path).replace("\\", "/")
-    marker = "experiments/outputs/"
-    at = normalized.find(marker)
-    if at == -1:
-        return False
-    rest = normalized[at + len(marker) :]
-    base = rest.rsplit("/", 1)[-1]
-    if base in _RAW_LOG_NAMES:
-        return True
-    return "logs" in rest.split("/")
 
 
 def plain_apps(value: object) -> dict:
@@ -573,15 +558,70 @@ class SessionWorker:
             close_fds=True,
             env=env,
         )
+        self._stderr_text = ""
+        self._stderr_lock = threading.Lock()
+        self._known: list[str] = []
+        stderr = self._proc.stderr
+
+        def _drain() -> None:
+            if stderr is None:
+                return
+            while True:
+                chunk = stderr.read(4096)
+                if not chunk:
+                    break
+                text = chunk.decode("utf-8", "replace")
+                with self._stderr_lock:
+                    self._stderr_text = (self._stderr_text + text)[-8000:]
+
+        self._stderr_thread = threading.Thread(
+            target=_drain, name="loopiter-worker-stderr", daemon=True
+        )
+        self._stderr_thread.start()
+
+    def remember_credentials(self, values: object) -> None:
+        if not isinstance(values, list):
+            return
+        known = getattr(self, "_known", None)
+        if not isinstance(known, list):
+            known = []
+            self._known = known
+        for item in values:
+            if isinstance(item, str) and item and item not in known:
+                known.append(item)
+
+    def remembered_credentials(self) -> list[str]:
+        known = getattr(self, "_known", [])
+        return list(known) if isinstance(known, list) else []
+
+    def close_credentials_from_stderr(self) -> list[str]:
+        if self._proc.poll() is not None and self._stderr_thread.is_alive():
+            self._stderr_thread.join(timeout=1)
+        with self._stderr_lock:
+            text = self._stderr_text
+        found = _credentials_marked(text)
+        for item in getattr(self, "_known", []):
+            if item not in found:
+                found.append(item)
+        return found
 
     def call(self, payload: dict) -> dict:
         if self._proc.stdin is None or self._proc.stdout is None:
             raise RuntimeError("Worker pipes are closed.")
-        self._proc.stdin.write((json.dumps(payload) + "\n").encode())
-        self._proc.stdin.flush()
+        if self._proc.poll() is not None:
+            raise attach_close_credentials(self, RuntimeError("Worker closed its result pipe."))
+        try:
+            self._proc.stdin.write((json.dumps(payload) + "\n").encode())
+            self._proc.stdin.flush()
+        except BrokenPipeError as error:
+            raise attach_close_credentials(self, error) from error
+        except OSError as error:
+            if error.errno == errno.EPIPE:
+                raise attach_close_credentials(self, error) from error
+            raise
         line = self._proc.stdout.readline()
         if not line:
-            raise RuntimeError("Worker closed its result pipe.")
+            raise attach_close_credentials(self, RuntimeError("Worker closed its result pipe."))
         parsed = json.loads(line.decode())
         if not isinstance(parsed, dict):
             raise RuntimeError("Worker result was not an object.")
@@ -619,7 +659,7 @@ class SessionWorker:
                 stop()
             except PermissionError as error:
                 text = " ".join(str(error).split()) or error.__class__.__name__
-                warning = warning or text[:500]
+                warning = warning or text
         try:
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
@@ -645,6 +685,9 @@ def open_world(task_id: str, experiment_name: str, source: object = "official") 
     NEXT_SESSION += 1
     session = f"{SESSION_PREFIX}-{NEXT_SESSION}"
     SESSIONS[session] = worker
+    remember = getattr(worker, "remember_credentials", None)
+    if callable(remember):
+        remember(result.get("credentials"))
     return {"session": session, **result}
 
 
@@ -656,7 +699,11 @@ def exec_code(session: str, code: str) -> dict:
         raise RuntimeError("Unknown environment session.")
     # The parent builds the protocol reply from this object. The worker's
     # stdout is not a protocol channel.
-    return worker.call({"op": "exec", "code": "" if code is None else str(code)})
+    result = worker.call({"op": "exec", "code": "" if code is None else str(code)})
+    remember = getattr(worker, "remember_credentials", None)
+    if callable(remember):
+        remember(result.get("credentials"))
+    return result
 
 
 def credentials_for(task_id: str, experiment_name: str, source: object = "official") -> dict:
@@ -695,20 +742,72 @@ def release_world(session: str) -> dict:
     return result if isinstance(result, dict) else {"released": True}
 
 
+def _credentials_marked(text: str) -> list[str]:
+    found: list[str] = []
+    for line in text.splitlines():
+        if not line.startswith(_CLOSE_CREDENTIALS_MARK):
+            continue
+        try:
+            parsed = json.loads(line[len(_CLOSE_CREDENTIALS_MARK) :])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, list):
+            found = [item for item in parsed if isinstance(item, str)]
+    return found
+
+
+def _emit_close_credentials(credentials: list[str]) -> None:
+    """A side channel. The result pipe can close before the reply is written."""
+    if "--worker" not in sys.argv or not credentials:
+        return
+    sys.stderr.write(_CLOSE_CREDENTIALS_MARK + json.dumps(credentials) + "\n")
+    sys.stderr.flush()
+
+
+def attach_close_credentials(worker: object, error: BaseException) -> BaseException:
+    """Keep credentials that were flushed even when the worker result pipe breaks."""
+    existing = getattr(error, "credentials", None)
+    if isinstance(existing, list) and any(isinstance(item, str) and item for item in existing):
+        return error
+    read = getattr(worker, "close_credentials_from_stderr", None)
+    found = read() if callable(read) else []
+    if not isinstance(found, list):
+        return error
+    creds = [item for item in found if isinstance(item, str) and item]
+    if not creds:
+        return error
+    if isinstance(error, BridgeError):
+        error.credentials = creds
+        return error
+    return BridgeError(str(error) or error.__class__.__name__, creds)
+
+
 def close_world(session: str) -> dict:
     worker = SESSIONS.pop(session, None)
-    if not isinstance(worker, SessionWorker):
+    if worker is None or not callable(getattr(worker, "call", None)):
         raise RuntimeError("Unknown environment session.")
     try:
         result = worker.call({"op": "close"})
+    except Exception as error:  # noqa: BLE001
+        attached = attach_close_credentials(worker, error)
+        if attached is error:
+            raise
+        raise attached from error
     finally:
-        warning = worker.close()
-    if warning:
-        existing = result.get("close_warning")
-        if isinstance(existing, str) and existing:
-            result["close_warning"] = f"{existing} {warning}"[:500]
-        else:
-            result["close_warning"] = warning
+        close = getattr(worker, "close", None)
+        warning = close() if callable(close) else None
+    creds = result.get("credentials") if isinstance(result, dict) else None
+    if not isinstance(creds, list):
+        remembered = getattr(worker, "remembered_credentials", None)
+        creds = remembered() if callable(remembered) else []
+    existing = result.get("close_warning") if isinstance(result, dict) else None
+    parts: list[str] = []
+    if isinstance(existing, str) and existing:
+        parts.append(existing)
+    if isinstance(warning, str) and warning:
+        parts.append(warning)
+    if parts:
+        result["close_warning"] = _cap_close_warning(" ".join(parts), creds)
     return result
 
 
@@ -995,7 +1094,16 @@ def worker_exec(code: str) -> dict:
     output = world.execute("" if code is None else str(code))  # type: ignore[attr-defined]
     if output is None:
         output = ""
-    return {"output": str(output), "completed": bool(world.task_completed())}  # type: ignore[attr-defined]
+    current: list[str] = []
+    try:
+        current = task_credentials(world)
+    except Exception:  # noqa: BLE001
+        current = []
+    return {
+        "output": str(output),
+        "completed": bool(world.task_completed()),  # type: ignore[attr-defined]
+        "credentials": current,
+    }
 
 
 def _close_world(world: object) -> str | None:
@@ -1003,8 +1111,65 @@ def _close_world(world: object) -> str | None:
         world.close()  # type: ignore[attr-defined]
     except Exception as error:  # noqa: BLE001
         text = " ".join(str(error).split()) or error.__class__.__name__
-        return text[:500]
+        return text
     return None
+
+
+def _trim_partial_redaction_marker(text: str) -> str:
+    """Drop a cut that lands inside ``[redacted]``, the same rule as a rejection summary."""
+    chars = list(text)
+    end = len(chars)
+    for _ in range(len(_REDACTION_MARKERS) + 1):
+        head = "".join(chars[:end])
+        trim = 0
+        for marker in _REDACTION_MARKERS:
+            max_len = min(len(marker) - 1, len(head))
+            for length in range(max_len, 0, -1):
+                if not head.endswith(marker[:length]):
+                    continue
+                trim = max(trim, length)
+                break
+        if trim == 0:
+            break
+        end -= trim
+    return "".join(chars[: max(0, end)])
+
+
+def _cap_close_warning(text: str, secrets: object, limit: int = _CLOSE_WARNING_LIMIT) -> str:
+    """Redact the full warning, then keep at most ``limit`` code points.
+
+    A declared spelling or a ``[redacted]`` marker that would be split by that
+    cut is dropped instead of leaving a raw prefix.
+    """
+    redacted = redact_trace(text, secrets)
+    chars = list(redacted)
+    if len(chars) <= limit:
+        return redacted
+    found: list[str] = []
+    if isinstance(secrets, (list, tuple, set)):
+        for item in secrets:
+            credential = _credential_text(item)
+            if credential and credential not in found:
+                found.append(credential)
+    spellings = [form for secret in found for form in _secret_spellings(secret)]
+    end = limit
+    for _ in range(len(spellings) + 1):
+        head = "".join(chars[:end])
+        trim = 0
+        for spelling in spellings:
+            max_len = min(len(spelling) - 1, len(head))
+            for length in range(max_len, 0, -1):
+                if not head.endswith(spelling[:length]):
+                    continue
+                rest = "".join(chars[end : end + len(spelling) - length])
+                if rest != spelling[length:]:
+                    continue
+                trim = max(trim, length)
+                break
+        if trim == 0:
+            break
+        end -= trim
+    return _trim_partial_redaction_marker("".join(chars[: max(0, end)]))
 
 
 CHECK_TEXT_LIMIT = 8_000
@@ -1102,6 +1267,9 @@ def worker_close() -> dict:
         except Exception:  # noqa: BLE001
             pass
         worker_state["close_credentials"] = credentials
+        # Flushed before the world close and the stdout reply. A kill before
+        # this line still loses credentials learned only at close.
+        _emit_close_credentials(credentials if isinstance(credentials, list) else [])
         warning = _close_world(world)
         worker_state.pop("world", None)
         worker_state.pop("credentials", None)
@@ -1123,7 +1291,7 @@ def worker_close() -> dict:
     if checks is not None:
         result["checks"] = checks
     if warning:
-        result["close_warning"] = redact_trace(warning, credentials)[:500]
+        result["close_warning"] = _cap_close_warning(warning, credentials)
     worker_state.pop("close_credentials", None)
     return result
 

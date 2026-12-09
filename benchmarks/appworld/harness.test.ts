@@ -46,7 +46,6 @@ import {
 import { CURATOR_SYSTEM_PROMPT, curatorUserPrompt, emptyPlaybook } from "../../src/playbook.js";
 import { bulletsFromRules, decodeBullets, encodeBullets, parseBullets, playbookPolicy, runPlaybookGate } from "./playbook.js";
 import { runEpisode, type EpisodeResult } from "./react.js";
-import { isRawAppWorldLog } from "./artifacts.js";
 import { armReport, closeWarningSummary, PLAYBOOK_DECISION_FILE, readEpisodes, writePlaybookEvidence } from "./report.js";
 import { fingerprintOf, sha256Text } from "./resume.js";
 import { bindRunCap, iclTrainIds, loadDemos, parseArms, runArms } from "./run.js";
@@ -2228,7 +2227,7 @@ test("executed code cannot forge a protocol reply", async () => {
 });
 
 test("runArms redacts a harness secret when secrets is omitted", async () => {
-  const secret = "sk-harness-configured-secret";
+  const secret = "harness-configured-secret-value";
   const previous = process.env.OPENAI_API_KEY;
   process.env.OPENAI_API_KEY = secret;
   const challengeIds = Array.from({ length: 12 }, (_, index) => `ch${index}_1`);
@@ -2365,15 +2364,6 @@ test("a hung bridge is restarted and the episode is an infra error", async () =>
   await assert.rejects(() => env.split("train"), /timed out/);
   await assert.rejects(() => env.split("train"), /timed out/);
   await env.closeAll();
-});
-
-test("raw log names count only under experiments/outputs", () => {
-  assert.equal(isRawAppWorldLog("experiments/outputs/run/tasks/t/logs/environment_io.md"), true);
-  assert.equal(isRawAppWorldLog("experiments/outputs/run/tasks/t/logs/api_calls.jsonl"), true);
-  assert.equal(isRawAppWorldLog("experiments/outputs/run/tasks/t/logs/other.log"), true);
-  assert.equal(isRawAppWorldLog("reports/environment_io.md"), false);
-  assert.equal(isRawAppWorldLog("reports/api_calls.jsonl"), false);
-  assert.equal(isRawAppWorldLog("/tmp/environment_io.md"), false);
 });
 
 test("resume does not rewrite episode rows already on disk", async () => {

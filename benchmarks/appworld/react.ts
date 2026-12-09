@@ -1,4 +1,3 @@
-import { Buffer } from "node:buffer";
 import { experimentName, type ArmName } from "./constants.js";
 import type { EnvClient, RequirementCheck, TaskScore } from "./env.js";
 import {
@@ -9,7 +8,7 @@ import {
   type ChatMessage,
   type TaskView,
 } from "./messages.js";
-import { redactSecrets } from "../kb-qa/live.js";
+import { redactKnownSecrets, secretSpellings } from "../../src/declared-secrets.js";
 import {
   AuthStop,
   CapStop,
@@ -179,6 +178,7 @@ export async function runEpisode(input: {
       const code = extractPython(reply.text);
       messages = [...messages, { role: "assistant", content: reply.text }];
       const executed = await input.env.exec(opened.sessionId, code);
+      absorbCredentials(executed.credentials);
       completed = executed.completed;
       if (recordTrace) {
         trace.push({
@@ -213,82 +213,7 @@ export async function runEpisode(input: {
   }
 }
 
-/** Same shape as the failure-detail JWT rule. Values next to ordinary words are left alone. */
-const STORED_JWT = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
-
-const MIN_DECLARED_SECRET = 4;
-/** Both newline styles count. Matches the bridge cap. */
-const NEWLINE_SPLIT_LIMIT = 16;
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
-}
-
-function percentLower(encoded: string): string {
-  return encoded.replace(/%[0-9A-F]{2}/g, (token) => token.toLowerCase());
-}
-
-function codePointLength(value: string): number {
-  return [...value].length;
-}
-
-/**
- * Spellings of one declared secret. Values shorter than 4 code points are left alone.
- * Includes URL encoding, lowercase percent-hex, form encoding that uses + for a
- * space, JSON escaping, base64 (standard and URL-safe, with and without padding),
- * and a copy split by one newline.
- */
-export function secretSpellings(secret: string): string[] {
-  const points = [...secret];
-  if (points.length < MIN_DECLARED_SECRET) return [];
-  const forms = new Set<string>([secret]);
-  const encoded = encodeURIComponent(secret);
-  const lower = percentLower(encoded);
-  if (encoded !== secret) forms.add(encoded);
-  if (lower !== encoded) forms.add(lower);
-  if (encoded.includes("%20")) {
-    forms.add(encoded.replaceAll("%20", "+"));
-    forms.add(lower.replaceAll("%20", "+"));
-  }
-  const escaped = JSON.stringify(secret).slice(1, -1);
-  if (escaped !== secret) forms.add(escaped);
-  const standard = Buffer.from(secret, "utf8").toString("base64");
-  const url = standard.replaceAll("+", "-").replaceAll("/", "_");
-  for (const value of [standard, standard.replace(/=+$/u, ""), url, url.replace(/=+$/u, "")]) {
-    if (value.length >= MIN_DECLARED_SECRET) forms.add(value);
-  }
-  let newlineForms = 0;
-  for (const index of newlineSplitIndexes(points.length)) {
-    const head = points.slice(0, index).join("");
-    const tail = points.slice(index).join("");
-    for (const newline of ["\n", "\r\n"]) {
-      if (newlineForms >= NEWLINE_SPLIT_LIMIT) break;
-      forms.add(`${head}${newline}${tail}`);
-      newlineForms += 1;
-    }
-  }
-  return [...forms];
-}
-
-/** Split points for a credential. At most half the newline-form cap, spread across the value. */
-function newlineSplitIndexes(length: number): number[] {
-  const count = length - 1;
-  if (count <= 0) return [];
-  const positions = Math.max(1, Math.floor(NEWLINE_SPLIT_LIMIT / 2));
-  if (count <= positions) return Array.from({ length: count }, (_, index) => index + 1);
-  if (positions === 1) return [Math.floor(length / 2)];
-  const indexes: number[] = [];
-  for (let step = 0; step < positions; step += 1) {
-    const index = 1 + Math.round((step * (length - 2)) / (positions - 1));
-    if (!indexes.includes(index)) indexes.push(index);
-  }
-  return indexes;
-}
-
-/** Python's IGNORECASE matches U+0130 as i. The regex flag here does not, so fold it first. */
-function foldDottedI(value: string): string {
-  return value.replaceAll("\u0130", "i");
-}
+export { secretSpellings };
 
 function credentialsOn(error: unknown): readonly string[] | undefined {
   if (!error || typeof error !== "object" || !("credentials" in error)) return undefined;
@@ -297,35 +222,14 @@ function credentialsOn(error: unknown): readonly string[] | undefined {
   return value.filter((item): item is string => typeof item === "string");
 }
 
-function redactCaseInsensitive(text: string, secrets: readonly string[]): string {
-  const ordered = [...new Set(secrets.filter((secret) => codePointLength(secret) >= MIN_DECLARED_SECRET))].sort(
-    (left, right) => codePointLength(right) - codePointLength(left),
-  );
-  if (ordered.length === 0) return text;
-  const folded = foldDottedI(text);
-  const pattern = new RegExp(ordered.map((secret) => escapeRegExp(foldDottedI(secret))).join("|"), "giu");
-  const matches = folded.matchAll(pattern);
-  let redacted = "";
-  let cursor = 0;
-  for (const match of matches) {
-    const start = match.index;
-    if (start === undefined) continue;
-    const end = start + match[0].length;
-    redacted += text.slice(cursor, start) + "[redacted]";
-    cursor = end;
-  }
-  if (cursor === 0) return text;
-  return redacted + text.slice(cursor);
-}
-
 /**
  * A declared credential is removed everywhere it appears, including when the
  * value is an ordinary word. That is accepted. Case-changed copies are included.
+ * One newline between two characters is covered at every split position.
+ * Shaped tokens are removed even when no secret was declared.
  */
 export function redactStoredText(text: string, secrets: readonly string[]): string {
-  const eligible = secrets.filter((secret) => codePointLength(secret) >= MIN_DECLARED_SECRET);
-  const exact = redactSecrets(text, eligible.flatMap(secretSpellings));
-  return redactCaseInsensitive(exact, eligible).replace(STORED_JWT, "[redacted]");
+  return redactKnownSecrets(text, secrets);
 }
 
 function storedText(text: string, secrets: readonly string[]): string {

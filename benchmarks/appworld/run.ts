@@ -48,6 +48,7 @@ import {
   paceFromEnv,
   pricesFromEnv,
   reasoningEffortOf,
+  resetHarnessSecretOptOutWarning,
   resolveHarnessSecrets,
   secretValues,
   usdToMicro,
@@ -154,6 +155,7 @@ export async function bindRunCap(
 export async function runArms(options: RunOptions): Promise<RunResult> {
   // Warn here when the caller opted out. Children see the same explicit list.
   // An omitted list is left unset so each episode reads the harness default.
+  resetHarnessSecretOptOutWarning();
   if (options.secrets !== undefined) resolveHarnessSecrets(options.secrets);
   if (!options.arms.includes("baseline"))
     throw new Error("The baseline arm is required.");

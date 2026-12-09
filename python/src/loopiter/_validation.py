@@ -157,15 +157,32 @@ def canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+def _escape_lone_surrogates(text: str) -> str:
+    """JSON.stringify writes a lone surrogate as ``\\udXXX``. ``dumps`` leaves the unit raw."""
+    pieces: list[str] = []
+    for char in text:
+        code = ord(char)
+        if 0xD800 <= code <= 0xDFFF:
+            pieces.append(f"\\u{code:04x}")
+        else:
+            pieces.append(char)
+    return "".join(pieces)
+
+
 def proposal_canonical(value: Any) -> str:
-    """Proposal digest JSON. Raw UTF-8 and -0 written as 0, matching Node stableJson."""
-    return json.dumps(
+    """Proposal digest JSON. Raw UTF-8 and -0 written as 0, matching Node stableJson.
+
+    A lone surrogate is escaped the way ``JSON.stringify`` escapes it. A paired
+    non-BMP character stays a character.
+    """
+    dumped = json.dumps(
         _normalize_signed_zero(value),
         sort_keys=True,
         separators=(",", ":"),
         allow_nan=False,
         ensure_ascii=False,
     )
+    return _escape_lone_surrogates(dumped)
 
 
 def fingerprint(value: Any) -> str:

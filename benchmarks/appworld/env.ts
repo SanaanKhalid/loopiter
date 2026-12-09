@@ -11,6 +11,8 @@ export type RequirementCheck = ReflectorCheck;
 export interface ExecResult {
   output: string;
   completed: boolean;
+  /** Credentials learned while the task was open. Used if close cannot reply. */
+  credentials?: readonly string[];
 }
 
 export interface TaskScore {
@@ -293,6 +295,7 @@ export class PythonEnv implements EnvClient {
     return {
       output: asString(result.output, "output"),
       completed: result.completed === true,
+      ...credentialFields(result.credentials),
     };
   }
 

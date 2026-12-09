@@ -47,7 +47,13 @@ import {
 } from "./constants.js";
 import type { EnvClient } from "./env.js";
 import { appendSystem, playbookBlock, taskCredentialValue, type ChatMessage, type TaskView } from "./messages.js";
-import { CapStop, resolveHarnessSecrets, type ChatModel, type ModelCallContext } from "./model.js";
+import {
+  CapStop,
+  resetHarnessSecretOptOutWarning,
+  resolveHarnessSecrets,
+  type ChatModel,
+  type ModelCallContext,
+} from "./model.js";
 import { redactStoredText, runEpisode, type EpisodeResult, type EpisodeSplit } from "./react.js";
 import {
   assembleReflectorPrompt,
@@ -437,6 +443,7 @@ export async function runPlaybookGate(input: {
   /** Discard a merge that removes more than this share of the current bullets. Default 0.5. */
   maxRemovalFraction?: number;
 }): Promise<PlaybookGate> {
+  resetHarnessSecretOptOutWarning();
   const harnessSecrets = resolveHarnessSecrets(input.secrets);
   const episodeSecrets = input.secrets !== undefined ? { secrets: harnessSecrets } : {};
   const summarySecrets: string[] = [];
