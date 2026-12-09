@@ -259,6 +259,7 @@ class ImprovementWorkflow:
     deployment: Any
     observe: Callable
     rollout: Any = None
+    rejection_secrets: Callable[[], list] | None = None
 
 
 class ImprovementController:
@@ -1866,6 +1867,9 @@ class ImprovementController:
     async def _rejection_edits(self, w, rows):
         if w.policy["objective"].get("acceptance") != "confidence":
             return []
+        include_summary = w.policy["objective"].get("rejection_summary") is True
+        reader = getattr(w, "rejection_secrets", None)
+        secrets = list(reader()) if include_summary and reader is not None else []
         edits = []
         for cid, gate in rows:
             if gate["outcome"] != "rejected" or not is_rejection_reason(gate["reason"]):
@@ -1875,20 +1879,22 @@ class ImprovementController:
                 continue
             evidence = candidate.get("evidence")
             stored_key = evidence.get("proposal_key") if isinstance(evidence, dict) else None
-            edits.append(
-                rejection_edit(
-                    None,
-                    gate["reason"],
-                    gate["improvement"],
-                    gate["lower"],
-                    gate["upper"],
-                    gate["decisive"],
-                    gate["required"],
-                    gate["regressions"],
-                    gate["sample_count"],
-                    proposal_key=stored_key or rejection_proposal_key(candidate["proposed_change"]),
-                )
+            proposal = candidate["proposed_change"]
+            edit = rejection_edit(
+                proposal if include_summary else None,
+                gate["reason"],
+                gate["improvement"],
+                gate["lower"],
+                gate["upper"],
+                gate["decisive"],
+                gate["required"],
+                gate["regressions"],
+                gate["sample_count"],
+                include_summary=include_summary,
+                proposal_key=stored_key or rejection_proposal_key(proposal),
+                secrets=secrets,
             )
+            edits.append(edit)
         return edits
 
     async def _retention_ledger(self, w):

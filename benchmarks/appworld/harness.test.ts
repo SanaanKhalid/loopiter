@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import type { Readable } from "node:stream";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -47,7 +47,7 @@ import { CURATOR_SYSTEM_PROMPT, curatorUserPrompt, emptyPlaybook } from "../../s
 import { bulletsFromRules, decodeBullets, encodeBullets, parseBullets, playbookPolicy, runPlaybookGate } from "./playbook.js";
 import { runEpisode, type EpisodeResult } from "./react.js";
 import { isRawAppWorldLog } from "./artifacts.js";
-import { armReport, closeWarningSummary, readEpisodes } from "./report.js";
+import { armReport, closeWarningSummary, PLAYBOOK_DECISION_FILE, readEpisodes, writePlaybookEvidence } from "./report.js";
 import { fingerprintOf, sha256Text } from "./resume.js";
 import { bindRunCap, iclTrainIds, loadDemos, parseArms, runArms } from "./run.js";
 import { resolveSandbox, sandboxProfile, sbplRegex, sbplString } from "./sandbox.js";
@@ -253,6 +253,18 @@ test("playbook candidate is proposed, gated, and scored only when it is not the 
   assert.ok(env.solutionCalls.length > 0);
   assert.ok(env.solutionCalls.every((id) => id.startsWith("train_")));
   assert.deepEqual(env.splitCalls, ["train", "dev", "test_normal"]);
+  const candidateRows = (await readFile(join(directory, "episodes.jsonl"), "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { arm: string; split: string; candidateHash: string })
+    .filter((row) => row.arm === "playbook" && (row.split === "validation" || row.split === "audit" || row.split === "held-out"));
+  assert.ok(candidateRows.length > 1);
+  const candidateHashes = new Set(candidateRows.map((row) => row.candidateHash));
+  assert.equal(candidateHashes.size, 1);
+  const savedGate = JSON.parse(await readFile(join(directory, "playbook-gate.json"), "utf8")) as {
+    candidateHash: string;
+  };
+  assert.equal(savedGate.candidateHash, candidateRows[0]?.candidateHash);
   const rejectedDir = await mkdtemp(join(tmpdir(), "appworld-reuse-"));
   const rejected = await runArms({
     env: new FakeEnv(catalog()),
@@ -465,6 +477,119 @@ test("the curator request shows the current playbook and the lessons", async () 
   ]);
 });
 
+test("a rejected playbook edit is redacted and the next curator is told not to repeat it", async () => {
+  const secret = "sk-rejectionsecretvalue";
+  const ids = {
+    optimization: ["train_000", "train_001", "train_002", "train_003", "train_004"],
+    validation: ["dev_000", "dev_001", "dev_002", "dev_003", "dev_004"],
+    audit: ["dev_028", "dev_029", "dev_030", "dev_031", "dev_032"],
+  };
+  const prompts: string[] = [];
+  const model = () =>
+    new FakeChatModel((messages) => {
+      const blob = messages.map((message) => message.content).join("\n");
+      if (blob.includes("You are the curator")) {
+        prompts.push(messages.find((message) => message.role === "user")?.content ?? "");
+        return JSON.stringify({
+          operations: [{ type: "ADD", section: "lessons", text: `Use ${secret}.` }],
+        });
+      }
+      if (blob.includes("You are the reflector")) return "Paginate list endpoints.";
+      if (blob.includes("Playbook:")) return "```python\nprint(1)\n```";
+      return "```python\napis.supervisor.complete_task()\n```";
+    });
+  const input = {
+    ids,
+    maxSteps: 1,
+    concurrency: 1,
+    baselineMessages: async () => [{ role: "user" as const, content: "baseline" }],
+    perCallTokens: 8_000,
+  };
+  const first = await runPlaybookGate({ env: new FakeEnv(catalog()), model: model(), ...input });
+  assert.equal(first.state, "no_improvement");
+  const entry = first.evidence.decision.rejections.entries[0];
+  assert.ok(entry);
+  assert.ok(entry.summary.length > 0);
+  assert.equal(entry.summary.includes(secret), false);
+  assert.match(entry.summary, /REDACTED|redacted/);
+  assert.equal(prompts.some((prompt) => prompt.includes("Do not repeat a rejected edit")), false);
+  prompts.length = 0;
+  await runPlaybookGate({
+    env: new FakeEnv(catalog()),
+    model: model(),
+    ...input,
+    priorRejections: first.evidence.decision.rejections,
+  });
+  assert.match(prompts[0] ?? "", /Do not repeat a rejected edit/);
+  assert.equal((prompts[0] ?? "").includes(secret), false);
+  assert.match(prompts[0] ?? "", /REDACTED|redacted/);
+});
+
+test("a task password and a plain harness key stay out of a rejected summary", async () => {
+  const password = "welcomepass";
+  const harnessKey = "plainharnesskey99";
+  const ids = {
+    optimization: ["train_000", "train_001", "train_002", "train_003", "train_004"],
+    validation: ["dev_000", "dev_001", "dev_002", "dev_003", "dev_004"],
+    audit: ["dev_028", "dev_029", "dev_030", "dev_031", "dev_032"],
+  };
+  const prompts: string[] = [];
+  const model = () =>
+    new FakeChatModel((messages) => {
+      const blob = messages.map((message) => message.content).join("\n");
+      if (blob.includes("You are the curator")) {
+        prompts.push(messages.find((message) => message.role === "user")?.content ?? "");
+        return JSON.stringify({
+          operations: [{ type: "ADD", section: "lessons", text: `Use ${password} via ${harnessKey}.` }],
+        });
+      }
+      if (blob.includes("You are the reflector")) return "Paginate list endpoints.";
+      if (blob.includes("Playbook:")) return "```python\nprint(1)\n```";
+      return "```python\napis.supervisor.complete_task()\n```";
+    });
+  const env = () =>
+    new FakeEnv(catalog(), () => ({
+      instruction: "Complete the task.",
+      successOnComplete: true,
+      credentials: [password],
+    }));
+  const input = {
+    ids,
+    maxSteps: 1,
+    concurrency: 1,
+    baselineMessages: async () => [{ role: "user" as const, content: "baseline" }],
+    perCallTokens: 8_000,
+    secrets: [harnessKey],
+  };
+  const first = await runPlaybookGate({ env: env(), model: model(), ...input });
+  assert.equal(first.state, "no_improvement");
+  const summary = first.evidence.decision.rejections.entries[0]?.summary ?? "";
+  const decision = JSON.stringify(first.evidence.decision);
+  const directory = await mkdtemp(join(tmpdir(), "playbook-redact-"));
+  try {
+    await writePlaybookEvidence(directory, first.evidence);
+    const file = await readFile(join(directory, PLAYBOOK_DECISION_FILE), "utf8");
+    prompts.length = 0;
+    await runPlaybookGate({
+      env: env(),
+      model: model(),
+      ...input,
+      priorRejections: first.evidence.decision.rejections,
+    });
+    const prompt = prompts[0] ?? "";
+    for (const secret of [password, harnessKey]) {
+      assert.equal(summary.includes(secret), false, secret);
+      assert.equal(decision.includes(secret), false, secret);
+      assert.equal(file.includes(secret), false, secret);
+      assert.equal(prompt.includes(secret), false, secret);
+    }
+    assert.match(summary, /\[redacted\]/);
+    assert.match(prompt, /Do not repeat a rejected edit/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("seed bullets survive a curator pass that only adds", async () => {
   const seeds = ["Paginate list calls.", "Read the API docs."];
   const added = "Finish with complete_task.";
@@ -549,6 +674,88 @@ test("seed bullets survive a curator pass that only adds", async () => {
   assert.deepEqual(
     removed.evidence.candidate.bullets.map((bullet) => bullet.text),
     seeds,
+  );
+});
+
+test("an add that does not fit is not proposed", async () => {
+  const seed = "k".repeat(63_800);
+  const ids = {
+    optimization: ["train_000", "train_001", "train_002", "train_003", "train_004"],
+    validation: ["dev_000", "dev_001", "dev_002", "dev_003", "dev_004"],
+    audit: ["dev_028", "dev_029", "dev_030", "dev_031", "dev_032"],
+  };
+  const gate = await runPlaybookGate({
+    env: new FakeEnv(catalog()),
+    model: new FakeChatModel((messages) => {
+      const blob = messages.map((message) => message.content).join("\n");
+      if (blob.includes("You are the curator"))
+        return JSON.stringify({ operations: [{ type: "ADD", section: "lessons", text: "A new lesson." }] });
+      if (blob.includes("You are the reflector")) return "Lists were truncated.";
+      return "```python\nprint(1)\n```";
+    }),
+    ids,
+    maxSteps: 1,
+    concurrency: 1,
+    baselineMessages: async () => [{ role: "user", content: "baseline" }],
+    perCallTokens: 8_000,
+    seed: "strong",
+    initialBullets: [seed],
+  });
+  assert.equal(gate.state, "no_improvement");
+  assert.deepEqual(
+    gate.evidence.candidate.bullets.map((bullet) => bullet.text),
+    [seed],
+  );
+  assert.equal(gate.evidence.candidate.bullets[0]?.id, "b-00001");
+});
+
+test("an edit, a removal, and a partial fit are still proposed", async () => {
+  const ids = {
+    optimization: ["train_000", "train_001", "train_002", "train_003", "train_004"],
+    validation: ["dev_000", "dev_001", "dev_002", "dev_003", "dev_004"],
+    audit: ["dev_028", "dev_029", "dev_030", "dev_031", "dev_032"],
+  };
+  const gateFor = (initialBullets: string[], operations: unknown[]) =>
+    runPlaybookGate({
+      env: new FakeEnv(catalog()),
+      model: new FakeChatModel((messages) => {
+        const blob = messages.map((message) => message.content).join("\n");
+        if (blob.includes("You are the curator")) return JSON.stringify({ operations });
+        if (blob.includes("You are the reflector")) return "Lists were truncated.";
+        return "```python\nprint(1)\n```";
+      }),
+      ids,
+      maxSteps: 1,
+      concurrency: 1,
+      baselineMessages: async () => [{ role: "user", content: "baseline" }],
+      perCallTokens: 8_000,
+      seed: "strong",
+      initialBullets,
+    });
+  const edited = await gateFor(["Keep the seed."], [
+    { type: "EDIT", id: "b-00001", text: "Read the docs first." },
+  ]);
+  assert.equal(edited.evidence.candidate.bullets[0]?.text, "Read the docs first.");
+  const removed = await gateFor(
+    ["Keep this seed.", "Drop this seed."],
+    [{ type: "REMOVE", id: "b-00002" }],
+  );
+  assert.deepEqual(
+    removed.evidence.candidate.bullets.map((bullet) => bullet.text),
+    ["Keep this seed."],
+  );
+  const seed = "k".repeat(60_000);
+  const kept = "m".repeat(2_000);
+  const partial = await gateFor(
+    [seed],
+    [
+      { type: "ADD", section: "lessons", text: kept },
+      { type: "ADD", section: "lessons", text: "n".repeat(2_000) },
+    ],
+  );
+  assert.deepEqual(
+    partial.evidence.candidate.bullets.map((bullet) => bullet.text),
+    [seed, kept],
   );
 });
 
@@ -644,6 +851,7 @@ test("a playbook bullet is not bound by the prompt cap", () => {
   assert.equal(policy.objective.acceptance, "confidence");
   assert.equal(policy.objective.decisiveFloor, "headroom");
   assert.equal(policy.objective.maxRegressions, 1);
+  assert.equal(policy.objective.rejectionSummary, true);
   const sized = playbookPolicy({ perCallTokens: 8_000, maxSteps: 1, optimization: 9, validation: 6, audit: 6 });
   assert.equal(policy.minimumValidationUnits, VALIDATION_COUNT);
   assert.equal(policy.minimumAuditUnits, AUDIT_COUNT);

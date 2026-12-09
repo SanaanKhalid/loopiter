@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import type { LivePrices } from "../kb-qa/live.js";
 import { DROPPED_ATTEMPT_OUTPUT_TOKENS, type TaskSource } from "./constants.js";
 import { loadPlaybook, type PlaybookBullet } from "../../src/playbook.js";
-import type { PlaybookGate } from "./playbook.js";
+import { hashPlaybookBullets, type PlaybookGate } from "./playbook.js";
 
 export interface RunFingerprint {
   arms: readonly string[];
@@ -129,7 +129,7 @@ export function savedGateFrom(
     state: gate.state,
     reason: gate.reason,
     bullets,
-    candidateHash: sha256Text(JSON.stringify(bullets)),
+    candidateHash: hashPlaybookBullets(bullets),
     servedBaseline: gate.servedBaseline,
     incumbent: gate.evidence.decision.incumbent,
     reuseHeldOutFrom: gate.reuseHeldOutFrom,

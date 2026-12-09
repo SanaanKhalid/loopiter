@@ -46,7 +46,7 @@ import {
   type ArmName,
 } from "./constants.js";
 import type { EnvClient } from "./env.js";
-import { appendSystem, playbookBlock, type ChatMessage, type TaskView } from "./messages.js";
+import { appendSystem, playbookBlock, taskCredentialValue, type ChatMessage, type TaskView } from "./messages.js";
 import { CapStop, resolveHarnessSecrets, type ChatModel, type ModelCallContext } from "./model.js";
 import { redactStoredText, runEpisode, type EpisodeResult, type EpisodeSplit } from "./react.js";
 import {
@@ -167,6 +167,11 @@ export function servedIsBaseline(bullets: readonly PlaybookBullet[]): boolean {
   return bullets.length === 0;
 }
 
+/** Same bullet-list hash #76 stored on held-out rows and in playbook-gate.json. */
+export function hashPlaybookBullets(bullets: readonly PlaybookBullet[]): string {
+  return sha256Text(JSON.stringify(bullets));
+}
+
 function mergeRecord(merge: CuratorMerge | null): PlaybookEvidence["candidate"]["merge"] {
   if (!merge) return { applied: 0, removed: 0, rejected: false, rejectReason: null, ignored: [] };
   return {
@@ -220,6 +225,7 @@ export function playbookPolicy(input: {
       minimumAuditDecisive: decisive,
       decisiveFloor: "headroom",
       maxRegressions: 1,
+      rejectionSummary: true,
     },
     guardrails: [
       { metric: "accuracy", comparator: "gte", value: 0 },
@@ -258,11 +264,16 @@ export function playbookPolicy(input: {
   };
 }
 
-function curatorPrompt(current: Playbook, lessons: string, rejections: RejectionLedger): string {
+function curatorPrompt(
+  current: Playbook,
+  lessons: string,
+  rejections: RejectionLedger,
+  secrets: readonly string[],
+): string {
   const body = curatorUserPrompt(current, lessons);
   const refused = rejections.entries
     .filter((entry) => entry.summary.length > 0)
-    .map((entry) => `${entry.summary} (${entry.reason})`)
+    .map((entry) => `${redactStoredText(entry.summary, secrets)} (${entry.reason})`)
     .join("\n");
   if (refused.length === 0) return body;
   return `${body}\n\nDo not repeat a rejected edit:\n${refused}`;
@@ -428,6 +439,25 @@ export async function runPlaybookGate(input: {
 }): Promise<PlaybookGate> {
   const harnessSecrets = resolveHarnessSecrets(input.secrets);
   const episodeSecrets = input.secrets !== undefined ? { secrets: harnessSecrets } : {};
+  const summarySecrets: string[] = [];
+  const seenSecrets = new Set<string>();
+  const addSummarySecret = (value: string) => {
+    if (seenSecrets.has(value)) return;
+    seenSecrets.add(value);
+    summarySecrets.push(value);
+  };
+  for (const secret of harnessSecrets) addSummarySecret(secret);
+  const taskIds = new Set([
+    ...input.ids.optimization,
+    ...input.ids.validation,
+    ...input.ids.audit,
+  ]);
+  for (const taskId of taskIds) {
+    for (const value of await input.env.credentials(taskId)) {
+      const credential = taskCredentialValue(value);
+      if (credential) addSummarySecret(credential);
+    }
+  }
   const episodes: EpisodeResult[] = [];
   const halted = { cap: false, capReason: "total_cap" as CapStop["reason"] };
   let reflectorText = "";
@@ -508,7 +538,7 @@ export async function runPlaybookGate(input: {
       const curated = await input.model.complete(
         [
           { role: "system", content: CURATOR_SYSTEM_PROMPT },
-          { role: "user", content: curatorPrompt(current, lessons.text, priorRejections) },
+          { role: "user", content: curatorPrompt(current, lessons.text, priorRejections, summarySecrets) },
         ],
         callContext(context, input.signal),
       );
@@ -517,7 +547,7 @@ export async function runPlaybookGate(input: {
         curated.text,
         input.maxRemovalFraction === undefined ? undefined : { maxRemovalFraction: input.maxRemovalFraction },
       );
-      const fitted = fitPlaybook(merged.playbook, PLAYBOOK_BULLETS_MAX);
+      const fitted = fitPlaybook(merged.playbook, PLAYBOOK_BULLETS_MAX, current);
       reflectorText = lessons.text;
       curatorText = curated.text;
       curatorMerge = merged;
@@ -534,6 +564,7 @@ export async function runPlaybookGate(input: {
       proposed = fitted;
       return [encoded];
     },
+    rejectionSecrets: () => summarySecrets,
     evaluationBatchSize: 1,
     evaluateBatch: async (batch, context) => {
       const playbook = loadPlaybook(batch.change);
@@ -574,7 +605,7 @@ export async function runPlaybookGate(input: {
             model: input.model,
             taskId,
             runId: input.runId ?? "",
-            candidateHash: sha256Text(serializePlaybook(playbook)),
+            candidateHash: hashPlaybookBullets(playbook.bullets),
             arm: "playbook",
             split: batch.partition,
             maxSteps: input.maxSteps,

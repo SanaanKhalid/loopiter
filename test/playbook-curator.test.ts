@@ -31,14 +31,20 @@ interface Expectation {
 
 interface FixtureCase {
   name: string;
-  kind?: "feedback" | "fit";
+  kind?: "feedback" | "fit" | "fit-noop" | "fit-keep" | "repeat-add" | "deep-nest";
   input: unknown;
   loadOptions?: LoadPlaybookOptions;
   operations?: unknown[];
   response?: string;
   feedback?: unknown[];
   maxRemovalFraction?: number;
+  maxOperations?: number;
+  maxTextLength?: number;
   keep?: number;
+  repeatAdd?: number;
+  nest?: number;
+  unchanged?: boolean;
+  changed?: boolean;
   error?: string;
   expect?: Expectation;
 }
@@ -52,6 +58,14 @@ const fixture = JSON.parse(
 
 function load(spec: FixtureCase): Playbook {
   return spec.loadOptions ? loadPlaybook(spec.input, spec.loadOptions) : loadPlaybook(spec.input);
+}
+
+function limits(spec: FixtureCase) {
+  return {
+    ...(spec.maxRemovalFraction === undefined ? {} : { maxRemovalFraction: spec.maxRemovalFraction }),
+    ...(spec.maxOperations === undefined ? {} : { maxOperations: spec.maxOperations }),
+    ...(spec.maxTextLength === undefined ? {} : { maxTextLength: spec.maxTextLength }),
+  };
 }
 
 function run(spec: FixtureCase): void {
@@ -85,7 +99,53 @@ function run(spec: FixtureCase): void {
     assert.equal(shorter.bullets.length, Math.max(0, keep - 1));
     const emptied = fitPlaybook(playbook, 0);
     assert.deepEqual(emptied.bullets, []);
-    assert.equal(emptied.nextId, 1);
+    assert.equal(emptied.nextId, playbook.nextId);
+    assert.equal(serializePlaybook(playbook), before);
+    return;
+  }
+  if (spec.kind === "fit-noop") {
+    const merged = mergePlaybook(playbook, spec.operations ?? [], limits(spec));
+    const fitted = fitPlaybook(merged.playbook, codePointLength(before), playbook);
+    assert.ok(merged.applied > 0);
+    assert.equal(serializePlaybook(fitted), before);
+    assert.equal(serializePlaybook(playbook), before);
+    return;
+  }
+  if (spec.kind === "fit-keep") {
+    const merged = mergePlaybook(playbook, spec.operations ?? [], limits(spec));
+    const kept = {
+      version: 1 as const,
+      nextId: merged.playbook.nextId,
+      bullets: merged.playbook.bullets.slice(0, -1),
+    };
+    const fitted = fitPlaybook(merged.playbook, codePointLength(serializePlaybook(kept)), playbook);
+    assert.deepEqual(bulletTexts(fitted.bullets), bulletTexts(kept.bullets));
+    assert.equal(fitted.nextId, merged.playbook.nextId);
+    assert.notEqual(serializePlaybook(fitted), serializePlaybook(playbook));
+    assert.equal(serializePlaybook(playbook), before);
+    return;
+  }
+  if (spec.kind === "repeat-add") {
+    const count = spec.repeatAdd ?? 0;
+    const operations = Array.from({ length: count }, (_, index) => ({
+      type: "ADD",
+      section: "lessons",
+      text: `Lesson ${index}`,
+    }));
+    const merged = mergePlaybook(playbook, operations, limits(spec));
+    assert.equal(merged.applied, 128);
+    assert.equal(merged.playbook.bullets.length, 128);
+    assert.deepEqual(merged.ignored, [{ index: 128, reason: "too_many" }]);
+    assert.equal(serializePlaybook(playbook), before);
+    return;
+  }
+  if (spec.kind === "deep-nest") {
+    const nest = spec.nest ?? 0;
+    const response = `{"operations":${"[".repeat(nest)}${"]".repeat(nest)}}`;
+    const merged = applyCuratorText(playbook, response, limits(spec));
+    assert.equal(merged.applied, 0);
+    assert.deepEqual(merged.ignored, [{ index: -1, reason: "malformed_response" }]);
+    assert.equal(serializePlaybook(merged.playbook), before);
     assert.equal(serializePlaybook(playbook), before);
     return;
   }
@@ -101,12 +161,8 @@ function run(spec: FixtureCase): void {
   }
   const merged =
     spec.response === undefined
-      ? mergePlaybook(playbook, spec.operations ?? [], {
-          ...(spec.maxRemovalFraction === undefined ? {} : { maxRemovalFraction: spec.maxRemovalFraction }),
-        })
-      : applyCuratorText(playbook, spec.response, {
-          ...(spec.maxRemovalFraction === undefined ? {} : { maxRemovalFraction: spec.maxRemovalFraction }),
-        });
+      ? mergePlaybook(playbook, spec.operations ?? [], limits(spec))
+      : applyCuratorText(playbook, spec.response, limits(spec));
   assert.equal(merged.rejected, expect.rejected);
   assert.equal(merged.rejectReason, expect.rejectReason);
   assert.equal(merged.applied, expect.applied);
@@ -115,8 +171,65 @@ function run(spec: FixtureCase): void {
   assert.equal(merged.playbook.nextId, expect.nextId);
   assert.deepEqual(merged.playbook.bullets, expect.bullets);
   if (expect.canonical) assert.equal(serializePlaybook(merged.playbook), expect.canonical);
+  if (spec.unchanged) assert.equal(serializePlaybook(merged.playbook), before);
+  if (spec.changed) assert.notEqual(serializePlaybook(merged.playbook), before);
   assert.equal(serializePlaybook(playbook), before);
 }
+
+test("fitPlaybook refuses a length outside the safe integer range", () => {
+  const playbook = loadPlaybook(["a"]);
+  for (const limit of [
+    Number.MAX_SAFE_INTEGER + 1,
+    -1,
+    1.5,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    true as unknown as number,
+  ]) {
+    assert.throws(
+      () => fitPlaybook(playbook, limit),
+      (error: unknown) => error instanceof LoopiterError && error.code === "invalid_input",
+    );
+  }
+  assert.equal(fitPlaybook(playbook, Number.MAX_SAFE_INTEGER).bullets.length, 1);
+});
+
+test("loadPlaybook reports non-finite JSON as invalid_playbook", () => {
+  for (const text of [
+    '{"version":1,"nextId":NaN,"bullets":[]}',
+    '{"version":1,"nextId":Infinity,"bullets":[]}',
+    '{"version":1,"nextId":-Infinity,"bullets":[]}',
+  ]) {
+    assert.throws(
+      () => loadPlaybook(text),
+      (error: unknown) =>
+        error instanceof LoopiterError &&
+        error.code === "invalid_playbook" &&
+        !(error instanceof SyntaxError),
+    );
+  }
+});
+
+test("merge limits stay inside the safe integer range", () => {
+  const playbook = loadPlaybook({ version: 1, nextId: 1, bullets: [] });
+  const tooBig = Number.MAX_SAFE_INTEGER + 1;
+  for (const options of [
+    { maxOperations: tooBig },
+    { maxTextLength: tooBig },
+    { maxOperations: -1 },
+    { maxOperations: 1.5 },
+  ]) {
+    assert.throws(
+      () => mergePlaybook(playbook, [], options),
+      (error: unknown) => error instanceof LoopiterError && error.code === "invalid_input",
+    );
+  }
+  const merged = mergePlaybook(playbook, [], {
+    maxOperations: Number.MAX_SAFE_INTEGER,
+    maxTextLength: Number.MAX_SAFE_INTEGER,
+  });
+  assert.equal(merged.applied, 0);
+});
 
 test("curator prompt matches the shared fixture", () => {
   assert.equal(CURATOR_SYSTEM_PROMPT, fixture.prompt.system);

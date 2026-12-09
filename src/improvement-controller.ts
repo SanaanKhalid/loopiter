@@ -1417,6 +1417,7 @@ export class ImprovementController {
               waiting.gate,
               w.policy,
             ),
+            ...(rejectedEdits.length ? { rejectedEdits } : {}),
           });
         else
           run = await this.save(rid, owner, {
@@ -2202,6 +2203,8 @@ export class ImprovementController {
     }[],
   ): Promise<RejectedEdit[]> {
     if (w.policy.objective.acceptance !== "confidence") return [];
+    const includeSummary = w.policy.objective.rejectionSummary === true;
+    const secrets = includeSummary ? (w.rejectionSecrets?.() ?? []) : [];
     const edits: RejectedEdit[] = [];
     for (const row of rows) {
       if (row.gate.outcome !== "rejected" || !isRejectionReason(row.gate.reason)) continue;
@@ -2211,7 +2214,9 @@ export class ImprovementController {
         storedProposalKey(candidate.evidence) ?? rejectionProposalKey(candidate.proposedChange);
       edits.push(
         rejectionEdit({
+          ...(includeSummary ? { proposal: candidate.proposedChange, secrets } : {}),
           proposalKey,
+          includeSummary,
           reason: row.gate.reason,
           effect: row.gate.improvement,
           lower: row.gate.lower,

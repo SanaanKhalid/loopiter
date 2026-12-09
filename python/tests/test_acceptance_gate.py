@@ -6,9 +6,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import loopiter
 from loopiter import LoopiterError
 from loopiter.acceptance_gate import (
     REJECTION_LEDGER_LIMIT,
+    REJECTION_SUMMARY_LIMIT,
     decide_acceptance,
     headroom_decisive_requirement,
     ledger_blocks,
@@ -16,6 +18,7 @@ from loopiter.acceptance_gate import (
     minimum_decisive_floor,
     rejection_edit,
     rejection_proposal_key,
+    rejection_summary,
     remember_rejection,
 )
 from loopiter.decision_explain import (
@@ -613,6 +616,31 @@ class AcceptanceGateTest(unittest.TestCase):
         self.assertEqual(certified["headroom"], 3)
         self.assertTrue(certified["accept"])
         self.assertGreater(certified["lower"], 0)
+        harmful_items = [*self._rows(18, 1, 0), *self._rows(2, 0, 0, start=18)]
+        harmful = decide_acceptance(
+            harmful_items,
+            parameters={"decisive_floor": "headroom", "solved_score": 1},
+        )
+        plain = decide_acceptance(harmful_items)
+        self.assertFalse(harmful["accept"])
+        self.assertEqual(harmful["outcome"], "rejected")
+        self.assertEqual(harmful["reason"], "below_minimum_effect")
+        self.assertEqual(harmful["effect"], -0.9)
+        self.assertEqual(harmful["headroom"], 2)
+        self.assertEqual(harmful["item_count"], 20)
+        self.assertEqual(harmful["lower"], plain["lower"])
+        self.assertEqual(harmful["upper"], plain["upper"])
+        self.assertLess(harmful["upper"], 0)
+        self.assertEqual(plain["outcome"], "rejected")
+        self.assertEqual(plain["reason"], "below_minimum_effect")
+        positive = decide_acceptance(
+            [*self._rows(2, 0, 1), *self._rows(18, 1, 1, start=2)],
+            parameters={"decisive_floor": "headroom", "solved_score": 1, "minimum_effect": 1},
+        )
+        self.assertGreater(positive["effect"], 0)
+        self.assertLess(positive["upper"], 1)
+        self.assertEqual(positive["outcome"], "rejected")
+        self.assertEqual(positive["reason"], "below_minimum_effect")
         noisy_rule = {**rule, "max_regressions": 15}
         noisy = decide_acceptance(
             [*self._rows(16, 0, 1), *self._rows(15, 1, 0, start=16)], parameters=noisy_rule
@@ -727,6 +755,66 @@ class AcceptanceGateTest(unittest.TestCase):
         self.assertEqual(len(full["entries"]), REJECTION_LEDGER_LIMIT)
         self.assertFalse(ledger_blocks(full, rows[0]["proposal"]))
         self.assertTrue(ledger_blocks(full, rows[-1]["proposal"]))
+        aliased = json.loads(json.dumps(edit))
+        aliased["itemCount"] = aliased.pop("item_count")
+        loaded = load_rejection_ledger({"entries": [aliased]})
+        self.assertEqual(loaded["entries"][0]["item_count"], edit["item_count"])
+
+    def test_proposal_digests_match_for_non_ascii_text_and_negative_zero(self):
+        self.assertIs(loopiter.rejection_edit, rejection_edit)
+        self.assertEqual(loopiter.REJECTION_LEDGER_LIMIT, REJECTION_LEDGER_LIMIT)
+        self.assertEqual(loopiter.REJECTION_SUMMARY_LIMIT, REJECTION_SUMMARY_LIMIT)
+        self.assertEqual(
+            loopiter.incumbent_headroom([{"incumbent": 0}, {"incumbent": 1}], "maximize", 1),
+            1,
+        )
+        corpus = {
+            "accent": "café",
+            "quotes": "“quoted”",
+            "dash": "em — dash",
+            "emoji": "😀",
+            "zero": -0.0,
+            "nested": [-0.0, "é"],
+        }
+        self.assertEqual(
+            rejection_proposal_key(corpus),
+            "f338757d02e796c3b5e7a1b5680d57e7186b13c6ee7664d4c3ed2f732c96d464",
+        )
+        self.assertEqual(rejection_proposal_key(-0.0), rejection_proposal_key(0))
+        self.assertEqual(
+            loopiter.fingerprint(-0.0),
+            "c26617c7ccbcaa6631b45d851b8cf56e21d2ca624bdb1193afdbd4b560702cec",
+        )
+        self.assertEqual(
+            loopiter.fingerprint({"label": "café"}),
+            "980621f334b0074835b912bdd9b6df41498b76781d00c7442a50773041092463",
+        )
+        summary = rejection_summary(("é" * 100) + "😀" + ("é" * 200))
+        self.assertEqual(len(summary), REJECTION_SUMMARY_LIMIT)
+        self.assertIn("😀", summary)
+        self.assertEqual(
+            rejection_proposal_key(summary),
+            "0fbdb686fff3efdad592898986f1bca090249332783de2a8053fd30812be27ce",
+        )
+
+    def test_rejection_summary_redacts_secrets_before_it_is_cut(self):
+        password = "welcomepass"
+        harness_key = "plainharnesskey99"
+        summary = rejection_summary(
+            {"note": f"keep {password} and {harness_key}"},
+            [password, harness_key],
+        )
+        self.assertNotIn(password, summary)
+        self.assertNotIn(harness_key, summary)
+        self.assertIn("[redacted]", summary)
+        secret = "zq-planted-secret-token"
+        lead = 230 - len('{"note":"')
+        straddling = rejection_summary(
+            {"note": ("a" * lead) + secret + "tail"},
+            [secret],
+        )
+        self.assertNotIn(secret, straddling)
+        self.assertNotIn(secret[:10], straddling)
 
     def _rows(self, count, incumbent, candidate, start=0):
         return [

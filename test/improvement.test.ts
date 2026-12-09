@@ -762,6 +762,12 @@ test("confidence policies reject a short partition and a non-integer decisive fl
   const headroom = structuredClone(base);
   headroom.objective = { ...headroom.objective, decisiveFloor: "headroom", maxRegressions: 1 };
   assert.doesNotThrow(() => validatePolicy(headroom));
+  const summary = structuredClone(base);
+  summary.objective = { ...summary.objective, rejectionSummary: true };
+  assert.doesNotThrow(() => validatePolicy(summary));
+  const fixedSummary = structuredClone(fixtures.policy) as AutonomyPolicy;
+  fixedSummary.objective = { ...fixedSummary.objective, rejectionSummary: true };
+  assert.throws(() => validatePolicy(fixedSummary), { code: "invalid_policy" });
   const fixedGuard = structuredClone(fixtures.policy) as AutonomyPolicy;
   fixedGuard.objective = { ...fixedGuard.objective, maxRegressions: 1 };
   assert.throws(() => validatePolicy(fixedGuard), { code: "invalid_policy" });
@@ -836,6 +842,187 @@ test("a rejected proposal is skipped on the next round and kept on the target le
   assert.equal(seen.length, 2);
   assert.equal(ledgerBlocks(seen[1]!, proposalKey), true);
   assert.equal(second.candidateIds.length, 0);
+});
+
+test("an insufficient batch still records the rejected proposal", async () => {
+  const seen: RejectionLedger[] = [];
+  let generation = 0;
+  const x = setup({ name: "repeat", scores: [0], errors: 0 });
+  x.workflow.policy.objective = {
+    ...x.workflow.policy.objective,
+    acceptance: "confidence",
+    minimumEffect: 0,
+    minimumImprovement: 0,
+    confidence: 0.9,
+    bootstrapSamples: 200,
+    bootstrapSeed: 17,
+    minimumValidationDecisive: 5,
+    decisiveFloor: "headroom",
+    maxRegressions: 1,
+  };
+  x.workflow.policy.maximumProposalCalls = 1;
+  x.workflow.policy.maximumCandidates = 2;
+  x.workflow.policy.daily = { modelRequests: 20, tokens: 5000, deployments: 2 };
+  const baseDataset = x.workflow.dataset;
+  x.workflow.dataset = async (context) => {
+    const snapshot = await baseDataset(context);
+    generation += 1;
+    snapshot.optimization = snapshot.optimization.map((row, index) => ({
+      ...row,
+      id: `customer-train-${generation}-${index}`,
+      episodeId: `ticket-train-${generation}-${index}`,
+      entityId: `person-train-${generation}-${index}`,
+    }));
+    return snapshot;
+  };
+  x.workflow.propose = async (input, context) => {
+    seen.push(input.rejections ?? { entries: [] });
+    return context.meter(100, async () => ({ value: [{ score: 0 }, { score: 0.5 }], tokens: 40 }));
+  };
+  x.workflow.evaluate = async (input) => {
+    const score = (input.change as { score: number }).score;
+    const examples = input.examples;
+    if (score === 0) {
+      return {
+        cases: examples.map((row) => ({ id: row.id, baseline: 1, candidate: 0 })),
+        metrics: { errors: 0 },
+        estimatedServingCost: 1,
+      };
+    }
+    return {
+      cases: examples.map((row, index) => {
+        if (index < examples.length - 2) return { id: row.id, baseline: 1, candidate: 1 };
+        if (index === examples.length - 2) return { id: row.id, baseline: 0, candidate: 1 };
+        return { id: row.id, baseline: 0, candidate: 0 };
+      }),
+      metrics: { errors: 0 },
+      estimatedServingCost: 1,
+    };
+  };
+  let first = await x.controller().tick("classification");
+  for (let i = 0; i < 8 && first.reason !== "insufficient_decisive"; i++)
+    first = await x.controller().tick("classification");
+  assert.equal(first.state, "waiting_for_evidence");
+  assert.equal(first.reason, "insufficient_decisive");
+  const rejectedKey = rejectionProposalKey({ score: 0 });
+  const coordination = await x.loop.list("coordination", { limit: 10 });
+  const target = coordination.items.find((row) => String(row.id).startsWith("target:"));
+  const ledger = loadRejectionLedger(target?.data.rejections);
+  assert.equal(ledger.entries.some((entry) => entry.proposal === rejectedKey), true);
+  let second = await x.controller().tick("classification");
+  for (let i = 0; i < 6 && seen.length < 2; i++)
+    second = await x.controller().tick("classification");
+  assert.equal(seen.length, 2);
+  assert.equal(ledgerBlocks(seen[1]!, rejectedKey), true);
+  assert.equal(second.reason === "insufficient_decisive" || seen.length === 2, true);
+});
+
+test("headroom rejects a total loss three times and then pauses", async () => {
+  let generation = 0;
+  const x = setup({ name: "repeat", scores: [0], errors: 0 });
+  x.workflow.policy.objective = {
+    ...x.workflow.policy.objective,
+    acceptance: "confidence",
+    minimumEffect: 0,
+    minimumImprovement: 0,
+    confidence: 0.9,
+    bootstrapSamples: 200,
+    bootstrapSeed: 17,
+    decisiveFloor: "headroom",
+  };
+  x.workflow.policy.maximumProposalCalls = 1;
+  x.workflow.policy.maximumConsecutiveFailures = 3;
+  x.workflow.policy.daily = { modelRequests: 30, tokens: 5000, deployments: 2 };
+  x.workflow.policy.changeSchema = {
+    ...x.workflow.policy.changeSchema,
+    properties: {
+      ...x.workflow.policy.changeSchema.properties,
+      id: { type: "string", maxLength: 64 },
+    },
+  };
+  const baseDataset = x.workflow.dataset;
+  x.workflow.dataset = async (context) => {
+    const snapshot = await baseDataset(context);
+    generation += 1;
+    snapshot.optimization = snapshot.optimization.map((row, index) => ({
+      ...row,
+      id: `customer-train-${generation}-${index}`,
+      episodeId: `ticket-train-${generation}-${index}`,
+      entityId: `person-train-${generation}-${index}`,
+    }));
+    return snapshot;
+  };
+  x.workflow.propose = async (_input, context) =>
+    context.meter(100, async () => ({
+      value: [{ score: 0, id: `round-${generation}` }],
+      tokens: 40,
+    }));
+  x.workflow.evaluate = async (input) => ({
+    cases: input.examples.map((row, index) => ({
+      id: row.id,
+      baseline: index === input.examples.length - 1 ? 0 : 1,
+      candidate: 0,
+    })),
+    metrics: { errors: 0 },
+    estimatedServingCost: 1,
+  });
+  const controller = x.controller();
+  let result = await controller.tick("classification");
+  for (let i = 0; i < 40 && result.reason !== "repeated_failures_require_review"; i++)
+    result = await controller.tick("classification");
+  assert.equal(result.state, "paused");
+  assert.equal(result.reason, "repeated_failures_require_review");
+  const coordination = await x.loop.list("coordination", { limit: 10 });
+  const target = coordination.items.find((row) => String(row.id).startsWith("target:"));
+  const ledger = loadRejectionLedger(target?.data.rejections);
+  assert.equal(ledger.entries.length, 3);
+  assert.equal(target?.data.consecutiveFailures, 3);
+  for (const entry of ledger.entries) {
+    assert.equal(entry.reason, "below_minimum_effect");
+    assert.equal(entry.summary, "");
+  }
+});
+
+test("a rejection summary is stored only when the policy opts in, and then redacted", async () => {
+  const secret = "sk-rejectionsecretvalue";
+  const x = setup({ name: "repeat", scores: [0], errors: 0 });
+  x.workflow.policy.objective = {
+    ...x.workflow.policy.objective,
+    acceptance: "confidence",
+    minimumEffect: 0,
+    minimumImprovement: 0,
+    confidence: 0.9,
+    bootstrapSamples: 200,
+    bootstrapSeed: 17,
+    rejectionSummary: true,
+  };
+  x.workflow.policy.maximumProposalCalls = 1;
+  x.workflow.policy.daily = { modelRequests: 20, tokens: 5000, deployments: 2 };
+  x.workflow.policy.changeSchema = {
+    ...x.workflow.policy.changeSchema,
+    properties: {
+      ...x.workflow.policy.changeSchema.properties,
+      note: { type: "string", maxLength: 64 },
+    },
+  };
+  x.workflow.propose = async (_input, context) =>
+    context.meter(100, async () => ({ value: [{ score: 0, note: secret }], tokens: 40 }));
+  x.workflow.evaluate = async (input) => ({
+    cases: input.examples.map((row) => ({ id: row.id, baseline: 1, candidate: 0 })),
+    metrics: { errors: 0 },
+    estimatedServingCost: 1,
+  });
+  let result = await x.controller().tick("classification");
+  for (let i = 0; i < 8 && result.reason !== "validation_failed"; i++)
+    result = await x.controller().tick("classification");
+  assert.equal(result.reason, "validation_failed");
+  const coordination = await x.loop.list("coordination", { limit: 10 });
+  const target = coordination.items.find((row) => String(row.id).startsWith("target:"));
+  const ledger = loadRejectionLedger(target?.data.rejections);
+  assert.equal(ledger.entries.length, 1);
+  assert.equal(ledger.entries[0]!.summary.includes(secret), false);
+  assert.match(ledger.entries[0]!.summary, /REDACTED|redacted/);
+  assert.ok([...ledger.entries[0]!.summary].length <= 240);
 });
 
 function retentionReady(

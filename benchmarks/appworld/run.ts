@@ -55,7 +55,7 @@ import {
 } from "./model.js";
 import { emptyRejectionLedger } from "../../src/acceptance-gate.js";
 import { bulletTexts } from "../../src/playbook.js";
-import { bulletsFromRules, runPlaybookGate, type PlaybookGate } from "./playbook.js";
+import { bulletsFromRules, hashPlaybookBullets, runPlaybookGate, type PlaybookGate } from "./playbook.js";
 import {
   armReport,
   closeWarningSummary,
@@ -443,7 +443,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
       } else if (playbook.reuseHeldOutFrom) {
         finishedArms.add("playbook");
         const source = playbook.reuseHeldOutFrom;
-        const reusedHash = savedGate?.candidateHash ?? sha256Text(JSON.stringify(playbook.bullets));
+        const reusedHash = savedGate?.candidateHash ?? hashPlaybookBullets(playbook.bullets);
         const reused = (heldOut.get(source) ?? []).map((episode) => ({
           ...episode,
           arm: "playbook" as const,
@@ -470,7 +470,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
           runId,
           done,
           sink: armEpisodes,
-          candidateHash: savedGate?.candidateHash ?? sha256Text(JSON.stringify(playbook.bullets)),
+          candidateHash: savedGate?.candidateHash ?? hashPlaybookBullets(playbook.bullets),
           onEpisode: async () => {
             await publish(false);
           },
