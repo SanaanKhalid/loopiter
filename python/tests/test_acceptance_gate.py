@@ -799,8 +799,8 @@ class AcceptanceGateTest(unittest.TestCase):
     def test_rejection_summaries_redact_shaped_tokens_case_and_a_cut_marker(self):
         from loopiter.declared_secrets import redact_known_secrets, trim_partial_redaction_marker
 
-        jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signaturevalue"
-        aws = "AKIAABCDEFGHIJKLMNOP"
+        jwt = "".join(["eyJ", "hbGciOiJIUzI1NiJ9.", "eyJ", "zdWIiOiJ1c2VyIn0.", "signaturevalue"])
+        aws = "".join(["AKIA", "ABCDEFGHIJKLMNOP"])
         sk = "sk-baresecretvalue99"
         glued = rejection_summary(f"key{jwt} key{aws} key{sk}")
         self.assertNotIn(jwt, glued)
@@ -811,6 +811,12 @@ class AcceptanceGateTest(unittest.TestCase):
         changed = rejection_summary(f"see {secret.lower()} {encoded}", [secret])
         self.assertNotIn(secret.lower(), changed.lower())
         self.assertNotIn(encoded, changed)
+        quoted = 'p"ss\\word'
+        once = json.dumps(quoted)[1:-1]
+        twice = json.dumps(once)[1:-1]
+        nested = rejection_summary(twice, [quoted])
+        self.assertNotIn(twice, nested)
+        self.assertNotIn(quoted, nested)
         self.assertEqual(trim_partial_redaction_marker("Bearer [re"), "Bearer ")
         self.assertEqual(trim_partial_redaction_marker("done [redacted]"), "done [redacted]")
         summary = rejection_summary("a" * 230 + "Bearer [redacted]TAIL")
@@ -824,6 +830,10 @@ class AcceptanceGateTest(unittest.TestCase):
                 redact_known_secrets(f"{head}\n{tail}", [long_secret]),
                 "[redacted]",
             )
+        self.assertEqual(
+            redact_known_secrets(f"{long_secret[:4]}\r{long_secret[4:]}", [long_secret]),
+            "[redacted]",
+        )
 
     def test_proposal_digests_match_for_non_ascii_text_and_negative_zero(self):
         self.assertIs(loopiter.rejection_edit, rejection_edit)

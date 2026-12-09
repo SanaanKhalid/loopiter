@@ -1049,6 +1049,60 @@ test("headroom rejects a total loss three times and then pauses", async () => {
   }
 });
 
+test("omitted rejection secrets still redact a harness secret and a task credential", async () => {
+  const harness = "harness-provider-secret";
+  const task = "task-credential-value";
+  const previous = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = harness;
+  try {
+    const x = setup({ name: "repeat", scores: [0], errors: 0 });
+    x.workflow.policy.objective = {
+      ...x.workflow.policy.objective,
+      acceptance: "confidence",
+      minimumEffect: 0,
+      minimumImprovement: 0,
+      confidence: 0.9,
+      bootstrapSamples: 200,
+      bootstrapSeed: 17,
+      rejectionSummary: true,
+    };
+    x.workflow.policy.maximumProposalCalls = 1;
+    x.workflow.policy.daily = { modelRequests: 20, tokens: 5000, deployments: 2 };
+    x.workflow.policy.changeSchema = {
+      ...x.workflow.policy.changeSchema,
+      properties: {
+        ...x.workflow.policy.changeSchema.properties,
+        note: { type: "string", maxLength: 120 },
+      },
+    };
+    x.workflow.taskCredentials = () => [task];
+    x.workflow.propose = async (_input, context) =>
+      context.meter(100, async () => ({
+        value: [{ score: 0, note: `see ${harness} and ${task}` }],
+        tokens: 40,
+      }));
+    x.workflow.evaluate = async (input) => ({
+      cases: input.examples.map((row) => ({ id: row.id, baseline: 1, candidate: 0 })),
+      metrics: { errors: 0 },
+      estimatedServingCost: 1,
+    });
+    let result = await x.controller().tick("classification");
+    for (let i = 0; i < 8 && result.reason !== "validation_failed"; i++)
+      result = await x.controller().tick("classification");
+    assert.equal(result.reason, "validation_failed");
+    const coordination = await x.loop.list("coordination", { limit: 10 });
+    const target = coordination.items.find((row) => String(row.id).startsWith("target:"));
+    const ledger = loadRejectionLedger(target?.data.rejections);
+    const summary = ledger.entries[0]?.summary ?? "";
+    assert.equal(summary.includes(harness), false);
+    assert.equal(summary.includes(task), false);
+    assert.match(summary, /\[redacted\]/);
+  } finally {
+    if (previous === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = previous;
+  }
+});
+
 test("a rejection summary is stored only when the policy opts in, and then redacted", async () => {
   const secret = "sk-rejectionsecretvalue";
   const x = setup({ name: "repeat", scores: [0], errors: 0 });

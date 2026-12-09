@@ -21,6 +21,8 @@ export function secretSpellings(secret: string): string[] {
   }
   const escaped = JSON.stringify(secret).slice(1, -1);
   if (escaped !== secret) forms.add(escaped);
+  const doubled = JSON.stringify(escaped).slice(1, -1);
+  if (doubled !== escaped && doubled !== secret) forms.add(doubled);
   const standard = Buffer.from(secret, "utf8").toString("base64");
   const url = standard.replaceAll("+", "-").replaceAll("/", "_");
   for (const value of [standard, standard.replace(/=+$/u, ""), url, url.replace(/=+$/u, "")]) {
@@ -33,9 +35,9 @@ function escapeRegExp(value: string): string {
   return value.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
 }
 
-/** Optional CR LF between characters. One split position matches; a doubled newline does not. */
+/** One `\n`, `\r`, or `\r\n` between characters. A doubled break at one position does not match. */
 export function newlineTolerantSource(secret: string): string {
-  return [...secret].map(escapeRegExp).join("\\r?\\n?");
+  return [...secret].map(escapeRegExp).join("(?:\\r\\n|\\r|\\n)?");
 }
 
 /**
@@ -71,7 +73,7 @@ export function redactShapedSecrets(text: string): string {
   return text
     .replace(/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[redacted]")
     .replace(/(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[redacted]")
-    .replace(/sk-[A-Za-z0-9._~+/-]{8,}/g, "[redacted]");
+    .replace(/(?<![A-Za-z])sk-[A-Za-z0-9._~+/-]{8,}|sk-[A-Za-z0-9._~+/-]{16,}/g, "[redacted]");
 }
 
 /**

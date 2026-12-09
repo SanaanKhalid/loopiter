@@ -6,7 +6,12 @@ import { join } from "node:path";
 import test from "node:test";
 import { FakeEnv } from "./env.js";
 import { plainMessages, taskCredentialValue } from "./messages.js";
-import { FakeChatModel, HARNESS_SECRET_OPT_OUT_WARNING } from "./model.js";
+import {
+  FakeChatModel,
+  HARNESS_SECRET_OPT_OUT_WARNING,
+  resetHarnessSecretOptOutWarning,
+  resolveHarnessSecrets,
+} from "./model.js";
 import { runPlaybookGate } from "./playbook.js";
 import { redactStoredText, runEpisode, secretSpellings, type EpisodeResult } from "./react.js";
 import { appendEpisode, readEpisodes } from "./report.js";
@@ -394,14 +399,17 @@ test("declared credential length matches code points and the shared trim", () =>
 });
 
 test("shaped tokens glued to a word are redacted without a declared secret", () => {
-  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signaturevalue";
-  const aws = "AKIAABCDEFGHIJKLMNOP";
+  const jwt = ["eyJ", "hbGciOiJIUzI1NiJ9.", "eyJ", "zdWIiOiJ1c2VyIn0.", "signaturevalue"].join("");
+  const aws = ["AKIA", "ABCDEFGHIJKLMNOP"].join("");
   const sk = "sk-baresecretvalue99";
   const text = redactStoredText(`key${jwt} key${aws} key${sk}`, []);
   assert.equal(text.includes(jwt), false);
   assert.equal(text.includes(aws), false);
   assert.equal(text.includes(sk), false);
-  assert.equal(redactStoredText("task-runner disk-usage ask-me", []), "task-runner disk-usage ask-me");
+  assert.equal(
+    redactStoredText("risk-assessment task-runner desk-lamp", []),
+    "risk-assessment task-runner desk-lamp",
+  );
 });
 
 test("every single-newline split of an 84-character secret is redacted", () => {
@@ -418,6 +426,82 @@ test("every single-newline split of an 84-character secret is redacted", () => {
   }
   const doubled = `${secret.slice(0, 4)}\n\n${secret.slice(4)}`;
   assert.notEqual(redactStoredText(doubled, [secret]), "[redacted]");
+  assert.equal(redactStoredText(`${secret.slice(0, 4)}\r${secret.slice(4)}`, [secret]), "[redacted]");
+});
+
+test("a doubly escaped password is removed from a stored trace and an episode row", async () => {
+  const secret = 'p"ss\\word';
+  const once = JSON.stringify(secret).slice(1, -1);
+  const twice = JSON.stringify(once).slice(1, -1);
+  assert.notEqual(twice, once);
+  assert.equal(redactStoredText(`trace ${twice}`, [secret]).includes(twice), false);
+  const env = new FakeEnv(splits, () => ({
+    instruction: "Complete the task.",
+    successOnComplete: true,
+    credentials: [secret],
+  }));
+  const exec = env.exec.bind(env);
+  env.exec = async (sessionId, code) => {
+    const result = await exec(sessionId, code);
+    return { ...result, output: `${result.output}\n${twice}` };
+  };
+  const episode = await runEpisode({
+    env,
+    model: new FakeChatModel(() => "```python\nprint(1)\n```"),
+    taskId: "train_000",
+    arm: "baseline",
+    split: "train",
+    maxSteps: 1,
+    messagesFor: () => [{ role: "user", content: "Task" }],
+    secrets: [],
+  });
+  assert.equal(JSON.stringify(episode).includes(twice), false);
+  assert.equal(JSON.stringify(episode.trace).includes(secret), false);
+});
+
+test("a dead worker at close still redacts a password learned mid-episode", async () => {
+  const changed = "changed-app-password-91";
+  const env = new FakeEnv(splits, () => ({
+    instruction: "Complete the task.",
+    successOnComplete: false,
+  }));
+  const exec = env.exec.bind(env);
+  env.exec = async (sessionId, code) => {
+    const result = await exec(sessionId, code);
+    return { ...result, output: `${result.output}\n${changed}`, credentials: [changed] };
+  };
+  env.close = async () => {
+    throw Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+  };
+  const episode = await runEpisode({
+    env,
+    model: new FakeChatModel(() => "```python\nprint(1)\n```"),
+    taskId: "train_000",
+    arm: "baseline",
+    split: "train",
+    maxSteps: 1,
+    messagesFor: () => [{ role: "user", content: "Task" }],
+  });
+  assert.equal(JSON.stringify(episode).includes(changed), false);
+  assert.match(JSON.stringify(episode), /\[redacted\]/);
+});
+
+test("an empty secret list warns once per process", () => {
+  resetHarnessSecretOptOutWarning();
+  const warnings: string[] = [];
+  const original = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(" "));
+  };
+  try {
+    resolveHarnessSecrets([]);
+    resolveHarnessSecrets([]);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0] ?? "", /disables harness-secret redaction/);
+  } finally {
+    console.warn = original;
+    resetHarnessSecretOptOutWarning();
+  }
 });
 
 test("a worker death still redacts credentials carried on the close error", async () => {

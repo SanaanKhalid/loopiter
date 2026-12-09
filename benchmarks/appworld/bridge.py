@@ -11,6 +11,7 @@ model credentials.
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import os
 import re
@@ -148,7 +149,7 @@ _CREDENTIAL_WHITESPACE = (
 _SHAPED_SECRETS = (
     re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
     re.compile(r"(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-    re.compile(r"sk-[A-Za-z0-9._~+/-]{8,}"),
+    re.compile(r"(?<![A-Za-z])sk-[A-Za-z0-9._~+/-]{8,}|sk-[A-Za-z0-9._~+/-]{16,}"),
 )
 _CLOSE_CREDENTIALS_MARK = "LOOPITER_CLOSE_CREDENTIALS "
 
@@ -198,6 +199,9 @@ def _secret_spellings(secret: str) -> list[str]:
     escaped = json.dumps(secret, ensure_ascii=False)[1:-1]
     if escaped != secret and escaped not in forms:
         forms.append(escaped)
+    doubled = json.dumps(escaped, ensure_ascii=False)[1:-1]
+    if doubled not in (escaped, secret) and doubled not in forms:
+        forms.append(doubled)
     raw = secret.encode("utf-8")
     standard = base64.b64encode(raw).decode("ascii")
     urlsafe = base64.urlsafe_b64encode(raw).decode("ascii")
@@ -208,8 +212,8 @@ def _secret_spellings(secret: str) -> list[str]:
 
 
 def _newline_tolerant(secret: str) -> str:
-    """Optional CR LF between characters. Every single-newline split matches."""
-    return r"\r?\n?".join(re.escape(char) for char in secret)
+    """One LF, CR, or CRLF between characters. A doubled break does not match."""
+    return "(?:\\r\\n|\\r|\\n)?".join(re.escape(char) for char in secret)
 
 
 def _add_secret(value: object, found: set[str]) -> None:
@@ -219,10 +223,11 @@ def _add_secret(value: object, found: set[str]) -> None:
 
 
 def _walk_secrets(value: object, found: set[str], depth: int, secret: bool = False) -> None:
-    """Collect string leaves under a secret-named key, through container depth 6.
+    """Collect string values under secret-named dict keys, at most six levels.
 
-    A string whose key is not secret-named, and that has no secret-named
-    ancestor, is left alone. That is a sibling, not a nested credential.
+    Only dict keys are secret names. A list keeps the parent flag and does not
+    name its own entries. A string nested deeper than six containers is not
+    collected.
     """
     if depth > 6 or value is None:
         return
@@ -338,6 +343,13 @@ HARNESS_SECRET_OPT_OUT_WARNING = (
 )
 _CLOSE_WARNING_LIMIT = 500
 _REDACTION_MARKERS = ("[redacted]", "[REDACTED]")
+_OPT_OUT_WARNED = False
+
+
+def reset_harness_opt_out_warning() -> None:
+    """Test hook. A process warns at most once until this is called."""
+    global _OPT_OUT_WARNED
+    _OPT_OUT_WARNED = False
 
 
 def _env_secret_values(environ: object) -> list[str]:
@@ -362,7 +374,10 @@ def resolve_harness_secrets(explicit: object, environ: object | None = None) -> 
     if explicit is None:
         return _env_secret_values(source)
     if isinstance(explicit, (list, tuple, set)) and len(list(explicit)) == 0:
-        warnings.warn(HARNESS_SECRET_OPT_OUT_WARNING, stacklevel=2)
+        global _OPT_OUT_WARNED
+        if not _OPT_OUT_WARNED:
+            _OPT_OUT_WARNED = True
+            warnings.warn(HARNESS_SECRET_OPT_OUT_WARNING, stacklevel=2)
         return []
     if isinstance(explicit, (list, tuple, set)):
         return [item for item in explicit if isinstance(item, str)]
@@ -545,6 +560,7 @@ class SessionWorker:
         )
         self._stderr_text = ""
         self._stderr_lock = threading.Lock()
+        self._known: list[str] = []
         stderr = self._proc.stderr
 
         def _drain() -> None:
@@ -563,18 +579,46 @@ class SessionWorker:
         )
         self._stderr_thread.start()
 
+    def remember_credentials(self, values: object) -> None:
+        if not isinstance(values, list):
+            return
+        known = getattr(self, "_known", None)
+        if not isinstance(known, list):
+            known = []
+            self._known = known
+        for item in values:
+            if isinstance(item, str) and item and item not in known:
+                known.append(item)
+
+    def remembered_credentials(self) -> list[str]:
+        known = getattr(self, "_known", [])
+        return list(known) if isinstance(known, list) else []
+
     def close_credentials_from_stderr(self) -> list[str]:
-        if self._proc.poll() is not None:
+        if self._proc.poll() is not None and self._stderr_thread.is_alive():
             self._stderr_thread.join(timeout=1)
         with self._stderr_lock:
             text = self._stderr_text
-        return _credentials_marked(text)
+        found = _credentials_marked(text)
+        for item in getattr(self, "_known", []):
+            if item not in found:
+                found.append(item)
+        return found
 
     def call(self, payload: dict) -> dict:
         if self._proc.stdin is None or self._proc.stdout is None:
             raise RuntimeError("Worker pipes are closed.")
-        self._proc.stdin.write((json.dumps(payload) + "\n").encode())
-        self._proc.stdin.flush()
+        if self._proc.poll() is not None:
+            raise attach_close_credentials(self, RuntimeError("Worker closed its result pipe."))
+        try:
+            self._proc.stdin.write((json.dumps(payload) + "\n").encode())
+            self._proc.stdin.flush()
+        except BrokenPipeError as error:
+            raise attach_close_credentials(self, error) from error
+        except OSError as error:
+            if error.errno == errno.EPIPE:
+                raise attach_close_credentials(self, error) from error
+            raise
         line = self._proc.stdout.readline()
         if not line:
             raise attach_close_credentials(self, RuntimeError("Worker closed its result pipe."))
@@ -641,6 +685,9 @@ def open_world(task_id: str, experiment_name: str, source: object = "official") 
     NEXT_SESSION += 1
     session = f"{SESSION_PREFIX}-{NEXT_SESSION}"
     SESSIONS[session] = worker
+    remember = getattr(worker, "remember_credentials", None)
+    if callable(remember):
+        remember(result.get("credentials"))
     return {"session": session, **result}
 
 
@@ -652,7 +699,11 @@ def exec_code(session: str, code: str) -> dict:
         raise RuntimeError("Unknown environment session.")
     # The parent builds the protocol reply from this object. The worker's
     # stdout is not a protocol channel.
-    return worker.call({"op": "exec", "code": "" if code is None else str(code)})
+    result = worker.call({"op": "exec", "code": "" if code is None else str(code)})
+    remember = getattr(worker, "remember_credentials", None)
+    if callable(remember):
+        remember(result.get("credentials"))
+    return result
 
 
 def credentials_for(task_id: str, experiment_name: str, source: object = "official") -> dict:
@@ -745,13 +796,18 @@ def close_world(session: str) -> dict:
     finally:
         close = getattr(worker, "close", None)
         warning = close() if callable(close) else None
-    if warning:
-        existing = result.get("close_warning")
-        creds = result.get("credentials")
-        combined = f"{existing} {warning}" if isinstance(existing, str) and existing else warning
-        result["close_warning"] = _cap_close_warning(
-            combined, creds if isinstance(creds, list) else []
-        )
+    creds = result.get("credentials") if isinstance(result, dict) else None
+    if not isinstance(creds, list):
+        remembered = getattr(worker, "remembered_credentials", None)
+        creds = remembered() if callable(remembered) else []
+    existing = result.get("close_warning") if isinstance(result, dict) else None
+    parts: list[str] = []
+    if isinstance(existing, str) and existing:
+        parts.append(existing)
+    if isinstance(warning, str) and warning:
+        parts.append(warning)
+    if parts:
+        result["close_warning"] = _cap_close_warning(" ".join(parts), creds)
     return result
 
 
@@ -1038,7 +1094,16 @@ def worker_exec(code: str) -> dict:
     output = world.execute("" if code is None else str(code))  # type: ignore[attr-defined]
     if output is None:
         output = ""
-    return {"output": str(output), "completed": bool(world.task_completed())}  # type: ignore[attr-defined]
+    current: list[str] = []
+    try:
+        current = task_credentials(world)
+    except Exception:  # noqa: BLE001
+        current = []
+    return {
+        "output": str(output),
+        "completed": bool(world.task_completed()),  # type: ignore[attr-defined]
+        "credentials": current,
+    }
 
 
 def _close_world(world: object) -> str | None:

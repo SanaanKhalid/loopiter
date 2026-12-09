@@ -17,7 +17,7 @@ _MIN_DECLARED_SECRET = 4
 _SHAPED = (
     re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
     re.compile(r"(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-    re.compile(r"sk-[A-Za-z0-9._~+/-]{8,}"),
+    re.compile(r"(?<![A-Za-z])sk-[A-Za-z0-9._~+/-]{8,}|sk-[A-Za-z0-9._~+/-]{16,}"),
 )
 _MARKERS = ("[redacted]", "[REDACTED]")
 
@@ -42,6 +42,9 @@ def secret_spellings(secret: str) -> list[str]:
     escaped = json.dumps(secret, ensure_ascii=False)[1:-1]
     if escaped != secret and escaped not in forms:
         forms.append(escaped)
+    doubled = json.dumps(escaped, ensure_ascii=False)[1:-1]
+    if doubled not in (escaped, secret) and doubled not in forms:
+        forms.append(doubled)
     raw = secret.encode("utf-8")
     standard = base64.b64encode(raw).decode("ascii")
     urlsafe = base64.urlsafe_b64encode(raw).decode("ascii")
@@ -52,7 +55,8 @@ def secret_spellings(secret: str) -> list[str]:
 
 
 def _newline_tolerant(secret: str) -> str:
-    return r"\r?\n?".join(re.escape(char) for char in secret)
+    """One LF, CR, or CRLF between characters. A doubled break does not match."""
+    return "(?:\\r\\n|\\r|\\n)?".join(re.escape(char) for char in secret)
 
 
 @lru_cache(maxsize=64)

@@ -650,6 +650,13 @@ export function secretValues(env: NodeJS.ProcessEnv): string[] {
 export const HARNESS_SECRET_OPT_OUT_WARNING =
   "An empty secrets list disables harness-secret redaction. Declared task credentials are still redacted.";
 
+let harnessOptOutWarned = false;
+
+/** A process warns at most once until this is called at the start of a run. */
+export function resetHarnessSecretOptOutWarning(): void {
+  harnessOptOutWarned = false;
+}
+
 /**
  * Omitted uses the harness secret list. An explicit list replaces that default.
  * An empty list disables harness-secret redaction and warns. Task credentials
@@ -661,7 +668,10 @@ export function resolveHarnessSecrets(
 ): string[] {
   if (explicit === undefined) return secretValues(env);
   if (explicit.length === 0) {
-    console.warn(HARNESS_SECRET_OPT_OUT_WARNING);
+    if (!harnessOptOutWarned) {
+      harnessOptOutWarned = true;
+      console.warn(HARNESS_SECRET_OPT_OUT_WARNING);
+    }
     return [];
   }
   return [...explicit];

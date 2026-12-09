@@ -260,6 +260,7 @@ class ImprovementWorkflow:
     observe: Callable
     rollout: Any = None
     rejection_secrets: Callable[[], list] | None = None
+    task_credentials: Callable[[], list] | None = None
 
 
 class ImprovementController:
@@ -1868,8 +1869,7 @@ class ImprovementController:
         if w.policy["objective"].get("acceptance") != "confidence":
             return []
         include_summary = w.policy["objective"].get("rejection_summary") is True
-        reader = getattr(w, "rejection_secrets", None)
-        secrets = list(reader()) if include_summary and reader is not None else []
+        secrets = _rejection_secrets_for(w) if include_summary else []
         edits = []
         for cid, gate in rows:
             if gate["outcome"] != "rejected" or not is_rejection_reason(gate["reason"]):
@@ -1904,6 +1904,32 @@ class ImprovementController:
             return load_retention_ledger(None if row is None else row["data"].get("retention"))
         except ValueError as error:
             v.fail("invalid_retention", str(error))
+
+
+def _harness_secret_values() -> list[str]:
+    values = []
+    for key in ("AZURE_OPENAI_API_KEY", "OPENAI_API_KEY"):
+        item = os.environ.get(key)
+        if isinstance(item, str) and len(item) >= 4:
+            values.append(item)
+    return values
+
+
+def _rejection_secrets_for(w) -> list[str]:
+    reader = getattr(w, "rejection_secrets", None)
+    if reader is not None:
+        return list(reader())
+    found: list[str] = []
+    seen: set[str] = set()
+    tasks = []
+    task_reader = getattr(w, "task_credentials", None)
+    if task_reader is not None:
+        tasks = list(task_reader())
+    for item in [*_harness_secret_values(), *tasks]:
+        if isinstance(item, str) and len(item) >= 4 and item not in seen:
+            seen.add(item)
+            found.append(item)
+    return found
 
 
 def _rejected_ledger(data, stored):

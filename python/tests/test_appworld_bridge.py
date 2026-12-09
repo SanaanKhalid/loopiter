@@ -5,6 +5,7 @@ The fixture is synthetic. This test does not import AppWorld or commit task data
 
 import base64
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
@@ -804,7 +805,7 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
 
     def test_close_warning_redacts_before_the_500_cut(self):
         secret = "synthetic-close-warn-secret"
-        token = "AKIAABCDEFGHIJKLMNOP"
+        token = "".join(["AKIA", "ABCDEFGHIJKLMNOP"])
 
         def stored(body: str, creds: list[str]) -> str:
             class World:
@@ -835,6 +836,91 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
         self.assertNotIn(token, shaped)
         self.assertNotIn(token[:8], shaped)
         self.assertEqual(shaped, "q" * 495)
+
+    def test_close_warning_redacts_without_a_credentials_field(self):
+        secret = "synthetic-close-warn-secret"
+
+        class Worker:
+            def call(self, _payload):
+                return {
+                    "success": True,
+                    "pass_count": 1,
+                    "fail_count": 0,
+                    "num_tests": 1,
+                    "difficulty": 1,
+                    "close_warning": f"closed {secret} tail",
+                }
+
+            def close(self):
+                return None
+
+            def remembered_credentials(self):
+                return [secret]
+
+        self.bridge.SESSIONS["warn-session"] = Worker()
+        result = self.bridge.close_world("warn-session")
+        self.assertNotIn(secret, result["close_warning"])
+        self.assertIn("[redacted]", result["close_warning"])
+
+    def test_broken_pipe_on_close_keeps_a_password_learned_mid_episode(self):
+        import threading
+
+        changed = "changed-app-password-91"
+
+        class Stdin:
+            def write(self, _payload):
+                raise BrokenPipeError("write")
+
+            def flush(self):
+                return None
+
+        class Proc:
+            stdin = Stdin()
+            stdout = object()
+
+            def poll(self):
+                return None
+
+        worker = self.bridge.SessionWorker.__new__(self.bridge.SessionWorker)
+        worker._proc = Proc()
+        worker._known = [changed]
+        worker._stderr_text = ""
+        worker._stderr_lock = threading.Lock()
+        worker._stderr_thread = threading.Thread()
+        with self.assertRaises(self.bridge.BridgeError) as caught:
+            worker.call({"op": "close"})
+        self.assertIn(changed, caught.exception.credentials)
+        stored = self.bridge.redact_trace(f"row {changed}", caught.exception.credentials)
+        self.assertNotIn(changed, stored)
+
+    def test_opt_out_warning_is_printed_once(self):
+        self.bridge.reset_harness_opt_out_warning()
+        with warnings.catch_warnings(record=True) as first:
+            warnings.simplefilter("always")
+            self.bridge.resolve_harness_secrets([])
+            self.bridge.resolve_harness_secrets([])
+        self.assertEqual(len(first), 1)
+        self.bridge.reset_harness_opt_out_warning()
+
+    def test_doubly_escaped_password_is_redacted_in_a_close_warning(self):
+        secret = 'p"ss\\word'
+        once = json.dumps(secret)[1:-1]
+        twice = json.dumps(once)[1:-1]
+        self.assertNotEqual(twice, once)
+        self.assertNotIn(twice, self.bridge.redact_trace(twice, [secret]))
+
+        class World:
+            def evaluate(self):
+                return Tracker()
+
+            def close(self):
+                raise RuntimeError(f"closed {twice}")
+
+        self.bridge.worker_state["world"] = World()
+        self.bridge.worker_state["credentials"] = [secret]
+        warning = self.bridge.worker_close()["close_warning"]
+        self.assertNotIn(twice, warning)
+        self.assertNotIn(secret, warning)
 
     def test_missing_appworld_root_is_not_the_current_directory(self):
         previous = os.environ.pop("APPWORLD_ROOT", None)
@@ -873,16 +959,16 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
         self.assertIn("[redacted]", self.bridge.redact_trace(f"see {dotless} now", ["limit"]))
 
     def test_shaped_tokens_glued_to_a_word_are_redacted(self):
-        jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signaturevalue"
-        aws = "AKIAABCDEFGHIJKLMNOP"
+        jwt = "".join(["eyJ", "hbGciOiJIUzI1NiJ9.", "eyJ", "zdWIiOiJ1c2VyIn0.", "signaturevalue"])
+        aws = "".join(["AKIA", "ABCDEFGHIJKLMNOP"])
         sk = "sk-baresecretvalue99"
         text = self.bridge.redact_trace(f"key{jwt} key{aws} key{sk}", [])
         self.assertNotIn(jwt, text)
         self.assertNotIn(aws, text)
         self.assertNotIn(sk, text)
         self.assertEqual(
-            self.bridge.redact_trace("task-runner disk-usage ask-me", []),
-            "task-runner disk-usage ask-me",
+            self.bridge.redact_trace("risk-assessment task-runner desk-lamp", []),
+            "risk-assessment task-runner desk-lamp",
         )
 
     def test_every_single_newline_split_of_an_84_character_secret_is_redacted(self):
@@ -896,6 +982,9 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
             self.assertEqual(self.bridge.redact_trace(f"{head}\r\n{tail}", [secret]), "[redacted]")
         doubled = f"{secret[:4]}\n\n{secret[4:]}"
         self.assertNotEqual(self.bridge.redact_trace(doubled, [secret]), "[redacted]")
+        self.assertEqual(
+            self.bridge.redact_trace(f"{secret[:4]}\r{secret[4:]}", [secret]), "[redacted]"
+        )
 
     def test_a_dead_worker_still_delivers_flushed_close_credentials(self):
         late = "late-close-credential-91"

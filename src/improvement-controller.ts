@@ -2204,7 +2204,7 @@ export class ImprovementController {
   ): Promise<RejectedEdit[]> {
     if (w.policy.objective.acceptance !== "confidence") return [];
     const includeSummary = w.policy.objective.rejectionSummary === true;
-    const secrets = includeSummary ? (w.rejectionSecrets?.() ?? []) : [];
+    const secrets = includeSummary ? rejectionSecretsFor(w) : [];
     const edits: RejectedEdit[] = [];
     for (const row of rows) {
       if (row.gate.outcome !== "rejected" || !isRejectionReason(row.gate.reason)) continue;
@@ -2243,6 +2243,24 @@ export class ImprovementController {
       );
     }
   }
+}
+
+function harnessSecretValues(env: NodeJS.ProcessEnv = process.env): string[] {
+  return [env.AZURE_OPENAI_API_KEY, env.OPENAI_API_KEY].filter(
+    (value): value is string => typeof value === "string" && value.length >= 4,
+  );
+}
+
+function rejectionSecretsFor(w: ImprovementWorkflow): readonly string[] {
+  if (w.rejectionSecrets) return w.rejectionSecrets();
+  const seen = new Set<string>();
+  const secrets: string[] = [];
+  for (const value of [...harnessSecretValues(), ...(w.taskCredentials?.() ?? [])]) {
+    if (value.length < 4 || seen.has(value)) continue;
+    seen.add(value);
+    secrets.push(value);
+  }
+  return secrets;
 }
 
 function storedProposalKey(evidence: JsonValue): string | null {

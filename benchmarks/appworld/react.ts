@@ -178,6 +178,7 @@ export async function runEpisode(input: {
       const code = extractPython(reply.text);
       messages = [...messages, { role: "assistant", content: reply.text }];
       const executed = await input.env.exec(opened.sessionId, code);
+      absorbCredentials(executed.credentials);
       completed = executed.completed;
       if (recordTrace) {
         trace.push({

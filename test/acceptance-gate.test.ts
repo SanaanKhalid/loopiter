@@ -954,8 +954,8 @@ test("a lone surrogate proposal digest matches JSON.stringify", () => {
 });
 
 test("rejection summaries redact shaped tokens, case changes, and a cut marker", () => {
-  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.signaturevalue";
-  const aws = "AKIAABCDEFGHIJKLMNOP";
+  const jwt = ["eyJ", "hbGciOiJIUzI1NiJ9.", "eyJ", "zdWIiOiJ1c2VyIn0.", "signaturevalue"].join("");
+  const aws = ["AKIA", "ABCDEFGHIJKLMNOP"].join("");
   const sk = "sk-baresecretvalue99";
   const glued = rejectionSummary(`key${jwt} key${aws} key${sk}`);
   assert.equal(glued.includes(jwt), false);
@@ -967,6 +967,12 @@ test("rejection summaries redact shaped tokens, case changes, and a cut marker",
   ]);
   assert.equal(changed.toLowerCase().includes(secret.toLowerCase()), false);
   assert.equal(changed.includes(Buffer.from(secret).toString("base64")), false);
+  const quoted = 'p"ss\\word';
+  const once = JSON.stringify(quoted).slice(1, -1);
+  const twice = JSON.stringify(once).slice(1, -1);
+  const nested = rejectionSummary(twice, [quoted]);
+  assert.equal(nested.includes(twice), false);
+  assert.equal(nested.includes(quoted), false);
   assert.equal(trimPartialRedactionMarker("Bearer [re"), "Bearer ");
   assert.equal(trimPartialRedactionMarker("done [redacted]"), "done [redacted]");
   const summary = rejectionSummary(`${"a".repeat(230)}Bearer [redacted]TAIL`);

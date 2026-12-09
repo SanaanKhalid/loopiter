@@ -256,8 +256,14 @@ export interface ImprovementWorkflow {
     context: CallbackContext,
   ): Promise<Observation>;
   /**
+   * Task credentials included when `rejectionSecrets` is omitted.
+   * Provider keys from the environment are included with them.
+   */
+  taskCredentials?: () => readonly string[];
+  /**
    * Secrets removed from a rejection excerpt before it is truncated.
-   * Absent means the excerpt only gets the pattern redaction.
+   * Omitted uses the harness secret list plus `taskCredentials`.
+   * Pattern redaction still runs either way.
    */
   rejectionSecrets?: () => readonly string[];
   /** Canary apply/rollback use deployment; promotion must retain artifact identity. */
