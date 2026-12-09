@@ -336,7 +336,8 @@ HARNESS_SECRET_OPT_OUT_WARNING = (
     "An empty secrets list disables harness-secret redaction. "
     "Declared task credentials are still redacted."
 )
-_RAW_LOG_NAMES = frozenset({"environment_io.md", "api_calls.jsonl"})
+_CLOSE_WARNING_LIMIT = 500
+_REDACTION_MARKERS = ("[redacted]", "[REDACTED]")
 
 
 def _env_secret_values(environ: object) -> list[str]:
@@ -423,23 +424,6 @@ def _union_credentials(*groups: object) -> list[str]:
             for item in group:
                 _add_secret(item, found)
     return sorted(found, key=lambda item: (-len(item), item))
-
-
-def is_raw_appworld_log(path: str) -> bool:
-    """Raw environment logs under experiments/outputs stay out of harness artifacts.
-
-    The same file name outside that directory is not treated as one of those logs.
-    """
-    normalized = str(path).replace("\\", "/")
-    marker = "experiments/outputs/"
-    at = normalized.find(marker)
-    if at == -1:
-        return False
-    rest = normalized[at + len(marker) :]
-    base = rest.rsplit("/", 1)[-1]
-    if base in _RAW_LOG_NAMES:
-        return True
-    return "logs" in rest.split("/")
 
 
 def plain_apps(value: object) -> dict:
@@ -631,7 +615,7 @@ class SessionWorker:
                 stop()
             except PermissionError as error:
                 text = " ".join(str(error).split()) or error.__class__.__name__
-                warning = warning or text[:500]
+                warning = warning or text
         try:
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
@@ -763,10 +747,11 @@ def close_world(session: str) -> dict:
         warning = close() if callable(close) else None
     if warning:
         existing = result.get("close_warning")
-        if isinstance(existing, str) and existing:
-            result["close_warning"] = f"{existing} {warning}"[:500]
-        else:
-            result["close_warning"] = warning
+        creds = result.get("credentials")
+        combined = f"{existing} {warning}" if isinstance(existing, str) and existing else warning
+        result["close_warning"] = _cap_close_warning(
+            combined, creds if isinstance(creds, list) else []
+        )
     return result
 
 
@@ -1061,8 +1046,65 @@ def _close_world(world: object) -> str | None:
         world.close()  # type: ignore[attr-defined]
     except Exception as error:  # noqa: BLE001
         text = " ".join(str(error).split()) or error.__class__.__name__
-        return text[:500]
+        return text
     return None
+
+
+def _trim_partial_redaction_marker(text: str) -> str:
+    """Drop a cut that lands inside ``[redacted]``, the same rule as a rejection summary."""
+    chars = list(text)
+    end = len(chars)
+    for _ in range(len(_REDACTION_MARKERS) + 1):
+        head = "".join(chars[:end])
+        trim = 0
+        for marker in _REDACTION_MARKERS:
+            max_len = min(len(marker) - 1, len(head))
+            for length in range(max_len, 0, -1):
+                if not head.endswith(marker[:length]):
+                    continue
+                trim = max(trim, length)
+                break
+        if trim == 0:
+            break
+        end -= trim
+    return "".join(chars[: max(0, end)])
+
+
+def _cap_close_warning(text: str, secrets: object, limit: int = _CLOSE_WARNING_LIMIT) -> str:
+    """Redact the full warning, then keep at most ``limit`` code points.
+
+    A declared spelling or a ``[redacted]`` marker that would be split by that
+    cut is dropped instead of leaving a raw prefix.
+    """
+    redacted = redact_trace(text, secrets)
+    chars = list(redacted)
+    if len(chars) <= limit:
+        return redacted
+    found: list[str] = []
+    if isinstance(secrets, (list, tuple, set)):
+        for item in secrets:
+            credential = _credential_text(item)
+            if credential and credential not in found:
+                found.append(credential)
+    spellings = [form for secret in found for form in _secret_spellings(secret)]
+    end = limit
+    for _ in range(len(spellings) + 1):
+        head = "".join(chars[:end])
+        trim = 0
+        for spelling in spellings:
+            max_len = min(len(spelling) - 1, len(head))
+            for length in range(max_len, 0, -1):
+                if not head.endswith(spelling[:length]):
+                    continue
+                rest = "".join(chars[end : end + len(spelling) - length])
+                if rest != spelling[length:]:
+                    continue
+                trim = max(trim, length)
+                break
+        if trim == 0:
+            break
+        end -= trim
+    return _trim_partial_redaction_marker("".join(chars[: max(0, end)]))
 
 
 CHECK_TEXT_LIMIT = 8_000
@@ -1184,7 +1226,7 @@ def worker_close() -> dict:
     if checks is not None:
         result["checks"] = checks
     if warning:
-        result["close_warning"] = redact_trace(warning, credentials)[:500]
+        result["close_warning"] = _cap_close_warning(warning, credentials)
     worker_state.pop("close_credentials", None)
     return result
 

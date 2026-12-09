@@ -97,4 +97,4 @@ A declared credential is removed everywhere it appears in a stored trace, includ
 
 Rows already in `episodes.jsonl` are not rewritten. A row saved before this redaction is not retro-redacted. A reused row is redacted again only when it is fed back into a prompt.
 
-`experiments/outputs/` is gitignored. Raw logs there, including `environment_io.md` and `api_calls.jsonl`, are not harness artifacts. The same file names outside that directory are left alone. `APPWORLD_ROOT` is required. The bridge does not use the current directory when it is unset.
+`.gitignore` keeps `experiments/outputs/` out of git. Raw logs there, including `environment_io.md` and `api_calls.jsonl`, are not harness artifacts. `APPWORLD_ROOT` is required. The bridge does not use the current directory when it is unset.

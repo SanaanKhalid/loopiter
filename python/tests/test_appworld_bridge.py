@@ -802,21 +802,39 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
         self.assertIn("[redacted]", blob)
         self.assertNotIn("credentials", self.bridge.worker_state)
 
-    def test_raw_log_names_count_only_under_experiment_outputs(self):
-        self.assertTrue(
-            self.bridge.is_raw_appworld_log(
-                "experiments/outputs/run/tasks/t/logs/environment_io.md"
+    def test_close_warning_redacts_before_the_500_cut(self):
+        secret = "synthetic-close-warn-secret"
+        token = "AKIAABCDEFGHIJKLMNOP"
+
+        def stored(body: str, creds: list[str]) -> str:
+            class World:
+                def evaluate(self):
+                    return Tracker()
+
+                def close(self):
+                    raise RuntimeError(body)
+
+            self.bridge.worker_state["world"] = World()
+            self.bridge.worker_state["credentials"] = creds
+            warning = self.bridge.worker_close()["close_warning"]
+            self.assertLessEqual(len(warning), 500)
+            self.assertFalse(
+                warning.endswith(
+                    ("[", "[r", "[re", "[red", "[reda", "[redac", "[redact", "[redacte")
+                )
             )
-        )
-        self.assertTrue(
-            self.bridge.is_raw_appworld_log("experiments/outputs/run/tasks/t/logs/api_calls.jsonl")
-        )
-        self.assertTrue(
-            self.bridge.is_raw_appworld_log("experiments/outputs/run/tasks/t/logs/other.log")
-        )
-        self.assertFalse(self.bridge.is_raw_appworld_log("reports/environment_io.md"))
-        self.assertFalse(self.bridge.is_raw_appworld_log("reports/api_calls.jsonl"))
-        self.assertFalse(self.bridge.is_raw_appworld_log("/tmp/environment_io.md"))
+            return warning
+
+        # The credential starts at index 495, so a cut-then-redact would keep "synth".
+        credential = stored("q" * 495 + secret, [secret])
+        self.assertNotIn(secret, credential)
+        self.assertNotIn(secret[:5], credential)
+        self.assertEqual(credential, "q" * 495)
+
+        shaped = stored("q" * 495 + token, [])
+        self.assertNotIn(token, shaped)
+        self.assertNotIn(token[:8], shaped)
+        self.assertEqual(shaped, "q" * 495)
 
     def test_missing_appworld_root_is_not_the_current_directory(self):
         previous = os.environ.pop("APPWORLD_ROOT", None)
