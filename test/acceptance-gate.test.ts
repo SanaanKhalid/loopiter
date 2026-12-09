@@ -15,8 +15,10 @@ import {
   mulberry32,
   rejectionEdit,
   rejectionProposalKey,
+  rejectionSummary,
   rememberRejection,
   REJECTION_LEDGER_LIMIT,
+  REJECTION_SUMMARY_LIMIT,
   type GateItem,
   type GateParameters,
   type RejectedEdit,
@@ -696,6 +698,37 @@ test("small headroom stays uncertified unless the lower bound clears", () => {
   assert.ok((certified.lower ?? 0) > 0);
 });
 
+test("headroom rejects a loss whose upper bound is below the minimum effect", () => {
+  const items = pairs([...repeated(18, [1, 0]), ...repeated(2, [0, 0])]);
+  const harmful = decideAcceptance({
+    items,
+    parameters: { decisiveFloor: "headroom", solvedScore: 1 },
+  });
+  const plain = decideAcceptance({ items });
+  assert.equal(harmful.accept, false);
+  assert.equal(harmful.outcome, "rejected");
+  assert.equal(harmful.reason, "below_minimum_effect");
+  assert.equal(harmful.effect, -0.9);
+  assert.equal(harmful.headroom, 2);
+  assert.equal(harmful.itemCount, 20);
+  assert.equal(harmful.lower, plain.lower);
+  assert.equal(harmful.upper, plain.upper);
+  assert.ok((harmful.upper ?? 0) < 0);
+  assert.equal(plain.outcome, "rejected");
+  assert.equal(plain.reason, "below_minimum_effect");
+});
+
+test("a net-positive headroom miss below the minimum effect is rejected", () => {
+  const decision = decideAcceptance({
+    items: pairs([...repeated(2, [0, 1]), ...repeated(18, [1, 1])]),
+    parameters: { decisiveFloor: "headroom", solvedScore: 1, minimumEffect: 1 },
+  });
+  assert.ok(decision.effect > 0);
+  assert.ok((decision.upper ?? 1) < 1);
+  assert.equal(decision.outcome, "rejected");
+  assert.equal(decision.reason, "below_minimum_effect");
+});
+
 test("the regression guard rejects extra broken passes when the lower bound is positive", () => {
   const decision = decideAcceptance({
     items: pairs([...repeated(20, [0, 1]), ...repeated(2, [1, 0]), ...repeated(38, [1, 1])]),
@@ -859,6 +892,54 @@ test("the rejection ledger keeps a refused edit and blocks that proposal", () =>
   assert.equal(full.entries.length, REJECTION_LEDGER_LIMIT);
   assert.equal(ledgerBlocks(full, many[0]!.proposal), false);
   assert.equal(ledgerBlocks(full, many.at(-1)!.proposal), true);
+  const aliased = JSON.parse(JSON.stringify(edit)) as Record<string, unknown>;
+  aliased.item_count = aliased.itemCount;
+  delete aliased.itemCount;
+  assert.equal(loadRejectionLedger({ entries: [aliased] }).entries[0]!.itemCount, edit.itemCount);
+});
+
+const proposalCorpus = {
+  accent: "café",
+  quotes: "“quoted”",
+  dash: "em — dash",
+  emoji: "😀",
+  zero: -0,
+  nested: [-0, "é"],
+};
+
+test("proposal digests match for non-ASCII text and negative zero", () => {
+  assert.equal(
+    rejectionProposalKey(proposalCorpus),
+    "f338757d02e796c3b5e7a1b5680d57e7186b13c6ee7664d4c3ed2f732c96d464",
+  );
+  assert.equal(rejectionProposalKey(-0), rejectionProposalKey(0));
+  const summary = rejectionSummary(`${"é".repeat(100)}😀${"é".repeat(200)}`);
+  assert.equal([...summary].length, REJECTION_SUMMARY_LIMIT);
+  assert.equal(summary.includes("😀"), true);
+  assert.equal(
+    rejectionProposalKey(summary),
+    "0fbdb686fff3efdad592898986f1bca090249332783de2a8053fd30812be27ce",
+  );
+});
+
+test("a rejection summary redacts secrets before it is cut", () => {
+  const password = "welcomepass";
+  const harnessKey = "plainharnesskey99";
+  const summary = rejectionSummary(
+    { note: `keep ${password} and ${harnessKey}` },
+    [password, harnessKey],
+  );
+  assert.equal(summary.includes(password), false);
+  assert.equal(summary.includes(harnessKey), false);
+  assert.match(summary, /\[redacted\]/);
+  const secret = "zq-planted-secret-token";
+  const lead = 230 - '{"note":"'.length;
+  const straddling = rejectionSummary(
+    { note: `${"a".repeat(lead)}${secret}tail` },
+    [secret],
+  );
+  assert.equal(straddling.includes(secret), false);
+  assert.equal(straddling.includes(secret.slice(0, 10)), false);
 });
 
 test("the python gate matches a node decision", () => {

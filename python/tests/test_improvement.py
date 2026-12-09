@@ -333,6 +333,214 @@ class ImprovementTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ledger_blocks(seen[1], proposal_key))
         self.assertEqual(again["candidate_ids"], [])
 
+    async def test_an_insufficient_batch_still_records_the_rejected_proposal(self):
+        self.setup_workflow({"name": "repeat", "scores": [0], "errors": 0})
+        self.workflow.policy["objective"] = {
+            **self.workflow.policy["objective"],
+            "acceptance": "confidence",
+            "minimum_effect": 0,
+            "minimum_improvement": 0,
+            "confidence": 0.9,
+            "bootstrap_samples": 200,
+            "bootstrap_seed": 17,
+            "minimum_validation_decisive": 5,
+            "decisive_floor": "headroom",
+            "max_regressions": 1,
+        }
+        self.workflow.policy["maximum_proposal_calls"] = 1
+        self.workflow.policy["maximum_candidates"] = 2
+        self.workflow.policy["daily"] = {"model_requests": 20, "tokens": 5000, "deployments": 2}
+        seen = []
+        generation = {"n": 0}
+        base_dataset = self.workflow.dataset
+
+        async def dataset(context):
+            snapshot = await base_dataset(context)
+            generation["n"] += 1
+            n = generation["n"]
+            snapshot["optimization"] = [
+                {
+                    **row,
+                    "id": f"customer-train-{n}-{index}",
+                    "episode_id": f"ticket-train-{n}-{index}",
+                    "entity_id": f"person-train-{n}-{index}",
+                }
+                for index, row in enumerate(snapshot["optimization"])
+            ]
+            return snapshot
+
+        async def propose(request, context):
+            seen.append(request.get("rejections") or {"entries": []})
+
+            async def call():
+                return {"value": [{"score": 0}, {"score": 0.5}], "tokens": 40}
+
+            return await context.meter(100, call)
+
+        async def evaluate(input_, _context):
+            score = input_["change"]["score"]
+            examples = input_["examples"]
+            if score == 0:
+                cases = [{"id": row["id"], "baseline": 1, "candidate": 0} for row in examples]
+            else:
+                cases = []
+                last = len(examples) - 1
+                for index, row in enumerate(examples):
+                    if index < last - 1:
+                        cases.append({"id": row["id"], "baseline": 1, "candidate": 1})
+                    elif index == last - 1:
+                        cases.append({"id": row["id"], "baseline": 0, "candidate": 1})
+                    else:
+                        cases.append({"id": row["id"], "baseline": 0, "candidate": 0})
+            return {"cases": cases, "metrics": {"errors": 0}, "estimated_serving_cost": 1}
+
+        self.workflow = replace(self.workflow, dataset=dataset, propose=propose, evaluate=evaluate)
+        result = await self.controller().tick("classification")
+        for _ in range(8):
+            if result["reason"] == "insufficient_decisive":
+                break
+            result = await self.controller().tick("classification")
+        self.assertEqual(result["state"], "waiting_for_evidence")
+        self.assertEqual(result["reason"], "insufficient_decisive")
+        rejected_key = rejection_proposal_key({"score": 0})
+        listed = await self.loop.list("coordination", limit=10)
+        target = next(row for row in listed["items"] if str(row["id"]).startswith("target:"))
+        ledger = load_rejection_ledger(target["data"].get("rejections"))
+        self.assertTrue(any(entry["proposal"] == rejected_key for entry in ledger["entries"]))
+        again = await self.controller().tick("classification")
+        for _ in range(6):
+            if len(seen) >= 2:
+                break
+            again = await self.controller().tick("classification")
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(ledger_blocks(seen[1], rejected_key))
+        self.assertTrue(again["reason"] == "insufficient_decisive" or len(seen) == 2)
+
+    async def test_headroom_rejects_a_total_loss_three_times_and_then_pauses(self):
+        self.setup_workflow({"name": "repeat", "scores": [0], "errors": 0})
+        self.workflow.policy["objective"] = {
+            **self.workflow.policy["objective"],
+            "acceptance": "confidence",
+            "minimum_effect": 0,
+            "minimum_improvement": 0,
+            "confidence": 0.9,
+            "bootstrap_samples": 200,
+            "bootstrap_seed": 17,
+            "decisive_floor": "headroom",
+        }
+        self.workflow.policy["maximum_proposal_calls"] = 1
+        self.workflow.policy["maximum_consecutive_failures"] = 3
+        self.workflow.policy["daily"] = {"model_requests": 30, "tokens": 5000, "deployments": 2}
+        self.workflow.policy["change_schema"]["properties"]["id"] = {
+            "type": "string",
+            "maxLength": 64,
+        }
+        generation = {"n": 0}
+        base_dataset = self.workflow.dataset
+
+        async def dataset(context):
+            snapshot = await base_dataset(context)
+            generation["n"] += 1
+            n = generation["n"]
+            snapshot["optimization"] = [
+                {
+                    **row,
+                    "id": f"customer-train-{n}-{index}",
+                    "episode_id": f"ticket-train-{n}-{index}",
+                    "entity_id": f"person-train-{n}-{index}",
+                }
+                for index, row in enumerate(snapshot["optimization"])
+            ]
+            return snapshot
+
+        async def propose(_request, context):
+            async def call():
+                return {"value": [{"score": 0, "id": f"round-{generation['n']}"}], "tokens": 40}
+
+            return await context.meter(100, call)
+
+        async def evaluate(input_, _context):
+            rows = input_["examples"]
+            return {
+                "cases": [
+                    {
+                        "id": row["id"],
+                        "baseline": 0 if index == len(rows) - 1 else 1,
+                        "candidate": 0,
+                    }
+                    for index, row in enumerate(rows)
+                ],
+                "metrics": {"errors": 0},
+                "estimated_serving_cost": 1,
+            }
+
+        self.workflow = replace(self.workflow, dataset=dataset, propose=propose, evaluate=evaluate)
+        result = await self.controller().tick("classification")
+        for _ in range(40):
+            if result["reason"] == "repeated_failures_require_review":
+                break
+            result = await self.controller().tick("classification")
+        self.assertEqual(result["state"], "paused")
+        self.assertEqual(result["reason"], "repeated_failures_require_review")
+        listed = await self.loop.list("coordination", limit=10)
+        target = next(row for row in listed["items"] if str(row["id"]).startswith("target:"))
+        ledger = load_rejection_ledger(target["data"].get("rejections"))
+        self.assertEqual(len(ledger["entries"]), 3)
+        self.assertEqual(target["data"].get("consecutive_failures"), 3)
+        for entry in ledger["entries"]:
+            self.assertEqual(entry["reason"], "below_minimum_effect")
+            self.assertEqual(entry["summary"], "")
+
+    async def test_rejection_summary_is_opt_in_and_redacted(self):
+        secret = "sk-rejectionsecretvalue"
+        self.setup_workflow({"name": "repeat", "scores": [0], "errors": 0})
+        self.workflow.policy["objective"] = {
+            **self.workflow.policy["objective"],
+            "acceptance": "confidence",
+            "minimum_effect": 0,
+            "minimum_improvement": 0,
+            "confidence": 0.9,
+            "bootstrap_samples": 200,
+            "bootstrap_seed": 17,
+            "rejection_summary": True,
+        }
+        self.workflow.policy["maximum_proposal_calls"] = 1
+        self.workflow.policy["daily"] = {"model_requests": 20, "tokens": 5000, "deployments": 2}
+        self.workflow.policy["change_schema"]["properties"]["note"] = {
+            "type": "string",
+            "maxLength": 64,
+        }
+
+        async def propose(_request, context):
+            async def call():
+                return {"value": [{"score": 0, "note": secret}], "tokens": 40}
+
+            return await context.meter(100, call)
+
+        async def evaluate(input_, _context):
+            return {
+                "cases": [
+                    {"id": row["id"], "baseline": 1, "candidate": 0} for row in input_["examples"]
+                ],
+                "metrics": {"errors": 0},
+                "estimated_serving_cost": 1,
+            }
+
+        self.workflow = replace(self.workflow, propose=propose, evaluate=evaluate)
+        result = await self.controller().tick("classification")
+        for _ in range(8):
+            if result["reason"] == "validation_failed":
+                break
+            result = await self.controller().tick("classification")
+        self.assertEqual(result["reason"], "validation_failed")
+        listed = await self.loop.list("coordination", limit=10)
+        target = next(row for row in listed["items"] if str(row["id"]).startswith("target:"))
+        ledger = load_rejection_ledger(target["data"].get("rejections"))
+        self.assertEqual(len(ledger["entries"]), 1)
+        self.assertNotIn(secret, ledger["entries"][0]["summary"])
+        self.assertRegex(ledger["entries"][0]["summary"], r"REDACTED|redacted")
+        self.assertLessEqual(len(ledger["entries"][0]["summary"]), 240)
+
     async def test_confidence_waits_instead_of_burning_a_short_sample(self):
         self.setup_workflow({"name": "sparse", "scores": [1], "errors": 0})
         objective = {
@@ -529,6 +737,14 @@ class ImprovementTests(unittest.IsolatedAsyncioTestCase):
             "max_regressions": 1,
         }
         validate_policy(headroom)
+        summary = deepcopy(base)
+        summary["objective"] = {**summary["objective"], "rejection_summary": True}
+        validate_policy(summary)
+        fixed_summary = deepcopy(FIXTURES["policy"])
+        fixed_summary["objective"] = {**fixed_summary["objective"], "rejection_summary": True}
+        with self.assertRaises(LoopiterError) as summary_error:
+            validate_policy(fixed_summary)
+        self.assertEqual(summary_error.exception.code, "invalid_policy")
         fixed_guard = deepcopy(FIXTURES["policy"])
         fixed_guard["objective"] = {**fixed_guard["objective"], "max_regressions": 1}
         with self.assertRaises(LoopiterError) as guard_error:

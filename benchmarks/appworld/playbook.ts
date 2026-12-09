@@ -46,7 +46,7 @@ import {
   type ArmName,
 } from "./constants.js";
 import type { EnvClient } from "./env.js";
-import { appendSystem, playbookBlock, type ChatMessage, type TaskView } from "./messages.js";
+import { appendSystem, playbookBlock, taskCredentialValue, type ChatMessage, type TaskView } from "./messages.js";
 import { CapStop, secretValues, type ChatModel, type ModelCallContext } from "./model.js";
 import { redactStoredText, runEpisode, type EpisodeResult, type EpisodeSplit } from "./react.js";
 import {
@@ -225,6 +225,7 @@ export function playbookPolicy(input: {
       minimumAuditDecisive: decisive,
       decisiveFloor: "headroom",
       maxRegressions: 1,
+      rejectionSummary: true,
     },
     guardrails: [
       { metric: "accuracy", comparator: "gte", value: 0 },
@@ -263,11 +264,16 @@ export function playbookPolicy(input: {
   };
 }
 
-function curatorPrompt(current: Playbook, lessons: string, rejections: RejectionLedger): string {
+function curatorPrompt(
+  current: Playbook,
+  lessons: string,
+  rejections: RejectionLedger,
+  secrets: readonly string[],
+): string {
   const body = curatorUserPrompt(current, lessons);
   const refused = rejections.entries
     .filter((entry) => entry.summary.length > 0)
-    .map((entry) => `${entry.summary} (${entry.reason})`)
+    .map((entry) => `${redactStoredText(entry.summary, secrets)} (${entry.reason})`)
     .join("\n");
   if (refused.length === 0) return body;
   return `${body}\n\nDo not repeat a rejected edit:\n${refused}`;
@@ -432,6 +438,25 @@ export async function runPlaybookGate(input: {
   maxRemovalFraction?: number;
 }): Promise<PlaybookGate> {
   const harnessSecrets = input.secrets ?? secretValues(process.env);
+  const summarySecrets: string[] = [];
+  const seenSecrets = new Set<string>();
+  const addSummarySecret = (value: string) => {
+    if (seenSecrets.has(value)) return;
+    seenSecrets.add(value);
+    summarySecrets.push(value);
+  };
+  for (const secret of harnessSecrets) addSummarySecret(secret);
+  const taskIds = new Set([
+    ...input.ids.optimization,
+    ...input.ids.validation,
+    ...input.ids.audit,
+  ]);
+  for (const taskId of taskIds) {
+    for (const value of await input.env.credentials(taskId)) {
+      const credential = taskCredentialValue(value);
+      if (credential) addSummarySecret(credential);
+    }
+  }
   const episodes: EpisodeResult[] = [];
   const halted = { cap: false, capReason: "total_cap" as CapStop["reason"] };
   let reflectorText = "";
@@ -512,7 +537,7 @@ export async function runPlaybookGate(input: {
       const curated = await input.model.complete(
         [
           { role: "system", content: CURATOR_SYSTEM_PROMPT },
-          { role: "user", content: curatorPrompt(current, lessons.text, priorRejections) },
+          { role: "user", content: curatorPrompt(current, lessons.text, priorRejections, summarySecrets) },
         ],
         callContext(context, input.signal),
       );
@@ -538,6 +563,7 @@ export async function runPlaybookGate(input: {
       proposed = fitted;
       return [encoded];
     },
+    rejectionSecrets: () => summarySecrets,
     evaluationBatchSize: 1,
     evaluateBatch: async (batch, context) => {
       const playbook = loadPlaybook(batch.change);

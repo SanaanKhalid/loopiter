@@ -142,12 +142,38 @@ def json_value(value: Any, maximum: int = 262144) -> None:
         fail("payload_limit", f"Payload exceeds {maximum} bytes.")
 
 
+def _normalize_signed_zero(value: Any) -> Any:
+    """Match Node JSON.stringify, which writes -0 as 0."""
+    if type(value) is float and value == 0.0 and math.copysign(1.0, value) < 0:
+        return 0
+    if type(value) is dict:
+        return {key: _normalize_signed_zero(item) for key, item in value.items()}
+    if type(value) in (list, tuple):
+        return [_normalize_signed_zero(item) for item in value]
+    return value
+
+
 def canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+def proposal_canonical(value: Any) -> str:
+    """Proposal digest JSON. Raw UTF-8 and -0 written as 0, matching Node stableJson."""
+    return json.dumps(
+        _normalize_signed_zero(value),
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+        ensure_ascii=False,
+    )
+
+
 def fingerprint(value: Any) -> str:
     return hashlib.sha256(canonical(value).encode("utf-8")).hexdigest()
+
+
+def proposal_fingerprint(value: Any) -> str:
+    return hashlib.sha256(proposal_canonical(value).encode("utf-8")).hexdigest()
 
 
 def target(value: Any) -> None:

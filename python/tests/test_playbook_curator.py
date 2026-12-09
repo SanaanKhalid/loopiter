@@ -40,6 +40,25 @@ def _limits(spec):
 
 
 class PlaybookCuratorTest(unittest.TestCase):
+    def test_fit_playbook_refuses_a_length_outside_the_safe_integer_range(self):
+        playbook = load_playbook(["a"])
+        for limit in (2**53, -1, 1.5, float("nan"), float("inf"), True):
+            with self.assertRaises(LoopiterError) as caught:
+                fit_playbook(playbook, limit)
+            self.assertEqual(caught.exception.code, "invalid_input")
+        self.assertEqual(len(fit_playbook(playbook, 2**53 - 1)["bullets"]), 1)
+
+    def test_load_playbook_reports_non_finite_json_as_invalid_playbook(self):
+        for text in (
+            '{"version":1,"nextId":NaN,"bullets":[]}',
+            '{"version":1,"nextId":Infinity,"bullets":[]}',
+            '{"version":1,"nextId":-Infinity,"bullets":[]}',
+        ):
+            with self.assertRaises(LoopiterError) as caught:
+                load_playbook(text)
+            self.assertEqual(caught.exception.code, "invalid_playbook")
+            self.assertNotIsInstance(caught.exception, ValueError)
+
     def test_merge_limits_stay_inside_the_safe_integer_range(self):
         playbook = load_playbook({"version": 1, "nextId": 1, "bullets": []})
         too_big = 2**53

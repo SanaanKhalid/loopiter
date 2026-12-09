@@ -142,6 +142,7 @@ def validate_policy(p):
             "minimum_audit_decisive",
             "decisive_floor",
             "max_regressions",
+            "rejection_summary",
             "noise_floor",
             "retention",
         ],
@@ -185,6 +186,11 @@ def validate_policy(p):
         v.enum(o["decisive_floor"], ["sign_test", "headroom"], "decisive floor")
     if "max_regressions" in o:
         v.integer(o["max_regressions"], "max regressions", 0)
+    if "rejection_summary" in o:
+        if type(o["rejection_summary"]) is not bool:
+            v.fail("invalid_policy", "rejection summary must be a boolean.")
+        if o["rejection_summary"] and o.get("acceptance") != "confidence":
+            v.fail("invalid_policy", "Rejection summaries require confidence acceptance.")
     if o.get("acceptance") != "confidence" and ("decisive_floor" in o or "max_regressions" in o):
         v.fail(
             "invalid_policy",

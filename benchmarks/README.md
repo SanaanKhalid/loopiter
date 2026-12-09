@@ -23,7 +23,9 @@ Fewer decisive items is `insufficient`: the candidate is not served and the
 failure stop is not incremented. `compare()` also requires the policy's
 validation and audit unit counts, which must be at least that floor.
 `decisiveFloor: "headroom"` caps the decisive count at the items the incumbent
-has not solved. The sign-test count stays the ceiling. `maxRegressions` rejects
+has not solved. The sign-test count stays the ceiling. A short headroom whose
+bootstrap upper bound is still at or above `minimumEffect` stays insufficient.
+An upper bound below `minimumEffect` is a rejection. `maxRegressions` rejects
 a candidate that makes more solved items worse than that count. The public
 benchmark policy leaves both unset, so its call plan is unchanged. The AppWorld
 playbook sets the headroom cap and a regression limit, and its decision file
