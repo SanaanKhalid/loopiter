@@ -48,6 +48,7 @@ interface BridgeResult {
   ok: boolean;
   result?: unknown;
   error?: string;
+  credentials?: unknown;
 }
 
 const BRIDGE_ENV_ALLOW = [
@@ -193,8 +194,14 @@ export class BridgeProcess {
     const pending = this.pending.get(parsed.id);
     if (!pending) return;
     this.pending.delete(parsed.id);
-    if (!parsed.ok) pending.reject(new Error(parsed.error || "AppWorld bridge request failed."));
-    else pending.resolve(parsed.result);
+    if (!parsed.ok) {
+      const error = new Error(parsed.error || "AppWorld bridge request failed.");
+      const credentials = Array.isArray(parsed.credentials)
+        ? parsed.credentials.filter((item): item is string => typeof item === "string")
+        : [];
+      if (credentials.length > 0) Object.assign(error, { credentials });
+      pending.reject(error);
+    } else pending.resolve(parsed.result);
   }
 }
 
@@ -612,7 +619,9 @@ export class FakeEnv implements EnvClient {
       : task.credentials;
     if (this.failAllCloses) {
       const error = new Error("close failed");
-      Object.assign(error, credentialFields(credentials));
+      // Only credentials that appear at close travel with the error. Open-time
+      // values are already on the task and must not hide a missing close re-read.
+      if (this.credentialsAtClose) Object.assign(error, credentialFields(credentials));
       throw error;
     }
     return {

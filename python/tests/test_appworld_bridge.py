@@ -605,6 +605,61 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
         self.assertIn("synthetic-nested-pass-7k", found)
         self.assertNotIn("Ada Lovelace", found)
 
+    def test_secret_walk_matches_the_container_depth_limit(self):
+        leaf = "synthetic-depth-pass-77"
+        past = "synthetic-depth-pass-88"
+
+        def nested(levels, value):
+            node = value
+            for _ in range(levels):
+                node = {"k": node}
+            return {"password": node}
+
+        class Task:
+            def __init__(self, supervisor):
+                self.supervisor = supervisor
+                self.ground_truth = None
+
+        class World:
+            def __init__(self, supervisor):
+                self.task = Task(supervisor)
+                self.models = None
+
+        self.assertIn(leaf, self.bridge.task_credentials(World(nested(6, leaf))))
+        self.assertNotIn(past, self.bridge.task_credentials(World(nested(7, past))))
+
+    def test_close_failure_error_reply_redacts_a_credential_that_appears_at_close(self):
+        late = "synthetic-late-pass-22"
+
+        class Task:
+            def __init__(self):
+                self.supervisor = {"first_name": "Ada"}
+                self.ground_truth = None
+
+        class World:
+            def __init__(self):
+                self.task = Task()
+                self.models = None
+                self.closed = False
+
+            def evaluate(self):
+                self.task.supervisor["access_token"] = late
+                raise RuntimeError(f"close saw {late}")
+
+            def close(self):
+                self.closed = True
+                raise PermissionError("close failed")
+
+        self.bridge.worker_state["world"] = World()
+        self.bridge.worker_state["credentials"] = []
+        with self.assertRaises(RuntimeError) as caught:
+            self.bridge.worker_close()
+        reply = self.bridge.worker_error_reply(caught.exception)
+        self.assertIn(late, reply["credentials"])
+        self.assertNotIn(late, reply["error"])
+        self.assertIn("[redacted]", reply["error"])
+        self.assertTrue(self.bridge.worker_state.get("world") is None)
+
     def test_walk_secrets_keeps_direct_credentials_and_skips_nested_notes(self):
         direct = "synthetic-direct-pass-1"
         listed = "synthetic-list-pass-2"

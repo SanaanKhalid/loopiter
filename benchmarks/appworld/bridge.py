@@ -57,11 +57,14 @@ def emit(payload: dict) -> None:
     PROTO.flush()
 
 
-def fail(request_id: object, message: str) -> None:
+def fail(request_id: object, message: str, credentials: object = None) -> None:
     text = " ".join(message.split())
     if len(text) > 500:
         text = text[:497] + "..."
-    emit({"id": request_id, "ok": False, "error": text})
+    payload: dict[str, object] = {"id": request_id, "ok": False, "error": text}
+    if isinstance(credentials, list) and credentials:
+        payload["credentials"] = [item for item in credentials if isinstance(item, str)]
+    emit(payload)
 
 
 def require_appworld_root() -> str:
@@ -249,8 +252,15 @@ def _walk_secrets(value: object, found: set[str], depth: int, secret: bool = Fal
             _add_secret(value, found)
         return
     if isinstance(value, dict):
+        # A string leaf is checked here, at the container's depth. Recursing into
+        # the string would stop one level sooner than the previous walk.
         for key, item in value.items():
-            _walk_secrets(item, found, depth + 1, secret or _secret_key(key))
+            nested = secret or _secret_key(key)
+            if isinstance(item, str):
+                if nested:
+                    _add_secret(item, found)
+            else:
+                _walk_secrets(item, found, depth + 1, nested)
         return
     if isinstance(value, (list, tuple)):
         for item in value:
@@ -279,7 +289,10 @@ def _walk_secrets(value: object, found: set[str], depth: int, secret: bool = Fal
             item = getattr(value, key)
         except Exception:
             continue
-        _walk_secrets(item, found, depth + 1, True)
+        if isinstance(item, str):
+            _add_secret(item, found)
+        else:
+            _walk_secrets(item, found, depth + 1, True)
 
 
 def _model_rows(model: object) -> list[object]:
@@ -535,6 +548,14 @@ def worker_env() -> dict[str, str]:
     return env
 
 
+class BridgeError(RuntimeError):
+    """A bridge failure that can carry credentials re-read while the task was still open."""
+
+    def __init__(self, message: str, credentials: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.credentials = [item for item in (credentials or []) if isinstance(item, str)]
+
+
 class SessionWorker:
     """One AppWorld instance in a child that cannot see the protocol pipe."""
 
@@ -565,7 +586,11 @@ class SessionWorker:
         if not isinstance(parsed, dict):
             raise RuntimeError("Worker result was not an object.")
         if parsed.get("ok") is False:
-            raise RuntimeError(str(parsed.get("error") or "Worker request failed."))
+            creds = parsed.get("credentials")
+            raise BridgeError(
+                str(parsed.get("error") or "Worker request failed."),
+                creds if isinstance(creds, list) else None,
+            )
         result = parsed.get("result")
         if not isinstance(result, dict):
             raise RuntimeError("Worker result was empty.")
@@ -1076,6 +1101,7 @@ def worker_close() -> dict:
             credentials = _union_credentials(credentials, task_credentials(world))
         except Exception:  # noqa: BLE001
             pass
+        worker_state["close_credentials"] = credentials
         warning = _close_world(world)
         worker_state.pop("world", None)
         worker_state.pop("credentials", None)
@@ -1098,7 +1124,19 @@ def worker_close() -> dict:
         result["checks"] = checks
     if warning:
         result["close_warning"] = redact_trace(warning, credentials)[:500]
+    worker_state.pop("close_credentials", None)
     return result
+
+
+def worker_error_reply(error: BaseException) -> dict[str, object]:
+    """Error reply for a failed close. The text is redacted with credentials read while the world was open."""
+    stored = worker_state.pop("close_credentials", None)
+    creds = [item for item in stored if isinstance(item, str)] if isinstance(stored, list) else []
+    message = redact_trace(str(error) or error.__class__.__name__, creds)
+    payload: dict[str, object] = {"ok": False, "error": message}
+    if creds:
+        payload["credentials"] = creds
+    return payload
 
 
 def worker_release() -> dict:
@@ -1257,7 +1295,7 @@ def worker_main() -> None:
                 raise RuntimeError("Unknown worker operation.")
             worker_reply({"ok": True, "result": result})
         except Exception as error:  # noqa: BLE001
-            worker_reply({"ok": False, "error": str(error) or error.__class__.__name__})
+            worker_reply(worker_error_reply(error))
 
 
 worker_state: dict[str, object] = {}
@@ -1285,7 +1323,12 @@ def main() -> None:
         try:
             handle(request)
         except Exception as error:  # noqa: BLE001 - the harness surfaces a short message
-            fail(request.get("id"), str(error) or error.__class__.__name__)
+            creds = getattr(error, "credentials", None)
+            fail(
+                request.get("id"),
+                str(error) or error.__class__.__name__,
+                creds if isinstance(creds, list) else None,
+            )
             traceback.print_exc(file=sys.stderr)
 
 
