@@ -143,9 +143,12 @@ def json_value(value: Any, maximum: int = 262144) -> None:
 
 
 def _normalize_signed_zero(value: Any) -> Any:
-    """Match Node JSON.stringify, which writes -0 as 0."""
-    if type(value) is float and value == 0.0 and math.copysign(1.0, value) < 0:
-        return 0
+    """Match Node JSON.stringify for -0 and for integral finite floats."""
+    if type(value) is float and math.isfinite(value):
+        if value == 0.0 and math.copysign(1.0, value) < 0:
+            return 0
+        if value.is_integer() and abs(value) <= 2**53:
+            return int(value)
     if type(value) is dict:
         return {key: _normalize_signed_zero(item) for key, item in value.items()}
     if type(value) in (list, tuple):

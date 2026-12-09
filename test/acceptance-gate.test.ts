@@ -977,6 +977,36 @@ test("a rejection excerpt redacts a key that starts the next line", () => {
   }
 });
 
+test("a rejection excerpt redacts a declared password split by a newline", () => {
+  const secret = "welcomepass99";
+  const split = `${secret.slice(0, 4)}\n${secret.slice(4)}`;
+  const parsed = JSON.parse(rejectionSummary({ note: split }, [secret])) as { note: string };
+  assert.equal(parsed.note.includes(secret.slice(0, 4)), false);
+  assert.equal(parsed.note.includes(secret.slice(4)), false);
+  assert.match(parsed.note, /\[redacted\]/);
+});
+
+test("a rejection excerpt keeps both keys that redact to the same text", () => {
+  const secret = "welcomepass";
+  const parsed = JSON.parse(
+    rejectionSummary({ [secret]: "one", [secret.toUpperCase()]: "two" }, [secret]),
+  ) as Record<string, string>;
+  assert.deepEqual(Object.keys(parsed).sort(), ["[redacted]", "[redacted]#2"].sort());
+  assert.deepEqual([parsed["[redacted]"], parsed["[redacted]#2"]].sort(), ["one", "two"].sort());
+});
+
+test("an integral float proposal digest matches Python", () => {
+  assert.equal(
+    rejectionProposalKey({ score: 1.0 }),
+    "9b9b3a1471309177261cfe65ea9c298e0dd372e4b5d087f8d35d7b732485373d",
+  );
+});
+
+test("a rejection excerpt keeps a prototype-named key", () => {
+  const summary = rejectionSummary({ ["__proto__"]: { note: "kept-value" } });
+  assert.equal(summary, '{"__proto__":{"note":"kept-value"}}');
+});
+
 test("a rejection excerpt redacts a declared password before serialization", () => {
   const quoted = 'p"ss\\word';
   const once = JSON.stringify(quoted).slice(1, -1);

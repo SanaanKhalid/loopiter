@@ -148,9 +148,9 @@ _CREDENTIAL_WHITESPACE = (
 # One optional newline between characters. A doubled newline at one position does not match.
 _SHAPED_SECRETS = (
     re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
-    re.compile(r"(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    re.compile(r"(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Z])"),
     re.compile(
-        r"(?<![A-Za-z])sk-[A-Za-z0-9._~+/-]{8,}|(?<=\\[A-Za-z])sk-[A-Za-z0-9._~+/-]{16,}"
+        r"(?<!(?<!\\)[A-Za-z])sk-[A-Za-z0-9._~+/-]{8,}|(?<=\\u[0-9a-fA-F]{4})sk-[A-Za-z0-9._~+/-]{8,}"
     ),
 )
 _CLOSE_CREDENTIALS_MARK = "LOOPITER_CLOSE_CREDENTIALS "
@@ -214,8 +214,8 @@ def _secret_spellings(secret: str) -> list[str]:
 
 
 def _newline_tolerant(secret: str) -> str:
-    """One LF, CR, or CRLF between characters. A doubled break does not match."""
-    return "(?:\\r\\n|\\r|\\n)?".join(re.escape(char) for char in secret)
+    """One LF, CR, tab, or CRLF between characters. A doubled break does not match."""
+    return "(?:\\r\\n|\\r|\\n|\\t)?".join(re.escape(char) for char in secret)
 
 
 def _add_secret(value: object, found: set[str]) -> None:
@@ -798,10 +798,11 @@ def close_world(session: str) -> dict:
     finally:
         close = getattr(worker, "close", None)
         warning = close() if callable(close) else None
-    creds = result.get("credentials") if isinstance(result, dict) else None
-    if not isinstance(creds, list):
-        remembered = getattr(worker, "remembered_credentials", None)
-        creds = remembered() if callable(remembered) else []
+    reply = result.get("credentials") if isinstance(result, dict) else None
+    remembered_fn = getattr(worker, "remembered_credentials", None)
+    remembered = remembered_fn() if callable(remembered_fn) else []
+    # An empty reply list does not drop credentials learned earlier in the episode.
+    creds = _union_credentials(remembered, reply if isinstance(reply, list) else [])
     existing = result.get("close_warning") if isinstance(result, dict) else None
     parts: list[str] = []
     if isinstance(existing, str) and existing:
