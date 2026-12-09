@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { LiveLedger } from "../kb-qa/live.js";
+import { repoRoot } from "../public/paths.js";
 import { scenarioClusterReport, scenarioKey } from "./cluster.js";
 import { runCrossFit } from "./cross-fit.js";
 import { FakeEnv } from "./env.js";
-import { FakeChatModel } from "./model.js";
+import { BudgetedModel, FakeChatModel, pricesFromEnv } from "./model.js";
 import { appendEpisode, readEpisodes } from "./report.js";
+import { assertPlaybookModelRateCard } from "./run.js";
 import { splitScenarioFolds } from "./splits.js";
 
 const tasks = ["alpha_1", "alpha_2", "beta_1", "beta_2"];
@@ -117,4 +121,155 @@ test("cross-fit learns from the other fold and writes the report under the repor
   assert.ok(rows.some((row) => row.arm === "playbook" && row.split === "held-out"));
   const userRows = rows.filter((row) => row.candidateHash.startsWith("user:"));
   assert.ok(userRows.length > 0);
+});
+
+test("a ledger cap during a held-out fold stops the report before it is marked complete", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-cross-fit-cap-"));
+  const ledger = await LiveLedger.open(
+    join(directory, "ledger.json"),
+    { totalMicroUsd: 50_000_000, invocationMicroUsd: 50_000_000, warnMicroUsd: 50_000_000 },
+    pricesFromEnv({
+      LOOPITER_BENCH_PRICE_INPUT_PER_1M: "1",
+      LOOPITER_BENCH_PRICE_CACHED_INPUT_PER_1M: "0",
+      LOOPITER_BENCH_PRICE_OUTPUT_PER_1M: "2",
+    }),
+  );
+  const inner = new FakeChatModel(() => "```python\nprint(1)\n```");
+  const model = new BudgetedModel(inner, ledger, {
+    maxOutputTokens: 32,
+    maxTokensPerMinute: 0,
+    maxRequestsPerMinute: 0,
+    stopAtWarn: false,
+    secrets: [],
+  });
+  const original = ledger.allow.bind(ledger);
+  let remaining = 6;
+  ledger.allow = (tokens, stopAtWarn) => {
+    if (remaining <= 0) {
+      ledger.stopReason = "total_cap";
+      return false;
+    }
+    const allowed = original(tokens, stopAtWarn);
+    if (allowed) remaining -= 1;
+    return allowed;
+  };
+  const episodesPath = join(directory, "episodes.jsonl");
+  const report = await runCrossFit({
+    env: new FakeEnv({ train: tasks, dev: ["gamma_1"], test_normal: ["delta_1"] }),
+    model,
+    taskIds: tasks,
+    seed: 2,
+    maxSteps: 1,
+    concurrency: 1,
+    baselineRepeats: 1,
+    systemRepeats: 1,
+    userRepeats: 0,
+    baselineMessages: async () => [{ role: "user", content: "baseline" }],
+    reportDir: directory,
+    runId: "cap",
+    secrets: [],
+    onEpisode: (episode) => appendEpisode(episodesPath, episode),
+  });
+  assert.equal(report.complete, false);
+  assert.equal(report.stopped?.reason, "total_cap");
+  assert.equal(report.folds.length, 0);
+  const written = JSON.parse(await readFile(join(directory, "report.json"), "utf8")) as {
+    complete: boolean;
+    stopped: { reason: string } | null;
+  };
+  assert.equal(written.complete, false);
+  assert.equal(written.stopped?.reason, "total_cap");
+  const rows = await readEpisodes(episodesPath);
+  assert.ok(rows.length > 0);
+  assert.equal(rows.some((row) => row.stopReason === "cap"), true);
+  assert.equal(rows.filter((row) => row.arm === "playbook").length, 1);
+  const ledgerText = await readFile(join(directory, "ledger.json"), "utf8");
+  assert.ok(ledgerText.length > 0);
+});
+
+test("an interrupt during a held-out fold leaves the report incomplete", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-cross-fit-stop-"));
+  const controller = new AbortController();
+  const model = new FakeChatModel((messages) => {
+    const blob = messages.map((message) => message.content).join("\n");
+    if (blob.includes("You are the curator")) {
+      controller.abort();
+      return JSON.stringify({ operations: [] });
+    }
+    return "```python\nprint(1)\n```";
+  });
+  const episodesPath = join(directory, "episodes.jsonl");
+  const report = await runCrossFit({
+    env: new FakeEnv({ train: tasks, dev: ["gamma_1"], test_normal: ["delta_1"] }),
+    model,
+    taskIds: tasks,
+    seed: 2,
+    maxSteps: 1,
+    concurrency: 1,
+    baselineRepeats: 1,
+    systemRepeats: 1,
+    userRepeats: 0,
+    baselineMessages: async () => [{ role: "user", content: "baseline" }],
+    reportDir: directory,
+    runId: "stop",
+    secrets: [],
+    signal: controller.signal,
+    onEpisode: (episode) => appendEpisode(episodesPath, episode),
+  });
+  assert.equal(report.complete, false);
+  assert.equal(report.stopped?.reason, "interrupted");
+  assert.equal(report.folds.length, 0);
+  const rows = await readEpisodes(episodesPath);
+  assert.ok(rows.some((row) => row.arm === "baseline"));
+  assert.equal(rows.some((row) => row.stopReason === "interrupted"), true);
+});
+
+test("a different playbook model needs an explicit same-rate-card acknowledgement", () => {
+  assert.throws(
+    () => assertPlaybookModelRateCard("agent-deployment", "other-deployment", false),
+    /same-rate-card/,
+  );
+  assert.doesNotThrow(() =>
+    assertPlaybookModelRateCard("agent-deployment", "other-deployment", true),
+  );
+  assert.doesNotThrow(() => assertPlaybookModelRateCard("agent-deployment", "agent-deployment", false));
+  const root = repoRoot(import.meta.url);
+  const prices = {
+    LOOPITER_BENCH_PRICE_INPUT_PER_1M: "1",
+    LOOPITER_BENCH_PRICE_CACHED_INPUT_PER_1M: "0",
+    LOOPITER_BENCH_PRICE_OUTPUT_PER_1M: "2",
+  };
+  const refused = spawnSync(
+    process.execPath,
+    [
+      "dist/benchmarks/appworld/run.js",
+      "--estimate",
+      "--seeds",
+      "1",
+      "--deployment",
+      "agent-deployment",
+      "--playbook-model",
+      "other-deployment",
+    ],
+    { cwd: root, encoding: "utf8", env: { ...process.env, ...prices } },
+  );
+  assert.notEqual(refused.status, 0);
+  assert.match(`${refused.stdout}${refused.stderr}`, /playbook-model-same-rate-card/);
+  const acknowledged = spawnSync(
+    process.execPath,
+    [
+      "dist/benchmarks/appworld/run.js",
+      "--estimate",
+      "--seeds",
+      "1",
+      "--deployment",
+      "agent-deployment",
+      "--playbook-model",
+      "other-deployment",
+      "--playbook-model-same-rate-card",
+    ],
+    { cwd: root, encoding: "utf8", env: { ...process.env, ...prices } },
+  );
+  assert.equal(acknowledged.status, 0, acknowledged.stderr);
+  assert.match(acknowledged.stdout, /No provider calls were made/);
 });

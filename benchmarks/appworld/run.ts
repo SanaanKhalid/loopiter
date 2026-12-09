@@ -863,6 +863,9 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
           "The shared ledger still records the cumulative total.",
           "--dropped-output-tokens sets the output allowance for a dropped request.",
           "--playbook-seed strong starts the playbook from the strong arm's rules.",
+          "--playbook-model names the reflector and curator deployment.",
+          "Spend uses the LOOPITER_BENCH_PRICE_* rate card for every call.",
+          "A different deployment needs --playbook-model-same-rate-card.",
           "--rounds defaults to 1. A higher value runs that many playbook rounds.",
           "--round-train-scenarios lists one train-scenario count per round.",
           "Multi-round playbook improvement cannot be resumed.",
@@ -877,6 +880,14 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
       process.stdout.write(`${bundleReportDir(bundleDir, option(argv, "--bundle-path"))}\n`);
       return 0;
     }
+    const playbookDeployment = option(argv, "--playbook-model");
+    const deployment =
+      option(argv, "--deployment") ?? (env.AZURE_OPENAI_DEPLOYMENT?.trim() || DEFAULT_DEPLOYMENT);
+    assertPlaybookModelRateCard(
+      deployment,
+      playbookDeployment,
+      argv.includes("--playbook-model-same-rate-card"),
+    );
     const arms = parseArms(option(argv, "--arms"));
     const playbookSeed = parsePlaybookSeed(option(argv, "--playbook-seed"));
     if (playbookSeed === "strong" && (!arms.includes("playbook") || !arms.includes("strong") || !arms.includes("baseline")))
@@ -886,8 +897,6 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
     const seed = positiveInt(option(argv, "--seed") ?? String(DEFAULT_SEED), "--seed");
     const maxSteps = positiveInt(option(argv, "--max-steps") ?? String(DEFAULT_MAX_STEPS), "--max-steps", DEFAULT_MAX_STEPS);
     const prices = pricesFromEnv(env);
-    const deployment =
-      option(argv, "--deployment") ?? (env.AZURE_OPENAI_DEPLOYMENT?.trim() || DEFAULT_DEPLOYMENT);
     const source = parseTaskSource(option(argv, "--source"));
     const scenarioFlags = {
       train: option(argv, "--train-scenarios"),
@@ -1030,7 +1039,6 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
       timeoutMs: positiveInt(option(argv, "--request-timeout-seconds") ?? "120", "--request-timeout-seconds") * 1000,
       ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
     });
-    const playbookDeployment = option(argv, "--playbook-model");
     if (playbookDeployment) {
       playbookAzure = new AzureChatModel({
         endpoint,
@@ -1324,6 +1332,29 @@ function parseOptionalRepeats(raw: string | undefined, name: string): number | u
   if (raw === undefined) return undefined;
   if (!/^\d+$/.test(raw.trim())) throw new Error(`${name} must be a non-negative integer.`);
   return Number(raw.trim());
+}
+
+/**
+ * Spend is accounted with one rate card, the LOOPITER_BENCH_PRICE_* variables.
+ * A reflector deployment that differs from the agent deployment is refused
+ * until the caller confirms it bills at those same rates.
+ */
+export function assertPlaybookModelRateCard(
+  agentDeployment: string,
+  playbookDeployment: string | undefined,
+  acknowledged: boolean,
+): void {
+  if (!playbookDeployment) {
+    if (acknowledged)
+      throw new Error("--playbook-model-same-rate-card requires --playbook-model.");
+    return;
+  }
+  if (playbookDeployment === agentDeployment) return;
+  if (!acknowledged) {
+    throw new Error(
+      "--playbook-model uses the agent rate card (LOOPITER_BENCH_PRICE_INPUT_PER_1M, LOOPITER_BENCH_PRICE_CACHED_INPUT_PER_1M, and LOOPITER_BENCH_PRICE_OUTPUT_PER_1M). Pass --playbook-model-same-rate-card when that deployment bills at those same rates.",
+    );
+  }
 }
 
 export function parsePlacement(raw: string | undefined): PlaybookPlacement | undefined {

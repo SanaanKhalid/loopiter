@@ -154,6 +154,8 @@ export async function runCrossFit(input: {
     report.complete = true;
   } catch (error) {
     if (error instanceof CapStop) report.stopped = { reason: error.reason };
+    else if (error instanceof Error && error.message === "Interrupted.")
+      report.stopped = { reason: "interrupted" };
     else throw error;
   }
   await writeCrossFit(input.reportDir, report);
@@ -258,6 +260,8 @@ async function runOne(
     ...(input.secrets === undefined ? {} : { secrets: input.secrets }),
   });
   await input.onEpisode?.(row);
+  if (row.stopReason === "cap") throw new CapStop(row.capReason ?? "total_cap");
+  if (row.stopReason === "interrupted") throw new Error("Interrupted.");
   return row;
 }
 
