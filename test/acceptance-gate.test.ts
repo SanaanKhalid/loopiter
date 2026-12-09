@@ -956,7 +956,21 @@ test("a lone surrogate proposal digest matches JSON.stringify", () => {
 test("a rejection excerpt redacts a key that starts the next line", () => {
   const longKey = ["sk-", "abcd", "efghijklmnop"].join("");
   const projKey = ["sk-", "pro", "j-", "abcd", "efghijklmnop"].join("");
+  const ordinary = [
+    "risk-assessment",
+    "task-runner",
+    "desk-lamp",
+    "risk-assessmentsummary",
+    "task-scheduler-config",
+    "risk-based-approach-for-review",
+    "flask-restful-extension",
+  ].join(" ");
+  assert.equal(redactKnownSecrets(ordinary, []), ordinary);
+  assert.equal(redactKnownSecrets(`key${longKey}`, []).includes(longKey), true);
   for (const key of [longKey, projKey]) {
+    for (const escape of ["\\n", "\\t"]) {
+      assert.equal(redactKnownSecrets(`note${escape}${key}`, []).includes(key), false);
+    }
     const summary = rejectionSummary(`intro\n${key}`);
     assert.equal(summary.includes(key), false);
     assert.match(summary, /\[redacted\]/);
