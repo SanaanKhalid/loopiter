@@ -20,7 +20,12 @@ from .acceptance_gate import (
     rejection_proposal_key,
     remember_rejection,
 )
-from .declared_secrets import redact_known_secrets, trim_partial_redaction_marker
+from .declared_secrets import (
+    append_secrets,
+    redact_known_secrets,
+    rejection_secret_list,
+    trim_partial_redaction_marker,
+)
 from .playbook import apply_curator_text, load_playbook, serialize_playbook
 
 # Code points of trace text kept for the next round and for the round record.
@@ -52,6 +57,23 @@ def _redact(text: str, secrets: list[str]) -> str:
     if text == "":
         return ""
     return _cap_trace(redact_known_secrets(text, secrets))
+
+
+def _round_credentials(output: dict[str, Any]) -> list[Any]:
+    found: list[Any] = []
+    if "credentials" in output and output["credentials"] is not None:
+        credentials = output["credentials"]
+        if type(credentials) is not list:
+            v.fail("invalid_input", "credentials must be a list.")
+        found.extend(credentials)
+    if "task_credentials" in output and output["task_credentials"] is not None:
+        tasks = output["task_credentials"]
+        if callable(tasks):
+            tasks = tasks()
+        if type(tasks) is not list:
+            v.fail("invalid_input", "task_credentials must be a list.")
+        found.extend(tasks)
+    return found
 
 
 def _charge(reserved: int | None, reported: Any) -> int:
@@ -155,6 +177,7 @@ async def improve_playbook(
     direction: str = "maximize",
     gate: dict[str, Any] | None = None,
     secrets: list[str] | None = None,
+    task_credentials: Callable[[], list] | None = None,
     rejection_summary: bool = False,
     traces: str = "",
 ) -> dict[str, Any]:
@@ -175,10 +198,20 @@ async def improve_playbook(
         v.obj(gate, "gate")
     if type(rejection_summary) is not bool:
         v.fail("invalid_input", "rejection_summary must be boolean.")
-    known = [] if secrets is None else list(secrets)
-    for secret in known:
-        if type(secret) is not str:
-            v.fail("invalid_input", "secrets must be strings.")
+    if task_credentials is not None and not callable(task_credentials):
+        v.fail("invalid_input", "task_credentials must be a function.")
+    if secrets is None:
+        tasks = [] if task_credentials is None else task_credentials()
+        if type(tasks) is not list:
+            v.fail("invalid_input", "task_credentials must return a list.")
+        known = rejection_secret_list(tasks)
+    else:
+        if type(secrets) is not list:
+            v.fail("invalid_input", "secrets must be a list.")
+        for secret in secrets:
+            if type(secret) is not str:
+                v.fail("invalid_input", "secrets must be strings.")
+        known = append_secrets([], secrets)
     if type(traces) is not str:
         v.fail("invalid_input", "traces must be a string.")
 
@@ -227,6 +260,7 @@ async def improve_playbook(
             v.fail("invalid_input", "round traces must be a string.")
         charged = _charge(round_tokens, output.get("tokens"))
         spent += charged
+        known = append_secrets(known, _round_credentials(output))
         produced = _redact(output["traces"], known)
         merged = apply_curator_text(current, output["curator_text"])
         shown = produced

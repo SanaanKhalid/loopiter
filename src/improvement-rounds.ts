@@ -17,7 +17,12 @@ import {
   type GateParameters,
   type RejectionLedger,
 } from "./acceptance-gate.js";
-import { redactKnownSecrets, trimPartialRedactionMarker } from "./declared-secrets.js";
+import {
+  appendSecrets,
+  redactKnownSecrets,
+  rejectionSecretList,
+  trimPartialRedactionMarker,
+} from "./declared-secrets.js";
 import {
   applyCuratorText,
   loadPlaybook,
@@ -70,6 +75,10 @@ export interface ImprovementRoundOutput {
    * Required when `roundTokens` is omitted.
    */
   tokens?: number;
+  /** Credentials learned this round. Added to the redaction set and kept. */
+  credentials?: readonly string[];
+  /** Same as `credentials`. A function is called once. */
+  taskCredentials?: readonly string[] | (() => readonly string[]);
 }
 
 export interface ImprovePlaybookOptions {
@@ -91,8 +100,13 @@ export interface ImprovePlaybookOptions {
   direction?: "maximize" | "minimize";
   /** Passed through to the acceptance gate. */
   gate?: Partial<GateParameters>;
-  /** Removed from stored traces and rejection excerpts before they are cut. */
+  /**
+   * Removed from stored traces before they are cut.
+   * Omitted uses the same default as rejection excerpts: harness credentials and `taskCredentials`.
+   */
   secrets?: readonly string[];
+  /** Included in the default secret list when `secrets` is omitted. */
+  taskCredentials?: () => readonly string[];
   /** Store a redacted excerpt on each rejected edit. Default false. */
   rejectionSummary?: boolean;
   /** Traces the first round reflects on. */
@@ -170,6 +184,21 @@ function capTrace(text: string): string {
 function redactRecordText(text: string, secrets: readonly string[]): string {
   if (text === "") return "";
   return capTrace(redactKnownSecrets(text, secrets));
+}
+
+function roundCredentials(output: ImprovementRoundOutput): string[] {
+  const found: string[] = [];
+  if (output.credentials !== undefined) {
+    if (!Array.isArray(output.credentials)) fail("invalid_input", "credentials must be a list.");
+    found.push(...output.credentials);
+  }
+  const tasks = output.taskCredentials;
+  if (typeof tasks === "function") found.push(...tasks());
+  else if (tasks !== undefined) {
+    if (!Array.isArray(tasks)) fail("invalid_input", "taskCredentials must be a list.");
+    found.push(...tasks);
+  }
+  return found;
 }
 
 function chargeForRound(reserved: number | undefined, reported: unknown): number {
@@ -294,9 +323,19 @@ export async function improvePlaybook(
   const includeSummary = options.rejectionSummary ?? false;
   if (typeof includeSummary !== "boolean")
     fail("invalid_input", "rejectionSummary must be boolean.");
-  const secrets = options.secrets === undefined ? [] : [...options.secrets];
-  for (const secret of secrets)
-    if (typeof secret !== "string") fail("invalid_input", "secrets must be strings.");
+  if (options.taskCredentials !== undefined && typeof options.taskCredentials !== "function")
+    fail("invalid_input", "taskCredentials must be a function.");
+  let secrets: string[];
+  if (options.secrets !== undefined) {
+    if (!Array.isArray(options.secrets)) fail("invalid_input", "secrets must be a list.");
+    for (const secret of options.secrets)
+      if (typeof secret !== "string") fail("invalid_input", "secrets must be strings.");
+    secrets = appendSecrets([], options.secrets);
+  } else {
+    const tasks = options.taskCredentials?.() ?? [];
+    if (!Array.isArray(tasks)) fail("invalid_input", "taskCredentials must return a list.");
+    secrets = rejectionSecretList(tasks);
+  }
   const initialTraces = options.traces ?? "";
   if (typeof initialTraces !== "string") fail("invalid_input", "traces must be a string.");
 
@@ -341,6 +380,7 @@ export async function improvePlaybook(
     if (typeof output.traces !== "string") fail("invalid_input", "round traces must be a string.");
     const charged = chargeForRound(roundTokens, output.tokens);
     spent += charged;
+    secrets = appendSecrets(secrets, roundCredentials(output));
     const produced = redactRecordText(output.traces, secrets);
     const merged = applyCuratorText(playbook, output.curatorText);
     const base = {

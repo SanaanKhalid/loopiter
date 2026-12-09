@@ -60,6 +60,7 @@ function evalLockSplits(
     fail("invalid_input", "requireEvalLock splits must be validation or audit.");
   return selected;
 }
+import { rejectionSecretList } from "./declared-secrets.js";
 import { redactCapture } from "./integrations/privacy.js";
 import failureDetailRuleFile from "./failure-detail-rules.js";
 import {
@@ -2245,22 +2246,9 @@ export class ImprovementController {
   }
 }
 
-function harnessSecretValues(env: NodeJS.ProcessEnv = process.env): string[] {
-  return [env.AZURE_OPENAI_API_KEY, env.OPENAI_API_KEY].filter(
-    (value): value is string => typeof value === "string" && value.length >= 4,
-  );
-}
-
 function rejectionSecretsFor(w: ImprovementWorkflow): readonly string[] {
   if (w.rejectionSecrets) return w.rejectionSecrets();
-  const seen = new Set<string>();
-  const secrets: string[] = [];
-  for (const value of [...harnessSecretValues(), ...(w.taskCredentials?.() ?? [])]) {
-    if (value.length < 4 || seen.has(value)) continue;
-    seen.add(value);
-    secrets.push(value);
-  }
-  return secrets;
+  return rejectionSecretList(w.taskCredentials?.() ?? []);
 }
 
 function storedProposalKey(evidence: JsonValue): string | null {

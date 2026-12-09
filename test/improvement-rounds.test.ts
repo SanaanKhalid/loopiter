@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -233,6 +234,48 @@ test("reported tokens above the reservation count toward the budget", async () =
   assert.equal(summary.rounds.length, 1);
   assert.equal(summary.tokens, 25);
   assert.equal(summary.stopReason, "token_budget");
+});
+
+test("omitted secrets redact task credentials before the next round", async () => {
+  const previous = process.env.AZURE_OPENAI_API_KEY;
+  const harness = "harn ess/key";
+  const password = "plain-task-password";
+  const learned = "later-round-secret";
+  const encoded = encodeURIComponent(harness);
+  const encoded64 = Buffer.from(harness, "utf8").toString("base64");
+  process.env.AZURE_OPENAI_API_KEY = harness;
+  const seen: string[] = [];
+  const empty = JSON.stringify({ operations: [] });
+  try {
+    const summary = await improvePlaybook({
+      playbook: emptyPlaybook(),
+      rounds: 3,
+      taskCredentials: () => [password],
+      onRound: async (input) => {
+        seen.push(input.traces);
+        if (input.round === 1) {
+          return { curatorText: empty, traces: `note ${password} ${encoded} ${encoded64}`, tokens: 1 };
+        }
+        if (input.round === 2) {
+          return { curatorText: empty, traces: `note ${learned}`, tokens: 1, credentials: [learned] };
+        }
+        return { curatorText: empty, traces: `echo ${learned}`, tokens: 1 };
+      },
+    });
+    const hidden = [password, harness, encoded, encoded64];
+    for (const value of hidden) {
+      assert.equal(seen[1]?.includes(value), false);
+      assert.equal(summary.rounds[0]?.traces.includes(value), false);
+      assert.equal(JSON.stringify(summary.rounds[0]).includes(value), false);
+    }
+    assert.equal(seen[2]?.includes(learned), false);
+    assert.equal(summary.rounds[1]?.traces.includes(learned), false);
+    assert.equal(summary.rounds[2]?.traces.includes(learned), false);
+    assert.equal(JSON.stringify(summary).includes(learned), false);
+  } finally {
+    if (previous === undefined) delete process.env.AZURE_OPENAI_API_KEY;
+    else process.env.AZURE_OPENAI_API_KEY = previous;
+  }
 });
 
 test("a long trace reaches the next round without quotes", async () => {

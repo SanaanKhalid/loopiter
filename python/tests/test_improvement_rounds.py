@@ -1,6 +1,9 @@
+import base64
 import json
+import os
 import unittest
 from pathlib import Path
+from urllib.parse import quote
 
 from loopiter.acceptance_gate import rejection_proposal_key
 from loopiter.improvement_rounds import improve_playbook
@@ -226,6 +229,56 @@ class ImprovementRoundsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(summary["rounds"]), 1)
         self.assertEqual(summary["tokens"], 25)
         self.assertEqual(summary["stop_reason"], "token_budget")
+
+    async def test_omitted_secrets_redact_task_credentials_before_the_next_round(self):
+        previous = os.environ.get("AZURE_OPENAI_API_KEY")
+        harness = "harn ess/key"
+        password = "plain-task-password"
+        learned = "later-round-secret"
+        encoded = quote(harness, safe="!~*'()")
+        encoded64 = base64.b64encode(harness.encode("utf-8")).decode("ascii")
+        os.environ["AZURE_OPENAI_API_KEY"] = harness
+        seen = []
+        empty = json.dumps({"operations": []})
+
+        async def on_round(payload):
+            seen.append(payload["traces"])
+            if payload["round"] == 1:
+                return {
+                    "curator_text": empty,
+                    "traces": f"note {password} {encoded} {encoded64}",
+                    "tokens": 1,
+                }
+            if payload["round"] == 2:
+                return {
+                    "curator_text": empty,
+                    "traces": f"note {learned}",
+                    "tokens": 1,
+                    "credentials": [learned],
+                }
+            return {"curator_text": empty, "traces": f"echo {learned}", "tokens": 1}
+
+        try:
+            summary = await improve_playbook(
+                empty_playbook(),
+                on_round,
+                rounds=3,
+                task_credentials=lambda: [password],
+            )
+        finally:
+            if previous is None:
+                os.environ.pop("AZURE_OPENAI_API_KEY", None)
+            else:
+                os.environ["AZURE_OPENAI_API_KEY"] = previous
+        hidden = [password, harness, encoded, encoded64]
+        for value in hidden:
+            self.assertNotIn(value, seen[1])
+            self.assertNotIn(value, summary["rounds"][0]["traces"])
+            self.assertNotIn(value, json.dumps(summary["rounds"][0]))
+        self.assertNotIn(learned, seen[2])
+        self.assertNotIn(learned, summary["rounds"][1]["traces"])
+        self.assertNotIn(learned, summary["rounds"][2]["traces"])
+        self.assertNotIn(learned, json.dumps(summary))
 
     async def test_a_long_trace_reaches_the_next_round_without_quotes(self):
         head = "H" * 200
