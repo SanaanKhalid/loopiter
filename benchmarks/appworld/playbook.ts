@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import {
+  decideAcceptance,
   emptyRejectionLedger,
   ledgerBlocks,
   loadRejectionLedger,
@@ -36,6 +37,12 @@ import {
   type Playbook,
   type PlaybookBullet,
 } from "../../src/playbook.js";
+import {
+  improvePlaybook,
+  type ImprovementRoundRecord,
+  type RoundStopReason,
+  type RoundVerdict,
+} from "../../src/improvement-rounds.js";
 import { hash } from "../../src/utils.js";
 import {
   AUDIT_COUNT,
@@ -45,9 +52,11 @@ import {
   VALIDATION_COUNT,
   type ArmName,
 } from "./constants.js";
+import { assignRoundTrain, type RoundTrainAssignment } from "./splits.js";
 import type { EnvClient } from "./env.js";
 import { appendSystem, playbookBlock, taskCredentialValue, type ChatMessage, type TaskView } from "./messages.js";
 import {
+  BudgetedModel,
   CapStop,
   resolveHarnessSecrets,
   type ChatModel,
@@ -124,7 +133,24 @@ export interface PlaybookEvidence {
     audit: PlaybookSplitDecision | null;
     /** Refused edits, including those loaded from an earlier decision file. */
     rejections: RejectionLedger;
+    /** Present when the playbook ran more than one round. */
+    rounds?: PlaybookRoundReport[];
+    stopReason?: string;
   };
+}
+
+/** One finished playbook round, stored on the report. */
+export interface PlaybookRoundReport {
+  round: number;
+  /** Train scenarios this round sampled. */
+  trainCount: number;
+  verdict: RoundVerdict;
+  /** Acceptance-gate reason for this round. */
+  gate: string;
+  /** Why the round session stopped. The same value on every finished round. */
+  stopReason: string;
+  /** Scenario ids, in seeded order. Later rounds prefer scenarios not used yet. */
+  scenarios: string[];
 }
 
 export interface PlaybookGate {
@@ -137,6 +163,9 @@ export interface PlaybookGate {
   episodes: EpisodeResult[];
   stopped: boolean;
   evidence: PlaybookEvidence;
+  /** Set when this gate ran more than one round. Omitted for the single cycle. */
+  rounds?: PlaybookRoundReport[];
+  roundStopReason?: string;
 }
 
 /** One bullet per non-empty line, in order. Seeds are loaded from this list. */
@@ -749,6 +778,476 @@ export async function runPlaybookGate(input: {
     episodes,
     stopped: halted.cap,
     evidence,
+  };
+}
+
+/** Same acceptance settings as the single-cycle playbook policy. */
+function playbookAcceptanceGate(): {
+  minimumEffect: number;
+  confidence: number;
+  samples: number;
+  seed: number;
+  minimumItems: number;
+  minimumDecisive: number;
+  decisiveFloor: "headroom";
+  solvedScore: number;
+  maxRegressions: number;
+} {
+  const confidence = 0.9;
+  return {
+    minimumEffect: 0,
+    confidence,
+    samples: 2_000,
+    seed: 17,
+    minimumItems: 0,
+    minimumDecisive: minimumDecisiveFloor(confidence),
+    decisiveFloor: "headroom",
+    solvedScore: 1,
+    maxRegressions: 1,
+  };
+}
+
+function ledgerStop(model: ChatModel): CapStop | null {
+  if (!(model instanceof BudgetedModel)) return null;
+  if (model.ledger.stopReason) return new CapStop(model.ledger.stopReason);
+  return null;
+}
+
+function mergeIsUnchanged(before: Playbook, merged: CuratorMerge): boolean {
+  return (
+    merged.rejected ||
+    merged.applied === 0 ||
+    serializePlaybook(merged.playbook) === serializePlaybook(before)
+  );
+}
+
+function roundReports(
+  records: readonly ImprovementRoundRecord[],
+  assignment: readonly RoundTrainAssignment[],
+  stopReason: string,
+): PlaybookRoundReport[] {
+  return records.map((record) => {
+    const slice = assignment[record.round - 1];
+    return {
+      round: record.round,
+      trainCount: slice?.scenarios.length ?? 0,
+      verdict: record.verdict,
+      gate: record.reason,
+      stopReason,
+      scenarios: slice ? [...slice.scenarios] : [],
+    };
+  });
+}
+
+/**
+ * Several playbook rounds. Each round trains on its own scenario subset,
+ * reflects, curates, and lets `improvePlaybook` gate the merge on validation.
+ * Audit runs once, after the last round, on the playbook those rounds kept.
+ */
+export async function runPlaybookRounds(input: {
+  env: EnvClient;
+  model: ChatModel;
+  ids: { optimization: string[]; validation: string[]; audit: string[] };
+  roundTrainScenarios: readonly number[];
+  maxSteps: number;
+  concurrency: number;
+  baselineMessages: (task: TaskView & { sessionId: string }) => ChatMessage[] | Promise<ChatMessage[]>;
+  incumbentMessages?: (task: TaskView & { sessionId: string }) => ChatMessage[] | Promise<ChatMessage[]>;
+  seed?: "strong" | null;
+  initialBullets?: readonly string[];
+  priorEpisodes?: readonly EpisodeResult[];
+  signal?: AbortSignal;
+  runId?: string;
+  secrets?: readonly string[];
+  onEpisode?: (episode: EpisodeResult) => Promise<void> | void;
+  reflectorPromptChars?: number;
+}): Promise<PlaybookGate> {
+  if (input.roundTrainScenarios.length < 2)
+    throw new Error("Multiple playbook rounds require a train count for each round.");
+  const assignment = assignRoundTrain(input.ids.optimization, input.roundTrainScenarios);
+  const harnessSecrets = resolveHarnessSecrets(input.secrets);
+  const episodeSecrets = input.secrets !== undefined ? { secrets: harnessSecrets } : {};
+  const summarySecrets: string[] = [];
+  const seenSecrets = new Set<string>();
+  const addSummarySecret = (value: string) => {
+    if (seenSecrets.has(value)) return;
+    seenSecrets.add(value);
+    summarySecrets.push(value);
+  };
+  for (const secret of harnessSecrets) addSummarySecret(secret);
+  const taskIds = new Set([
+    ...input.ids.optimization,
+    ...input.ids.validation,
+    ...input.ids.audit,
+  ]);
+  for (const taskId of taskIds) {
+    for (const value of await input.env.credentials(taskId)) {
+      const credential = taskCredentialValue(value);
+      if (credential) addSummarySecret(credential);
+    }
+  }
+  const episodes: EpisodeResult[] = [];
+  const halted = { cap: false, capReason: "total_cap" as CapStop["reason"] };
+  const incumbent: PlaybookIncumbent = input.seed === "strong" ? "strong" : "baseline";
+  const incumbentMessages = input.incumbentMessages ?? input.baselineMessages;
+  const seedLines = [...(input.initialBullets ?? [])];
+  const initial = loadPlaybook(seedLines, input.seed === "strong" ? { section: "seed", seeded: true } : undefined);
+  const initialText = serializePlaybook(initial);
+  const gate = playbookAcceptanceGate();
+  let reflectorText = "";
+  let curatorText = "";
+  let curatorMerge: CuratorMerge | null = null;
+  let tokens = 0;
+  let needIncumbent = true;
+  const finished: ImprovementRoundRecord[] = [];
+  const signal = input.signal ? { signal: input.signal } : {};
+
+  const messagesForBullets = (bullets: readonly PlaybookBullet[], seededPlaybook: boolean) => {
+    if (seededPlaybook && incumbent === "strong") return incumbentMessages;
+    const extra = playbookBlock(bulletTexts(bullets));
+    return async (task: TaskView & { sessionId: string }) =>
+      appendSystem(await input.baselineMessages(task), extra);
+  };
+
+  const scoreIds = async (
+    taskIdsToScore: readonly string[],
+    arm: ArmName,
+    split: EpisodeSplit,
+    messagesFor: (task: TaskView & { sessionId: string }) => ChatMessage[] | Promise<ChatMessage[]>,
+    candidateHash: string,
+  ): Promise<{ scores: Map<string, number>; rows: EpisodeResult[] }> => {
+    const scores = new Map<string, number>();
+    const rows: EpisodeResult[] = [];
+    await mapPool(taskIdsToScore, input.concurrency, async (taskId) => {
+      const blocked = ledgerStop(input.model);
+      if (blocked) throw blocked;
+      const prior = priorEpisode(input.priorEpisodes ?? [], arm, split, taskId);
+      const episode =
+        prior ??
+        (await scoreTask(
+          {
+            env: input.env,
+            model: input.model,
+            taskId,
+            runId: input.runId ?? "",
+            candidateHash,
+            arm,
+            split,
+            maxSteps: input.maxSteps,
+            messagesFor,
+            context: signal,
+            ...episodeSecrets,
+          },
+          episodes,
+          halted,
+          input.onEpisode,
+        ));
+      if (!prior) tokens += episode.inputTokens + episode.outputTokens;
+      if (episode.stopReason === "error")
+        throw new Error(`${arm} episode for ${taskId} failed. The task is excluded from both sides.`);
+      scores.set(taskId, episode.success ? 1 : 0);
+      rows.push(episode);
+    });
+    rows.sort((left, right) => (left.taskId < right.taskId ? -1 : left.taskId > right.taskId ? 1 : 0));
+    return { scores, rows };
+  };
+
+  let summary;
+  try {
+    summary = await improvePlaybook({
+      playbook: initial,
+      rounds: assignment.length,
+      direction: "maximize",
+      gate,
+      rejectionSummary: true,
+      secrets: summarySecrets,
+      onRecord: (record) => {
+        finished.push(record);
+      },
+      onRound: async (round) => {
+        const blocked = ledgerStop(input.model);
+        if (blocked) throw blocked;
+        const slice = assignment[round.round - 1];
+        if (!slice) throw new Error(`Round ${round.round} has no train scenarios.`);
+        const seededPlaybook = serializePlaybook(round.playbook) === initialText && incumbent === "strong";
+        const trainMessages = messagesForBullets(round.playbook.bullets, seededPlaybook);
+        const trainArm: ArmName = round.playbook.bullets.length === 0 ? "baseline" : "playbook";
+        const trainHash =
+          trainArm === "baseline" ? sha256Text("baseline") : hashPlaybookBullets(round.playbook.bullets);
+        const trained = await scoreIds(slice.taskIds, trainArm, "train", trainMessages, trainHash);
+        const tasks = trained.rows.map((episode) => reflectorTask(episode, harnessSecrets));
+        const prompt = assembleReflectorPrompt(tasks, {
+          maxChars: input.reflectorPromptChars ?? DEFAULT_REFLECTOR_PROMPT_CHARS,
+        });
+        const lessons = await input.model.complete(
+          [
+            { role: "system", content: prompt.system },
+            { role: "user", content: prompt.user },
+          ],
+          signal,
+        );
+        tokens += lessons.inputTokens + lessons.outputTokens;
+        const curated = await input.model.complete(
+          [
+            { role: "system", content: CURATOR_SYSTEM_PROMPT },
+            {
+              role: "user",
+              content: curatorPrompt(round.playbook, lessons.text, round.rejections, summarySecrets),
+            },
+          ],
+          signal,
+        );
+        tokens += curated.inputTokens + curated.outputTokens;
+        reflectorText = lessons.text;
+        curatorText = curated.text;
+        const merged = applyCuratorText(round.playbook, curated.text);
+        curatorMerge = merged;
+        const produced = prompt.user;
+        const charged = tokens;
+        tokens = 0;
+        if (mergeIsUnchanged(round.playbook, merged))
+          return { curatorText: curated.text, traces: produced, tokens: charged };
+        if (ledgerBlocks(round.rejections, rejectionProposalKey(merged.playbook)))
+          return { curatorText: curated.text, traces: produced, tokens: charged };
+        const candidateMessages = messagesForBullets(merged.playbook.bullets, false);
+        const candidateScores = await scoreIds(
+          input.ids.validation,
+          "playbook",
+          "validation",
+          candidateMessages,
+          hashPlaybookBullets(merged.playbook.bullets),
+        );
+        const output: {
+          curatorText: string;
+          traces: string;
+          tokens: number;
+          scores: { id: string; score: number }[];
+          incumbentScores?: { id: string; score: number }[];
+        } = {
+          curatorText: curated.text,
+          traces: produced,
+          tokens,
+          scores: [...candidateScores.scores.entries()].map(([id, score]) => ({ id, score })),
+        };
+        tokens = 0;
+        output.tokens += charged;
+        if (needIncumbent) {
+          const incumbentScores = await scoreIds(
+            input.ids.validation,
+            incumbent,
+            "validation",
+            messagesForBullets(round.playbook.bullets, seededPlaybook),
+            seededPlaybook ? sha256Text(incumbent) : hashPlaybookBullets(round.playbook.bullets),
+          );
+          output.incumbentScores = [...incumbentScores.scores.entries()].map(([id, score]) => ({
+            id,
+            score,
+          }));
+          output.tokens += tokens;
+          tokens = 0;
+          needIncumbent = false;
+        }
+        return output;
+      },
+    });
+  } catch (error) {
+    if (!(error instanceof CapStop)) throw error;
+    const reports = roundReports(finished, assignment, error.reason);
+    return {
+      state: "failed",
+      reason: error.reason,
+      bullets: [],
+      servedBaseline: true,
+      reuseHeldOutFrom: null,
+      episodes,
+      stopped: true,
+      rounds: reports,
+      roundStopReason: error.reason,
+      evidence: roundEvidence({
+        proposed: initial,
+        reflectorText,
+        curatorText,
+        merge: curatorMerge,
+        seed: input.seed === "strong" ? "strong" : null,
+        seedLines,
+        incumbent,
+        state: "failed",
+        reason: error.reason,
+        servedBaseline: true,
+        required: gate.minimumDecisive,
+        validation: null,
+        audit: null,
+        rejections: emptyRejectionLedger(),
+        rounds: reports,
+        stopReason: error.reason,
+      }),
+    };
+  }
+
+  const best = summary.playbook;
+  const changed = serializePlaybook(best) !== initialText;
+  let audit: PlaybookSplitDecision | null = null;
+  let serveBest = false;
+  let auditReason = "no_op";
+  if (changed) {
+    let incumbentScores: Map<string, number>;
+    let candidateScores: Map<string, number>;
+    try {
+      const blocked = ledgerStop(input.model);
+      if (blocked) throw blocked;
+      incumbentScores = (
+        await scoreIds(
+          input.ids.audit,
+          incumbent,
+          "audit",
+          messagesForBullets(initial.bullets, incumbent === "strong"),
+          incumbent === "strong" ? sha256Text("strong") : sha256Text("baseline"),
+        )
+      ).scores;
+      candidateScores = (
+        await scoreIds(
+          input.ids.audit,
+          "playbook",
+          "audit",
+          messagesForBullets(best.bullets, false),
+          hashPlaybookBullets(best.bullets),
+        )
+      ).scores;
+    } catch (error) {
+      if (!(error instanceof CapStop)) throw error;
+      const reports = roundReports(finished, assignment, error.reason);
+      return {
+        state: "failed",
+        reason: error.reason,
+        bullets: [],
+        servedBaseline: incumbent !== "strong",
+        reuseHeldOutFrom: null,
+        episodes,
+        stopped: true,
+        rounds: reports,
+        roundStopReason: error.reason,
+        evidence: roundEvidence({
+          proposed: best,
+          reflectorText,
+          curatorText,
+          merge: curatorMerge,
+          seed: input.seed === "strong" ? "strong" : null,
+          seedLines,
+          incumbent,
+          state: "failed",
+          reason: error.reason,
+          servedBaseline: incumbent !== "strong",
+          required: gate.minimumDecisive,
+          validation: null,
+          audit: null,
+          rejections: summary.rejections,
+          rounds: reports,
+          stopReason: error.reason,
+        }),
+      };
+    }
+    const items = [...incumbentScores.keys()].sort().map((id) => ({
+      id,
+      incumbent: incumbentScores.get(id) ?? 0,
+      candidate: candidateScores.get(id) ?? 0,
+    }));
+    const decision = decideAcceptance({ items, direction: "maximize", parameters: gate });
+    audit = {
+      decisive: decision.decisive,
+      required: decision.required,
+      paired: items.map((item) => ({ id: item.id, baseline: item.incumbent, candidate: item.candidate })),
+    };
+    serveBest = decision.accept;
+    auditReason = decision.reason;
+  }
+  const servedSeed = !serveBest && incumbent === "strong";
+  const servedBaseline = !serveBest && !servedSeed;
+  const servedBullets = serveBest ? best.bullets : servedSeed ? initial.bullets : [];
+  const reports = roundReports(finished, assignment, summary.stopReason);
+  const lastScored = [...summary.rounds].reverse().find((record) => record.scores.length > 0);
+  const validation: PlaybookSplitDecision | null = lastScored
+    ? {
+        decisive: lastScored.decisive,
+        required: lastScored.required,
+        paired: lastScored.scores.map((row) => ({
+          id: row.id,
+          baseline: row.incumbent,
+          candidate: row.candidate,
+        })),
+      }
+    : null;
+  const state = serveBest ? "completed" : "no_improvement";
+  const reason = serveBest ? "accepted" : changed ? auditReason : summary.stopReason;
+  return {
+    state,
+    reason,
+    bullets: servedBullets,
+    servedBaseline,
+    reuseHeldOutFrom: serveBest ? null : servedSeed ? "strong" : "baseline",
+    episodes,
+    stopped: false,
+    rounds: reports,
+    roundStopReason: summary.stopReason,
+    evidence: roundEvidence({
+      proposed: best,
+      reflectorText,
+      curatorText,
+      merge: curatorMerge,
+      seed: input.seed === "strong" ? "strong" : null,
+      seedLines,
+      incumbent,
+      state,
+      reason,
+      servedBaseline,
+      required: gate.minimumDecisive,
+      validation,
+      audit,
+      rejections: summary.rejections,
+      rounds: reports,
+      stopReason: summary.stopReason,
+    }),
+  };
+}
+
+function roundEvidence(input: {
+  proposed: Playbook;
+  reflectorText: string;
+  curatorText: string;
+  merge: CuratorMerge | null;
+  seed: "strong" | null;
+  seedLines: string[];
+  incumbent: PlaybookIncumbent;
+  state: string;
+  reason: string;
+  servedBaseline: boolean;
+  required: number | null;
+  validation: PlaybookSplitDecision | null;
+  audit: PlaybookSplitDecision | null;
+  rejections: RejectionLedger;
+  rounds: PlaybookRoundReport[];
+  stopReason: RoundStopReason | CapStop["reason"];
+}): PlaybookEvidence {
+  return {
+    candidate: {
+      bullets: input.proposed.bullets,
+      reflector: input.reflectorText,
+      curator: input.curatorText,
+      seed: input.seed,
+      initialBullets: input.seedLines,
+      merge: mergeRecord(input.merge),
+    },
+    decision: {
+      state: input.state,
+      reason: input.reason,
+      servedBaseline: input.servedBaseline,
+      incumbent: input.incumbent,
+      required: input.required,
+      validation: input.validation,
+      audit: input.audit,
+      rejections: input.rejections,
+      rounds: input.rounds,
+      stopReason: input.stopReason,
+    },
   };
 }
 

@@ -56,7 +56,13 @@ import {
 } from "./model.js";
 import { emptyRejectionLedger } from "../../src/acceptance-gate.js";
 import { bulletTexts } from "../../src/playbook.js";
-import { bulletsFromRules, hashPlaybookBullets, runPlaybookGate, type PlaybookGate } from "./playbook.js";
+import {
+  bulletsFromRules,
+  hashPlaybookBullets,
+  runPlaybookGate,
+  runPlaybookRounds,
+  type PlaybookGate,
+} from "./playbook.js";
 import {
   armReport,
   closeWarningSummary,
@@ -122,6 +128,13 @@ export interface RunOptions {
   /** When strong, the playbook starts from that arm's rules and the gate uses it. */
   playbookSeed?: "strong" | null;
   /**
+   * Playbook improvement rounds. Omitted and 1 keep the single controller cycle.
+   * Greater than 1 drives improvePlaybook and cannot be resumed.
+   */
+  rounds?: number;
+  /** Train scenario counts, one per round. Required when rounds is greater than 1. */
+  roundTrainScenarios?: readonly number[];
+  /**
    * Provider secrets. Train traces and requirement checks are redacted with this list.
    * Omitted means the harness secret list. An explicit list replaces that default.
    */
@@ -159,6 +172,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
   if (options.secrets !== undefined) resolveHarnessSecrets(options.secrets);
   if (!options.arms.includes("baseline"))
     throw new Error("The baseline arm is required.");
+  assertRoundRequest(options.rounds, options.roundTrainScenarios, options.resume === true, options.arms);
   const runId = options.runId ?? randomBytes(8).toString("hex");
   assertExperimentNamesStable(runId, options.arms);
   const source = options.source ?? "official";
@@ -195,6 +209,9 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
             playbookSeed: options.playbookSeed,
             playbookSeedHash: sha256Text(JSON.stringify(bulletsFromRules(STRONG_PROMPT))),
           }
+        : {}),
+      ...((options.rounds ?? 1) > 1
+        ? { rounds: options.rounds, roundTrainScenarios: options.roundTrainScenarios ?? [] }
         : {}),
     });
   if (options.model instanceof BudgetedModel)
@@ -253,6 +270,9 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
             servedBaseline: playbook.servedBaseline,
             bulletCount: playbook.bullets.length,
             evidence: evidenceFiles,
+            ...(playbook.rounds
+              ? { rounds: playbook.rounds, stopReason: playbook.roundStopReason ?? playbook.reason }
+              : {}),
           }
         : null,
       heldOutComparisons: heldOutComparisons(heldOut, options.playbookSeed === "strong"),
@@ -273,6 +293,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
         : [];
     const traces: EpisodeResult[] = [...resumedTraces];
     const seeded = options.playbookSeed === "strong" && options.arms.includes("playbook");
+    const multiRound = (options.rounds ?? 1) > 1;
     const scoreNamed = async (named: {
       arm: ArmName;
       split: EpisodeSplit;
@@ -306,7 +327,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
       }
       return true;
     };
-    if (seeded && options.arms.includes("baseline") && !stopped) {
+    if (seeded && !multiRound && options.arms.includes("baseline") && !stopped) {
       const messagesFor = await messagesForArm(options, "baseline", [], []);
       await scoreNamed({
         arm: "baseline",
@@ -320,7 +341,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
       if (!options.arms.includes(arm) || stopped) continue;
       const demos = arm === "icl" ? iclDemos : [];
       const messagesFor = await messagesForArm(options, arm, demos, []);
-      if (seeded && arm === "strong") {
+      if (seeded && !multiRound && arm === "strong") {
         const hash = sha256Text(`${arm}\nstrong-prompt`);
         const validationOk = await scoreNamed({
           arm,
@@ -402,7 +423,36 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
         };
       } else {
         const earlier = await readPlaybookEvidence(options.reportDir);
-        playbook = await runPlaybookGate({
+        const roundCounts = options.roundTrainScenarios ?? [];
+        playbook =
+          (options.rounds ?? 1) > 1
+            ? await runPlaybookRounds({
+                env: options.env,
+                model: options.model,
+                ids: {
+                  optimization: plan.optimization,
+                  validation: plan.validation,
+                  audit: plan.audit,
+                },
+                roundTrainScenarios: roundCounts,
+                maxSteps: options.maxSteps,
+                concurrency: options.concurrency,
+                baselineMessages,
+                incumbentMessages: seeded
+                  ? await messagesForArm(options, "strong", [], [])
+                  : baselineMessages,
+                ...(seeded ? { seed: "strong" as const, initialBullets: bulletsFromRules(STRONG_PROMPT) } : {}),
+                priorEpisodes: traces,
+                ...(options.signal ? { signal: options.signal } : {}),
+                runId,
+                ...(options.secrets !== undefined ? { secrets: options.secrets } : {}),
+                onEpisode: async (episode) => {
+                  addSpend(spend, episode, options.prices);
+                  await queueEpisode(jsonlPath, episode);
+                  await publish(false);
+                },
+              })
+            : await runPlaybookGate({
           env: options.env,
           model: options.model,
           ids: {
@@ -694,6 +744,57 @@ export function parseArms(raw: string | undefined): ArmName[] {
   return [...order];
 }
 
+/** Refuse a multi-round request that resume cannot continue, and check the schedule shape. */
+export function assertRoundRequest(
+  rounds: number | undefined,
+  schedule: readonly number[] | undefined,
+  resume: boolean,
+  arms: readonly ArmName[],
+): void {
+  const count = rounds ?? 1;
+  if (!Number.isInteger(count) || count < 1) throw new Error("--rounds must be a positive integer.");
+  if (count === 1) {
+    if (schedule !== undefined)
+      throw new Error(
+        "--round-train-scenarios is not used with one round. Set the train count with --train-scenarios.",
+      );
+    return;
+  }
+  if (!arms.includes("playbook")) throw new Error("--rounds greater than 1 requires the playbook arm.");
+  if (resume)
+    throw new Error(
+      "Multi-round playbook improvement cannot be resumed. Start a new report directory.",
+    );
+  if (!schedule || schedule.length !== count)
+    throw new Error(`--round-train-scenarios must list ${count} positive integers, one per round.`);
+  for (const entry of schedule) {
+    if (!Number.isInteger(entry) || entry < 1)
+      throw new Error("--round-train-scenarios entries must be positive integers.");
+  }
+}
+
+export function parseRounds(raw: string | undefined): number {
+  if (raw === undefined) return 1;
+  return positiveInt(raw, "--rounds");
+}
+
+/** One positive integer per round. One round keeps `--train-scenarios` and rejects this flag. */
+export function parseRoundTrainSchedule(raw: string | undefined, rounds: number): number[] | undefined {
+  if (rounds === 1) {
+    if (raw !== undefined)
+      throw new Error(
+        "--round-train-scenarios is not used with one round. Set the train count with --train-scenarios.",
+      );
+    return undefined;
+  }
+  if (raw === undefined)
+    throw new Error("--round-train-scenarios is required when --rounds is greater than 1.");
+  const parts = raw.split(",");
+  if (parts.length !== rounds || parts.some((part) => part.trim() === ""))
+    throw new Error(`--round-train-scenarios must list ${rounds} positive integers, one per round.`);
+  return parts.map((part) => positiveInt(part, "--round-train-scenarios"));
+}
+
 function parsePlaybookSeed(raw: string | undefined): "strong" | null {
   if (raw === undefined || raw.trim() === "" || raw.trim() === "empty") return null;
   if (raw.trim() === "strong") return "strong";
@@ -730,6 +831,9 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
           "The shared ledger still records the cumulative total.",
           "--dropped-output-tokens sets the output allowance for a dropped request.",
           "--playbook-seed strong starts the playbook from the strong arm's rules.",
+          "--rounds defaults to 1. A higher value runs that many playbook rounds.",
+          "--round-train-scenarios lists one train-scenario count per round.",
+          "Multi-round playbook improvement cannot be resumed.",
           "",
         ].join("\n"),
       );
@@ -756,6 +860,18 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
     if (source === "official" && Object.values(scenarioFlags).some((value) => value !== undefined))
       throw new Error("Scenario sizes are only used with --source test_challenge.");
     const challengeSizes = source === "test_challenge" ? challengeScenarioSizes(scenarioFlags) : undefined;
+    const rounds = parseRounds(option(argv, "--rounds"));
+    const roundTrainScenarios = parseRoundTrainSchedule(option(argv, "--round-train-scenarios"), rounds);
+    assertRoundRequest(rounds, roundTrainScenarios, argv.includes("--resume"), arms);
+    if (roundTrainScenarios && challengeSizes) {
+      for (const count of roundTrainScenarios) {
+        if (count > challengeSizes.train)
+          throw new Error(
+            `--round-train-scenarios entry ${count} is larger than the train pool of ${challengeSizes.train}.`,
+          );
+      }
+    }
+    const tasksPerScenario = source === "test_challenge" ? CHALLENGE_TASKS_PER_SCENARIO : 1;
     if (argv.includes("--estimate")) {
       const counts =
         source === "test_challenge" && challengeSizes
@@ -773,6 +889,12 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
             arms,
             ...(counts ? { counts } : {}),
             ...(playbookSeed ? { playbookSeed } : {}),
+            ...(rounds > 1
+              ? {
+                  rounds,
+                  roundTrainTasks: (roundTrainScenarios ?? []).map((count) => count * tasksPerScenario),
+                }
+              : {}),
           }),
           prices,
           maxSteps,
@@ -933,6 +1055,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
         reasoning: reasoningEffort ?? "",
         sandbox: sandbox.enabled,
         ...(playbookSeed ? { playbookSeed } : {}),
+        ...(rounds > 1 && roundTrainScenarios ? { rounds, roundTrainScenarios } : {}),
         secrets: [apiKey, ...secrets],
         onProgress: (line) => process.stderr.write(`${redactSecrets(line, [apiKey])}\n`),
       });

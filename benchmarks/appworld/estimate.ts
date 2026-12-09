@@ -16,6 +16,10 @@ export interface EstimatePlan {
   optimization: number;
   validation: number;
   audit: number;
+  /** Playbook rounds. 1 keeps the single-cycle episode counts. */
+  rounds: number;
+  /** Train tasks charged to each playbook round. One entry when rounds is 1. */
+  roundTrainTasks: number[];
   episodes: {
     baselineHeldOut: number;
     strongHeldOut: number;
@@ -50,28 +54,64 @@ export function estimatePlan(input: {
   counts?: { heldOut: number; optimization: number; validation: number; audit: number };
   /** When strong, the playbook starts from the strong arm and the gate uses that arm. */
   playbookSeed?: "strong" | null;
+  /** Playbook rounds. Omitted and 1 keep the single-cycle plan. */
+  rounds?: number;
+  /**
+   * Train tasks for each round. Required length is `rounds` when rounds is greater than 1.
+   * Omitted repeats the optimization count once per round.
+   */
+  roundTrainTasks?: readonly number[];
 }): EstimatePlan {
   const seeds = input.seedCount;
   const heldOut = input.counts?.heldOut ?? HELD_OUT_COUNT;
   const optimization = input.counts?.optimization ?? OPTIMIZATION_COUNT;
   const validation = input.counts?.validation ?? VALIDATION_COUNT;
   const audit = input.counts?.audit ?? AUDIT_COUNT;
+  const rounds = input.rounds ?? 1;
+  if (!Number.isInteger(rounds) || rounds < 1) throw new Error("rounds must be a positive integer.");
   const has = (arm: ArmName) => input.arms.includes(arm);
   const seeded = input.playbookSeed === "strong" && has("playbook");
-  const episodes = {
-    baselineHeldOut: has("baseline") ? heldOut * seeds : 0,
-    strongHeldOut: has("strong") ? heldOut * seeds : 0,
-    iclHeldOut: has("icl") ? heldOut * seeds : 0,
-    generator: has("playbook") && !seeded ? optimization * seeds : 0,
-    validationBaseline: has("playbook") && !seeded ? validation * seeds : 0,
-    validationPlaybook: has("playbook") ? validation * seeds : 0,
-    auditBaseline: has("playbook") && !seeded ? audit * seeds : 0,
-    auditPlaybook: has("playbook") ? audit * seeds : 0,
-    playbookHeldOut: has("playbook") ? heldOut * seeds : 0,
-    baselineOptimization: seeded && has("baseline") ? optimization * seeds : 0,
-    strongValidation: seeded && has("strong") ? validation * seeds : 0,
-    strongAudit: seeded && has("strong") ? audit * seeds : 0,
-  };
+  const roundTrainTasks =
+    rounds === 1
+      ? [optimization]
+      : input.roundTrainTasks
+        ? [...input.roundTrainTasks]
+        : Array.from({ length: rounds }, () => optimization);
+  if (roundTrainTasks.length !== rounds)
+    throw new Error("Round train counts must list one count per round.");
+  if (roundTrainTasks.some((count) => !Number.isInteger(count) || count < 1))
+    throw new Error("Each round train count must be a positive integer.");
+  const trainTasks = roundTrainTasks.reduce((sum, count) => sum + count, 0);
+  const multi = rounds > 1;
+  const episodes = multi
+    ? {
+        baselineHeldOut: has("baseline") ? heldOut * seeds : 0,
+        strongHeldOut: has("strong") ? heldOut * seeds : 0,
+        iclHeldOut: has("icl") ? heldOut * seeds : 0,
+        generator: has("playbook") ? trainTasks * seeds : 0,
+        validationBaseline: has("playbook") && !seeded ? validation * seeds : 0,
+        validationPlaybook: has("playbook") ? validation * rounds * seeds : 0,
+        auditBaseline: has("playbook") && !seeded ? audit * seeds : 0,
+        auditPlaybook: has("playbook") ? audit * seeds : 0,
+        playbookHeldOut: has("playbook") ? heldOut * seeds : 0,
+        baselineOptimization: 0,
+        strongValidation: seeded ? validation * seeds : 0,
+        strongAudit: seeded ? audit * seeds : 0,
+      }
+    : {
+        baselineHeldOut: has("baseline") ? heldOut * seeds : 0,
+        strongHeldOut: has("strong") ? heldOut * seeds : 0,
+        iclHeldOut: has("icl") ? heldOut * seeds : 0,
+        generator: has("playbook") && !seeded ? optimization * seeds : 0,
+        validationBaseline: has("playbook") && !seeded ? validation * seeds : 0,
+        validationPlaybook: has("playbook") ? validation * seeds : 0,
+        auditBaseline: has("playbook") && !seeded ? audit * seeds : 0,
+        auditPlaybook: has("playbook") ? audit * seeds : 0,
+        playbookHeldOut: has("playbook") ? heldOut * seeds : 0,
+        baselineOptimization: seeded && has("baseline") ? optimization * seeds : 0,
+        strongValidation: seeded && has("strong") ? validation * seeds : 0,
+        strongAudit: seeded && has("strong") ? audit * seeds : 0,
+      };
   const episodeCount = Object.values(episodes).reduce((sum, value) => sum + value, 0);
   return {
     seedCount: seeds,
@@ -80,9 +120,11 @@ export function estimatePlan(input: {
     optimization,
     validation,
     audit,
+    rounds,
+    roundTrainTasks,
     episodes,
-    reflectorCalls: has("playbook") ? seeds : 0,
-    curatorCalls: has("playbook") ? seeds : 0,
+    reflectorCalls: has("playbook") ? rounds * seeds : 0,
+    curatorCalls: has("playbook") ? rounds * seeds : 0,
     episodeCount,
   };
 }
@@ -145,6 +187,12 @@ export function renderEstimate(input: {
     `Seeds: ${input.plan.seedCount}`,
     `Held-out tasks: ${input.plan.heldOut}`,
     `Train optimization tasks: ${input.plan.optimization}`,
+    ...(input.plan.rounds > 1
+      ? [
+          `Playbook rounds: ${input.plan.rounds}`,
+          `Train tasks by round: ${input.plan.roundTrainTasks.join(", ")}`,
+        ]
+      : []),
     `Dev validation tasks: ${input.plan.validation}`,
     `Dev audit tasks: ${input.plan.audit}`,
     `Deployment: ${input.deployment}`,

@@ -8,7 +8,7 @@ import {
 } from "../public/analysis.js";
 import type { ArmName } from "./constants.js";
 import { loadRejectionLedger } from "../../src/acceptance-gate.js";
-import type { PlaybookEvidence } from "./playbook.js";
+import type { PlaybookEvidence, PlaybookRoundReport } from "./playbook.js";
 import type { ReflectorCheck, ReflectorStep } from "./reflector.js";
 import type { EpisodeResult } from "./react.js";
 
@@ -64,6 +64,10 @@ export interface AppWorldReport {
     bulletCount: number;
     /** Files beside this report. Null when the playbook arm did not run. */
     evidence: { candidate: string; decision: string } | null;
+    /** One entry per finished round. Absent when the playbook ran a single cycle. */
+    rounds?: PlaybookRoundReport[];
+    /** Why the round session stopped. Absent for a single cycle. */
+    stopReason?: string;
   } | null;
   /** Empty unless the playbook was seeded. Primary is seeded versus its starting arm. */
   heldOutComparisons: HeldOutComparison[];
