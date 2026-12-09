@@ -31,6 +31,7 @@ from .acceptance_gate import (
     remember_retention_decision,
 )
 from .client import FeedbackLoop, _callback
+from .declared_secrets import rejection_secret_list
 from .eval_lock import read_eval_lock, verify_eval_lock
 from .feedback import is_promotion, promote_feedback_cursor, read_feedback_head
 from .improvement_evidence import (
@@ -1906,30 +1907,13 @@ class ImprovementController:
             v.fail("invalid_retention", str(error))
 
 
-def _harness_secret_values() -> list[str]:
-    values = []
-    for key in ("AZURE_OPENAI_API_KEY", "OPENAI_API_KEY"):
-        item = os.environ.get(key)
-        if isinstance(item, str) and len(item) >= 4:
-            values.append(item)
-    return values
-
-
 def _rejection_secrets_for(w) -> list[str]:
     reader = getattr(w, "rejection_secrets", None)
     if reader is not None:
         return list(reader())
-    found: list[str] = []
-    seen: set[str] = set()
-    tasks = []
     task_reader = getattr(w, "task_credentials", None)
-    if task_reader is not None:
-        tasks = list(task_reader())
-    for item in [*_harness_secret_values(), *tasks]:
-        if isinstance(item, str) and len(item) >= 4 and item not in seen:
-            seen.add(item)
-            found.append(item)
-    return found
+    tasks = list(task_reader()) if task_reader is not None else []
+    return rejection_secret_list(tasks)
 
 
 def _rejected_ledger(data, stored):

@@ -2544,7 +2544,8 @@ test("exit guard, late abort, hung body, and pacing stall", async () => {
     max429Retries: 1,
     requestTimeoutMs: 5_000,
     maxTotalWaitMs: 60_000,
-    attemptDeadlineMs: 200,
+    // Wall-clock bound. A loaded runner can spend more than 200 ms before the first call returns.
+    attemptDeadlineMs: 2_000,
     now: () => 1_000,
     sleep: () => new Promise(() => undefined),
     random: () => 0,

@@ -2,6 +2,33 @@ import { Buffer } from "node:buffer";
 
 const MIN_DECLARED_SECRET = 4;
 
+/** Provider keys the rejection excerpts use when the caller does not pass a secret list. */
+export function harnessSecretValues(env: NodeJS.ProcessEnv = process.env): string[] {
+  return [env.AZURE_OPENAI_API_KEY, env.OPENAI_API_KEY].filter(
+    (value): value is string => typeof value === "string" && value.length >= 4,
+  );
+}
+
+/** Keep earlier secrets, then add new ones. Values shorter than 4 code units are left out. */
+export function appendSecrets(base: readonly string[], extra: readonly unknown[]): string[] {
+  const seen = new Set<string>();
+  const secrets: string[] = [];
+  for (const value of [...base, ...extra]) {
+    if (typeof value !== "string" || value.length < 4 || seen.has(value)) continue;
+    seen.add(value);
+    secrets.push(value);
+  }
+  return secrets;
+}
+
+/** Harness keys plus task credentials. This is the rejection-excerpt default. */
+export function rejectionSecretList(
+  taskCredentials?: readonly unknown[] | null,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  return appendSecrets(harnessSecretValues(env), taskCredentials ?? []);
+}
+
 /**
  * Spellings of one declared secret. Values shorter than 4 code points are left alone.
  * Includes URL encoding, lowercase percent-hex, form encoding that uses + for a

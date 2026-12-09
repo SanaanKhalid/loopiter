@@ -13,6 +13,17 @@ export * from "./stores/in-memory.js";
 export * from "./stores/json-file.js";
 export * from "./playbook.js";
 export {
+  TRACE_TEXT_LIMIT,
+  improvePlaybook,
+  type ImprovePlaybookOptions,
+  type ImprovementRoundInput,
+  type ImprovementRoundOutput,
+  type ImprovementRoundRecord,
+  type ImprovementRoundsSummary,
+  type RoundStopReason,
+  type RoundVerdict,
+} from "./improvement-rounds.js";
+export {
   decideRetention,
   emptyRejectionLedger,
   emptyRetentionLedger,

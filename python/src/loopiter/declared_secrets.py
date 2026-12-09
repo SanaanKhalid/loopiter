@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 from functools import lru_cache
 from urllib.parse import quote
@@ -26,6 +27,33 @@ _MARKERS = ("[redacted]", "[REDACTED]")
 
 def _percent_lower(encoded: str) -> str:
     return re.sub(r"%[0-9A-F]{2}", lambda match: match.group(0).lower(), encoded)
+
+
+def harness_secret_values(environment=None) -> list[str]:
+    """Provider keys the rejection excerpts use when the caller does not pass a secret list."""
+    environment = os.environ if environment is None else environment
+    values = []
+    for key in ("AZURE_OPENAI_API_KEY", "OPENAI_API_KEY"):
+        item = environment.get(key)
+        if isinstance(item, str) and len(item) >= 4:
+            values.append(item)
+    return values
+
+
+def append_secrets(base, extra) -> list[str]:
+    """Keep earlier secrets, then add new ones. Values shorter than 4 characters are left out."""
+    seen: set[str] = set()
+    found: list[str] = []
+    for item in [*base, *(extra or ())]:
+        if isinstance(item, str) and len(item) >= 4 and item not in seen:
+            seen.add(item)
+            found.append(item)
+    return found
+
+
+def rejection_secret_list(task_credentials=None, environment=None) -> list[str]:
+    """Harness keys plus task credentials. This is the rejection-excerpt default."""
+    return append_secrets(harness_secret_values(environment), task_credentials)
 
 
 def secret_spellings(secret: str) -> list[str]:
