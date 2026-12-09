@@ -1,7 +1,7 @@
 /**
  * Several playbook rounds in one call.
  * The caller supplies each round. This module does not call a model.
- * Helpful and harmful counters on bullets are left unchanged.
+ * Helpful and harmful counters change only when a round returns bullet marks.
  */
 
 import {
@@ -26,6 +26,8 @@ import {
 import {
   applyCuratorText,
   loadPlaybook,
+  prunePlaybook,
+  recordBulletFeedback,
   serializePlaybook,
   type CuratorMerge,
   type Playbook,
@@ -79,6 +81,18 @@ export interface ImprovementRoundOutput {
   credentials?: readonly string[];
   /** Same as `credentials`. A function is called once. */
   taskCredentials?: readonly string[] | (() => readonly string[]);
+  /**
+   * Helpful and harmful counts to add before the curator merge.
+   * Bullets where harmful then exceeds helpful are pruned.
+   */
+  bulletMarks?: readonly unknown[];
+  /** Override the prune margin. Used when `bulletMarks` is also set, or on its own. */
+  pruneMargin?: number;
+  /**
+   * Refuse the merged playbook without the acceptance gate.
+   * The current best stays in place. The reason is stored on the round.
+   */
+  forceReject?: string;
 }
 
 export interface ImprovePlaybookOptions {
@@ -109,6 +123,10 @@ export interface ImprovePlaybookOptions {
   taskCredentials?: () => readonly string[];
   /** Store a redacted excerpt on each rejected edit. Default false. */
   rejectionSummary?: boolean;
+  /** ADD operations kept from one curator response. Default 8. */
+  maxAdds?: number;
+  /** Ignore EDIT and REMOVE from the curator text. Default false. */
+  addsOnly?: boolean;
   /** Traces the first round reflects on. */
   traces?: string;
   onRound(input: ImprovementRoundInput): Promise<ImprovementRoundOutput>;
@@ -255,11 +273,36 @@ function paired(incumbent: Map<string, number>, candidate: Map<string, number>):
 }
 
 function isNoOp(before: Playbook, merge: CuratorMerge): boolean {
-  return (
-    merge.rejected ||
-    merge.applied === 0 ||
-    serializePlaybook(merge.playbook) === serializePlaybook(before)
-  );
+  return merge.rejected || serializePlaybook(merge.playbook) === serializePlaybook(before);
+}
+
+function preparePlaybook(playbook: Playbook, output: ImprovementRoundOutput): Playbook {
+  if (output.bulletMarks !== undefined && !Array.isArray(output.bulletMarks))
+    fail("invalid_input", "bullet marks must be a list.");
+  if (output.pruneMargin !== undefined && typeof output.pruneMargin !== "number")
+    fail("invalid_input", "prune margin must be a number.");
+  if (output.forceReject !== undefined && typeof output.forceReject !== "string")
+    fail("invalid_input", "forceReject must be a string.");
+  let current = playbook;
+  const marks = output.bulletMarks;
+  if (marks && marks.length > 0) current = recordBulletFeedback(current, marks).playbook;
+  if (output.pruneMargin !== undefined || (marks !== undefined && marks.length > 0))
+    current = prunePlaybook(
+      current,
+      output.pruneMargin === undefined ? undefined : { margin: output.pruneMargin },
+    ).playbook;
+  return current;
+}
+
+function brokenTaskIds(
+  items: readonly { id: string; incumbent: number; candidate: number }[],
+  direction: "maximize" | "minimize",
+): string[] {
+  return items
+    .filter((item) =>
+      direction === "maximize" ? item.candidate < item.incumbent : item.candidate > item.incumbent,
+    )
+    .map((item) => item.id);
 }
 
 function noOpReason(merge: CuratorMerge): string {
@@ -327,6 +370,12 @@ export async function improvePlaybook(
   const includeSummary = options.rejectionSummary ?? false;
   if (typeof includeSummary !== "boolean")
     fail("invalid_input", "rejectionSummary must be boolean.");
+  if (options.addsOnly !== undefined && typeof options.addsOnly !== "boolean")
+    fail("invalid_input", "addsOnly must be boolean.");
+  const mergeOptions = {
+    ...(options.maxAdds === undefined ? {} : { maxAdds: options.maxAdds }),
+    ...(options.addsOnly ? { addsOnly: true } : {}),
+  };
   if (options.taskCredentials !== undefined && typeof options.taskCredentials !== "function")
     fail("invalid_input", "taskCredentials must be a function.");
   let secrets: string[];
@@ -390,7 +439,8 @@ export async function improvePlaybook(
     spent += charged;
     secrets = appendSecrets(secrets, roundCredentials(output));
     const produced = redactRecordText(output.traces, secrets);
-    const merged = applyCuratorText(playbook, output.curatorText);
+    const prepared = preparePlaybook(playbook, output);
+    const merged = applyCuratorText(prepared, output.curatorText, mergeOptions);
     const base = {
       round,
       tokens: charged,
@@ -434,6 +484,26 @@ export async function improvePlaybook(
       continue;
     }
 
+    const forced = typeof output.forceReject === "string" ? output.forceReject.trim() : "";
+    if (forced) {
+      pushRecord({
+        ...base,
+        proposal: digest,
+        verdict: "rejected",
+        reason: forced,
+        scores: [],
+        summary: "",
+        ...NO_GATE,
+      });
+      consecutive += 1;
+      if (budgetReached()) break;
+      if (maxConsecutive !== undefined && consecutive >= maxConsecutive) {
+        stopReason = "consecutive_rejections";
+        break;
+      }
+      continue;
+    }
+
     const proposalScores = readScores(output.scores, "scores");
     if (!baselineScores || !bestScores) {
       const incumbent = readScores(output.incumbentScores, "incumbent scores");
@@ -459,6 +529,7 @@ export async function improvePlaybook(
           required: decision.required,
           regressions: decision.regressions,
           itemCount: decision.itemCount,
+          brokenTasks: brokenTaskIds(items, direction),
         }),
       );
     }

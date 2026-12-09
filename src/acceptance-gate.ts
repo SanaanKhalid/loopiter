@@ -1146,8 +1146,11 @@ function orderedScores(
 /** How many rejected edits a ledger keeps. Older ones drop off the front. */
 export const REJECTION_LEDGER_LIMIT = 20;
 
-/** Code points kept from a proposal so the ledger can show what was refused. */
-export const REJECTION_SUMMARY_LIMIT = 240;
+/**
+ * Code points kept from a proposal so the ledger can show what was refused.
+ * Callers may pass a smaller limit. The loader refuses a longer summary.
+ */
+export const REJECTION_SUMMARY_LIMIT = 4_000;
 
 const REJECTION_REASONS = new Set<RejectionReason>([
   "below_minimum_effect",
@@ -1179,6 +1182,8 @@ export interface RejectedEdit {
   required: number | null;
   regressions: number | null;
   itemCount: number;
+  /** Validation item ids the candidate made worse. Empty when none were recorded. */
+  brokenTasks: string[];
 }
 
 export interface RejectionLedger {
@@ -1280,11 +1285,17 @@ function capSummary(text: string, secrets: readonly string[], limit: number): st
   return trimPartialRedactionMarker(chars.slice(0, Math.max(0, end)).join(""));
 }
 
-export function rejectionSummary(proposal: unknown, secrets: readonly string[] = []): string {
+export function rejectionSummary(
+  proposal: unknown,
+  secrets: readonly string[] = [],
+  limit = REJECTION_SUMMARY_LIMIT,
+): string {
+  if (!Number.isSafeInteger(limit) || limit < 0 || limit > REJECTION_SUMMARY_LIMIT)
+    throw new Error("Rejection summary limit is out of range.");
   const cleaned = stripSummaryControls(stableJson(redactProposalText(proposal, secrets)));
   const hidden = redactSummarySecrets(cleaned, secrets);
   const patterned = redactSummaryPatterns(hidden);
-  return capSummary(patterned, secrets, REJECTION_SUMMARY_LIMIT);
+  return capSummary(patterned, secrets, limit);
 }
 
 export function rejectionEdit(input: {
@@ -1306,6 +1317,10 @@ export function rejectionEdit(input: {
   required: number | null;
   regressions: number | null;
   itemCount: number;
+  /** Item ids the candidate made worse. Omitted means none were recorded. */
+  brokenTasks?: readonly string[];
+  /** Excerpt length. Cannot exceed `REJECTION_SUMMARY_LIMIT`. */
+  summaryLimit?: number;
 }): RejectedEdit {
   if (!isRejectionReason(input.reason)) throw new Error("Rejection reason is not recordable.");
   if (!Number.isFinite(input.effect)) throw new Error("Rejection effect must be finite.");
@@ -1315,11 +1330,12 @@ export function rejectionEdit(input: {
     throw new Error("Rejection upper bound must be finite.");
   const proposal = input.proposalKey ?? (input.proposal !== undefined ? rejectionProposalKey(input.proposal) : "");
   if (!/^[0-9a-f]{64}$/.test(proposal)) throw new Error("Rejection proposal key must be a SHA-256 hex digest.");
+  const brokenTasks = brokenTaskList(input.brokenTasks);
   return {
     proposal,
     summary:
       input.includeSummary && input.proposal !== undefined
-        ? rejectionSummary(input.proposal, input.secrets ?? [])
+        ? rejectionSummary(input.proposal, input.secrets ?? [], input.summaryLimit)
         : "",
     reason: input.reason,
     effect: input.effect,
@@ -1329,7 +1345,20 @@ export function rejectionEdit(input: {
     required: input.required,
     regressions: input.regressions,
     itemCount: input.itemCount,
+    brokenTasks,
   };
+}
+
+function brokenTaskList(value: readonly string[] | undefined): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new Error("Rejection broken tasks must be a list.");
+  const tasks: string[] = [];
+  for (const task of value) {
+    if (typeof task !== "string" || task.length === 0 || task.length > 200)
+      throw new Error("Rejection broken task ids must be short strings.");
+    tasks.push(task);
+  }
+  return tasks;
 }
 
 /** True when this proposal key was already refused. */
@@ -1376,6 +1405,7 @@ function loadRejectedEdit(value: unknown, index: number): RejectedEdit {
   const itemCount = Object.hasOwn(row, "itemCount") ? row.itemCount : row.item_count;
   if (typeof itemCount !== "number" || !Number.isInteger(itemCount) || itemCount < 0)
     throw new Error(`Rejection ledger entry ${index} has an invalid item count.`);
+  const broken = Object.hasOwn(row, "brokenTasks") ? row.brokenTasks : row.broken_tasks;
   return {
     proposal: row.proposal,
     summary: row.summary,
@@ -1387,6 +1417,7 @@ function loadRejectedEdit(value: unknown, index: number): RejectedEdit {
     required,
     regressions,
     itemCount,
+    brokenTasks: broken === undefined ? [] : brokenTaskList(broken as string[]),
   };
 }
 

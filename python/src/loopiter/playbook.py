@@ -1,7 +1,8 @@
 """Structured playbook bullets and a deterministic curator merge.
 
-The model proposes ADD, EDIT, and REMOVE. This module applies them.
-Dedup compares normalized text. There is no embedding model in the SDK.
+The curator prompt asks for ADD only. The merge still applies EDIT and
+REMOVE when a caller sends them. Dedup compares normalized text.
+There is no embedding model in the SDK.
 Playbook JSON uses the same keys in both SDKs.
 """
 
@@ -17,6 +18,13 @@ from . import _validation as v
 PLAYBOOK_VERSION = 1
 DEFAULT_MAX_REMOVAL_FRACTION = 0.5
 SECTION_MAX_CODE_POINTS = 80
+# Bullets one curator update may add. Further ADD operations are ignored.
+DEFAULT_MAX_ADDS = 8
+# A lesson longer than this is dropped by the curator lint.
+DEFAULT_BULLET_WORDS = 40
+# Drop a bullet when harmful - helpful is at least this value.
+# The default drops a bullet only when harmful exceeds helpful.
+DEFAULT_PRUNE_MARGIN = 1
 _DEFAULT_MAX_OPERATIONS = 128
 _DEFAULT_MAX_TEXT_LENGTH = 4_000
 _MAX_JSON_DEPTH = 32
@@ -31,13 +39,99 @@ _SPACE = frozenset(
 
 CURATOR_SYSTEM_PROMPT = (
     "You are the curator. Return only a JSON object with an operations array. "
-    "Do not return the playbook. "
-    "Each operation is ADD, EDIT, or REMOVE. "
-    'ADD is {"type":"ADD","section":"...","text":"..."}. '
-    'EDIT is {"type":"EDIT","id":"...","text":"..."} and may also include section. '
-    'REMOVE is {"type":"REMOVE","id":"..."}. '
-    "Use an existing bullet's id. Add a lesson only when the playbook does not already state it."
+    "Do not return the playbook and do not rewrite it. "
+    'Each operation is ADD: {"type":"ADD","section":"...","text":"..."}. '
+    "Add a lesson only when the playbook does not already state it. "
+    "Each lesson is a general, behavioral, reusable rule of at most 40 words. "
+    "Name the section by the app, API, or skill area, never by a task id. "
+    "Ground truth, private data, and test details will not exist when the playbook is used, "
+    "so a lesson must be something the agent can follow from what it sees. "
+    "Do not copy ids or amounts from a trace. "
+    "Do not tell the agent to add or write tests. "
+    "Do not tell the agent to withhold or skip a final answer. "
+    "Examples: "
+    '{"type":"ADD","section":"lists","text":"Page through list endpoints until a page comes back empty."} '
+    '{"type":"ADD","section":"auth","text":"Read account credentials from the supervisor app before calling other apps."} '
+    '{"type":"ADD","section":"finish","text":"Call complete_task after the requested change is done."}'
 )
+
+_TASK_LABEL = re.compile(r"\btask\s+[0-9a-f]{5,}\b", re.IGNORECASE)
+_TASK_SUFFIX = re.compile(r"\b[0-9a-f]{5,}_[0-9]+\b", re.IGNORECASE)
+_MIXED_HEX = re.compile(r"\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{6,}\b", re.IGNORECASE)
+_EVALUATOR_WORDING = re.compile(
+    r"private_data|ground[\s-]?truth|expected\s+(?:output|answer|null|result|value)"
+    r"|\bevaluator\b|\boracle\b|gold\s+(?:label|answer|output)",
+    re.IGNORECASE,
+)
+_TRACE_LITERAL = re.compile(
+    r"\$\s?\d|\b\d{7,}\b"
+    r"|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"
+    r"|\b(?:usd|eur|gbp)\s*\d",
+    re.IGNORECASE,
+)
+_NOT_ACTIONABLE = re.compile(
+    r"\b(?:add|write|create)\s+(?:a\s+|the\s+|some\s+)?(?:unit\s+)?tests?\b|\bunit\s+tests?\b",
+    re.IGNORECASE,
+)
+_ANSWER_GATING = re.compile(
+    r"only\s+pass\s+an\s+answer|\bwithhold\b|skip\s+passing"
+    r"|(?:do not|don't|never)\s+(?:pass|submit|give)\s+(?:a\s+|an\s+)?(?:final\s+)?answer"
+    r"|(?:do not|don't|never)\s+(?:call|use)\s+complete_task"
+    r"|only\s+(?:pass|call|submit)[\s\S]{0,80}complete_task\s+when"
+    r"|complete_task\s+when\s+the\s+task\s+expects"
+    r"|unless\s+the\s+task\s+expects|only\s+when\s+the\s+task\s+expects"
+    r"|skip\s+(?:the\s+)?(?:final\s+answer|complete_task)",
+    re.IGNORECASE,
+)
+
+
+def task_id_like(value: str) -> bool:
+    return bool(_TASK_LABEL.search(value) or _TASK_SUFFIX.search(value) or _MIXED_HEX.search(value))
+
+
+def is_answer_gating(text: str) -> bool:
+    """True when the bullet tells the agent to withhold or skip a final answer."""
+    return _ANSWER_GATING.search(text) is not None
+
+
+def lint_playbook_bullet(section: str, text: str) -> str | None:
+    """Reason a new bullet should be dropped, or None when it can be kept."""
+    if task_id_like(section):
+        return "task_section"
+    if task_id_like(text):
+        return "task_id"
+    if _EVALUATOR_WORDING.search(text):
+        return "evaluator_wording"
+    if _TRACE_LITERAL.search(text):
+        return "trace_literal"
+    if _NOT_ACTIONABLE.search(text):
+        return "not_actionable"
+    if is_answer_gating(text):
+        return "answer_gating"
+    words = [word for word in text.strip().split() if word]
+    if len(words) > DEFAULT_BULLET_WORDS:
+        return "word_limit"
+    return None
+
+
+def prune_playbook(playbook: dict[str, Any], margin: int | None = None) -> dict[str, Any]:
+    """Drop bullets whose harmful count exceeds the helpful count by ``margin``.
+
+    The default margin is 1, so a tie is kept.
+    """
+    limit = DEFAULT_PRUNE_MARGIN if margin is None else margin
+    _assert_limit(limit, "prune margin")
+    kept: list[dict[str, Any]] = []
+    pruned: list[dict[str, Any]] = []
+    for bullet in playbook["bullets"]:
+        if bullet["harmful"] - bullet["helpful"] >= limit:
+            pruned.append(dict(bullet))
+        else:
+            kept.append(dict(bullet))
+    return {
+        "playbook": {"version": PLAYBOOK_VERSION, "nextId": playbook["nextId"], "bullets": kept},
+        "pruned": pruned,
+    }
 
 
 def empty_playbook() -> dict[str, Any]:
@@ -154,20 +248,28 @@ def merge_playbook(
     *,
     max_operations: int | None = None,
     max_text_length: int | None = None,
+    max_adds: int | None = None,
+    adds_only: bool = False,
 ) -> dict[str, Any]:
     fraction = (
         DEFAULT_MAX_REMOVAL_FRACTION if max_removal_fraction is None else max_removal_fraction
     )
     operation_limit = _DEFAULT_MAX_OPERATIONS if max_operations is None else max_operations
     text_limit = _DEFAULT_MAX_TEXT_LENGTH if max_text_length is None else max_text_length
+    add_limit = DEFAULT_MAX_ADDS if max_adds is None else max_adds
     _assert_fraction(fraction)
     _assert_limit(operation_limit, "max operations")
     _assert_limit(text_limit, "max text length")
+    _assert_limit(add_limit, "max adds")
+    if type(adds_only) is not bool:
+        v.fail("invalid_input", "adds_only must be a boolean.")
     source = _clone(playbook)
     bullets = [dict(bullet) for bullet in source["bullets"]]
     next_id = source["nextId"]
     ignored: list[dict[str, Any]] = []
+    dropped: list[dict[str, Any]] = []
     applied = 0
+    added = 0
     incumbent_ids = {bullet["id"] for bullet in source["bullets"]}
     removed_ids: set[str] = set()
 
@@ -180,6 +282,9 @@ def merge_playbook(
             ignored.append({"index": index, "reason": parsed["reason"]})
             continue
         operation = parsed["operation"]
+        if adds_only and operation["type"] != "ADD":
+            ignored.append({"index": index, "reason": "not_add"})
+            continue
         if (
             operation["type"] in ("ADD", "EDIT")
             and code_point_length(operation["text"]) > text_limit
@@ -187,6 +292,21 @@ def merge_playbook(
             ignored.append({"index": index, "reason": "too_long"})
             continue
         if operation["type"] == "ADD":
+            if added >= add_limit:
+                ignored.append({"index": index, "reason": "add_cap"})
+                continue
+            lint = lint_playbook_bullet(operation["section"], operation["text"])
+            if lint:
+                ignored.append({"index": index, "reason": lint})
+                dropped.append(
+                    {
+                        "index": index,
+                        "section": operation["section"],
+                        "text": operation["text"],
+                        "reason": lint,
+                    }
+                )
+                continue
             key = normalize_bullet_text(operation["text"])
             if key in _text_owners(bullets):
                 ignored.append({"index": index, "reason": "duplicate"})
@@ -204,6 +324,7 @@ def merge_playbook(
                 }
             )
             applied += 1
+            added += 1
             continue
         if operation["type"] == "EDIT":
             bullet = next((item for item in bullets if item["id"] == operation["id"]), None)
@@ -239,6 +360,7 @@ def merge_playbook(
             "rejected": True,
             "rejectReason": "max_removal",
             "ignored": ignored,
+            "dropped": dropped,
         }
     return {
         "playbook": {"version": PLAYBOOK_VERSION, "nextId": next_id, "bullets": bullets},
@@ -247,6 +369,7 @@ def merge_playbook(
         "rejected": False,
         "rejectReason": None,
         "ignored": ignored,
+        "dropped": dropped,
     }
 
 
@@ -257,6 +380,8 @@ def apply_curator_text(
     *,
     max_operations: int | None = None,
     max_text_length: int | None = None,
+    max_adds: int | None = None,
+    adds_only: bool = False,
 ) -> dict[str, Any]:
     try:
         operations = _operations_from_text(text)
@@ -270,6 +395,7 @@ def apply_curator_text(
             "rejected": False,
             "rejectReason": None,
             "ignored": [{"index": -1, "reason": "malformed_response"}],
+            "dropped": [],
         }
     return merge_playbook(
         playbook,
@@ -277,6 +403,8 @@ def apply_curator_text(
         max_removal_fraction,
         max_operations=max_operations,
         max_text_length=max_text_length,
+        max_adds=max_adds,
+        adds_only=adds_only,
     )
 
 

@@ -10,6 +10,7 @@ import type { ArmName } from "./constants.js";
 import { loadRejectionLedger } from "../../src/acceptance-gate.js";
 import type { PlaybookEvidence, PlaybookRoundReport } from "./playbook.js";
 import type { ReflectorCheck, ReflectorStep } from "./reflector.js";
+import { scenarioClusterReport, scenarioKey, type ScenarioClusterReport } from "./cluster.js";
 import type { EpisodeResult } from "./react.js";
 
 export interface PairedComparison {
@@ -23,6 +24,8 @@ export interface PairedComparison {
     pValue: number;
     method: "exact-binomial";
   };
+  /** Tasks that share a scenario are resampled together. */
+  scenarioCluster: ScenarioClusterReport | null;
 }
 
 export interface ArmReport {
@@ -244,6 +247,21 @@ export function pairAgainst(
   }
   if (differences.length === 0) return null;
   const exact = exactMcNemar(treatmentOnly, referenceOnly);
+  const clusterPairs = [];
+  for (const episode of treatment) {
+    if (episode.incomplete) continue;
+    const reference = baseline.find(
+      (row) => row.taskId === episode.taskId && !row.incomplete,
+    );
+    if (!reference) continue;
+    clusterPairs.push({
+      scenarioId: episode.scenarioId || scenarioKey(episode.taskId),
+      baseline: reference.success ? 1 : 0,
+      candidate: episode.success ? 1 : 0,
+      baselineSteps: reference.steps,
+      candidateSteps: episode.steps,
+    });
+  }
   return {
     mean: differences.reduce((sum, value) => sum + value, 0) / differences.length,
     pairedBootstrap: pairedBootstrapInterval(differences),
@@ -255,6 +273,7 @@ export function pairAgainst(
       pValue: exact.pValue,
       method: "exact-binomial",
     },
+    scenarioCluster: scenarioClusterReport(clusterPairs),
   };
 }
 

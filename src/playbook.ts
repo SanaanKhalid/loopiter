@@ -1,7 +1,8 @@
 /**
  * Structured playbook bullets and a deterministic curator merge.
- * The model proposes ADD, EDIT, and REMOVE. This module applies them.
- * Dedup compares normalized text. There is no embedding model in the SDK.
+ * The curator prompt asks for ADD only. The merge still applies EDIT and
+ * REMOVE when a caller sends them. Dedup compares normalized text.
+ * There is no embedding model in the SDK.
  */
 
 import { fail } from "./utils.js";
@@ -9,6 +10,15 @@ import { fail } from "./utils.js";
 export const PLAYBOOK_VERSION = 1;
 export const DEFAULT_MAX_REMOVAL_FRACTION = 0.5;
 export const SECTION_MAX_CODE_POINTS = 80;
+/** Bullets one curator update may add. Further ADD operations are ignored. */
+export const DEFAULT_MAX_ADDS = 8;
+/** A lesson longer than this is dropped by the curator lint. */
+export const DEFAULT_BULLET_WORDS = 40;
+/**
+ * Drop a bullet when harmful - helpful is at least this value.
+ * The default drops a bullet only when harmful exceeds helpful.
+ */
+export const DEFAULT_PRUNE_MARGIN = 1;
 const DEFAULT_MAX_OPERATIONS = 128;
 const DEFAULT_MAX_TEXT_LENGTH = 4_000;
 const MAX_JSON_DEPTH = 32;
@@ -19,12 +29,20 @@ const PLAYBOOK_SPACE = new Set(
 
 export const CURATOR_SYSTEM_PROMPT =
   "You are the curator. Return only a JSON object with an operations array. " +
-  "Do not return the playbook. " +
-  "Each operation is ADD, EDIT, or REMOVE. " +
-  'ADD is {"type":"ADD","section":"...","text":"..."}. ' +
-  'EDIT is {"type":"EDIT","id":"...","text":"..."} and may also include section. ' +
-  'REMOVE is {"type":"REMOVE","id":"..."}. ' +
-  "Use an existing bullet's id. Add a lesson only when the playbook does not already state it.";
+  "Do not return the playbook and do not rewrite it. " +
+  'Each operation is ADD: {"type":"ADD","section":"...","text":"..."}. ' +
+  "Add a lesson only when the playbook does not already state it. " +
+  "Each lesson is a general, behavioral, reusable rule of at most 40 words. " +
+  "Name the section by the app, API, or skill area, never by a task id. " +
+  "Ground truth, private data, and test details will not exist when the playbook is used, " +
+  "so a lesson must be something the agent can follow from what it sees. " +
+  "Do not copy ids or amounts from a trace. " +
+  "Do not tell the agent to add or write tests. " +
+  "Do not tell the agent to withhold or skip a final answer. " +
+  "Examples: " +
+  '{"type":"ADD","section":"lists","text":"Page through list endpoints until a page comes back empty."} ' +
+  '{"type":"ADD","section":"auth","text":"Read account credentials from the supervisor app before calling other apps."} ' +
+  '{"type":"ADD","section":"finish","text":"Call complete_task after the requested change is done."}';
 
 export interface PlaybookBullet {
   id: string;
@@ -53,6 +71,13 @@ export interface CuratorIgnore {
   reason: string;
 }
 
+export interface DroppedBullet {
+  index: number;
+  section: string;
+  text: string;
+  reason: string;
+}
+
 export interface CuratorMerge {
   playbook: Playbook;
   applied: number;
@@ -60,6 +85,8 @@ export interface CuratorMerge {
   rejected: boolean;
   rejectReason: string | null;
   ignored: CuratorIgnore[];
+  /** ADD bullets the lint refused, with the reason. */
+  dropped: DroppedBullet[];
 }
 
 export interface MergePlaybookOptions {
@@ -69,6 +96,10 @@ export interface MergePlaybookOptions {
   maxOperations?: number;
   /** Bullet text longer than this, in code points, is ignored. Default 4000. */
   maxTextLength?: number;
+  /** ADD operations kept after this count are ignored. Default 8. */
+  maxAdds?: number;
+  /** Ignore EDIT and REMOVE. The curator prompt asks for ADD only. Default false. */
+  addsOnly?: boolean;
 }
 
 export interface BulletFeedback {
@@ -125,6 +156,60 @@ export function normalizeBulletText(text: string): string {
 
 export function bulletTexts(bullets: readonly PlaybookBullet[]): string[] {
   return bullets.map((bullet) => bullet.text);
+}
+
+const TASK_LABEL = /\btask\s+[0-9a-f]{5,}\b/i;
+const TASK_SUFFIX = /\b[0-9a-f]{5,}_[0-9]+\b/i;
+const MIXED_HEX = /\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{6,}\b/i;
+const EVALUATOR_WORDING =
+  /private_data|ground[\s-]?truth|expected\s+(?:output|answer|null|result|value)|\bevaluator\b|\boracle\b|gold\s+(?:label|answer|output)/i;
+const TRACE_LITERAL = /\$\s?\d|\b\d{7,}\b|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|\b(?:usd|eur|gbp)\s*\d/i;
+const NOT_ACTIONABLE = /\b(?:add|write|create)\s+(?:a\s+|the\s+|some\s+)?(?:unit\s+)?tests?\b|\bunit\s+tests?\b/i;
+const ANSWER_GATING =
+  /only\s+pass\s+an\s+answer|\bwithhold\b|skip\s+passing|(?:do not|don't|never)\s+(?:pass|submit|give)\s+(?:a\s+|an\s+)?(?:final\s+)?answer|(?:do not|don't|never)\s+(?:call|use)\s+complete_task|only\s+(?:pass|call|submit)[\s\S]{0,80}complete_task\s+when|complete_task\s+when\s+the\s+task\s+expects|unless\s+the\s+task\s+expects|only\s+when\s+the\s+task\s+expects|skip\s+(?:the\s+)?(?:final\s+answer|complete_task)/i;
+
+export function taskIdLike(value: string): boolean {
+  return TASK_LABEL.test(value) || TASK_SUFFIX.test(value) || MIXED_HEX.test(value);
+}
+
+/** True when the bullet tells the agent to withhold or skip a final answer. */
+export function isAnswerGating(text: string): boolean {
+  return ANSWER_GATING.test(text);
+}
+
+/** Reason a new bullet should be dropped, or null when it can be kept. */
+export function lintPlaybookBullet(section: string, text: string): string | null {
+  if (taskIdLike(section)) return "task_section";
+  if (taskIdLike(text)) return "task_id";
+  if (EVALUATOR_WORDING.test(text)) return "evaluator_wording";
+  if (TRACE_LITERAL.test(text)) return "trace_literal";
+  if (NOT_ACTIONABLE.test(text)) return "not_actionable";
+  if (isAnswerGating(text)) return "answer_gating";
+  const words = text.trim().split(/\s+/).filter((word) => word.length > 0);
+  if (words.length > DEFAULT_BULLET_WORDS) return "word_limit";
+  return null;
+}
+
+/**
+ * Drop bullets whose harmful count exceeds the helpful count by `margin`.
+ * The default margin is 1, so a tie is kept.
+ */
+export function prunePlaybook(
+  playbook: Playbook,
+  options?: { margin?: number },
+): { playbook: Playbook; pruned: PlaybookBullet[] } {
+  const margin = options?.margin ?? DEFAULT_PRUNE_MARGIN;
+  assertLimit(margin, "prune margin");
+  const kept: PlaybookBullet[] = [];
+  const pruned: PlaybookBullet[] = [];
+  for (const bullet of playbook.bullets) {
+    if (bullet.harmful - bullet.helpful >= margin) pruned.push({ ...bullet });
+    else kept.push({ ...bullet });
+  }
+  return {
+    playbook: { version: PLAYBOOK_VERSION, nextId: playbook.nextId, bullets: kept },
+    pruned,
+  };
 }
 
 export function curatorUserPrompt(playbook: Playbook, lessons: string): string {
@@ -187,14 +272,19 @@ export function mergePlaybook(
   const fraction = options?.maxRemovalFraction ?? DEFAULT_MAX_REMOVAL_FRACTION;
   const maxOperations = options?.maxOperations ?? DEFAULT_MAX_OPERATIONS;
   const maxTextLength = options?.maxTextLength ?? DEFAULT_MAX_TEXT_LENGTH;
+  const maxAdds = options?.maxAdds ?? DEFAULT_MAX_ADDS;
+  const addsOnly = options?.addsOnly === true;
   assertFraction(fraction);
   assertLimit(maxOperations, "max operations");
   assertLimit(maxTextLength, "max text length");
+  assertLimit(maxAdds, "max adds");
   const source = clonePlaybook(playbook);
   const bullets = source.bullets.map((bullet) => ({ ...bullet }));
   let nextId = source.nextId;
   const ignored: CuratorIgnore[] = [];
+  const dropped: DroppedBullet[] = [];
   let applied = 0;
+  let added = 0;
   const incumbentIds = new Set(source.bullets.map((bullet) => bullet.id));
   const removedIds = new Set<string>();
 
@@ -209,11 +299,25 @@ export function mergePlaybook(
       continue;
     }
     const operation = parsed.operation;
+    if (addsOnly && operation.type !== "ADD") {
+      ignored.push({ index, reason: "not_add" });
+      continue;
+    }
     if ((operation.type === "ADD" || operation.type === "EDIT") && codePointLength(operation.text) > maxTextLength) {
       ignored.push({ index, reason: "too_long" });
       continue;
     }
     if (operation.type === "ADD") {
+      if (added >= maxAdds) {
+        ignored.push({ index, reason: "add_cap" });
+        continue;
+      }
+      const lint = lintPlaybookBullet(operation.section, operation.text);
+      if (lint) {
+        ignored.push({ index, reason: lint });
+        dropped.push({ index, section: operation.section, text: operation.text, reason: lint });
+        continue;
+      }
       const key = normalizeBulletText(operation.text);
       if (textOwners(bullets).has(key)) {
         ignored.push({ index, reason: "duplicate" });
@@ -230,6 +334,7 @@ export function mergePlaybook(
         seeded: false,
       });
       applied += 1;
+      added += 1;
       continue;
     }
     if (operation.type === "EDIT") {
@@ -269,6 +374,7 @@ export function mergePlaybook(
       rejected: true,
       rejectReason: "max_removal",
       ignored,
+      dropped,
     };
   }
   return {
@@ -278,6 +384,7 @@ export function mergePlaybook(
     rejected: false,
     rejectReason: null,
     ignored,
+    dropped,
   };
 }
 
@@ -296,6 +403,7 @@ export function applyCuratorText(
       rejected: false,
       rejectReason: null,
       ignored: [{ index: -1, reason: "malformed_response" }],
+      dropped: [],
     };
   }
   return mergePlaybook(playbook, operations.operations, options);

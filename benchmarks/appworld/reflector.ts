@@ -3,15 +3,112 @@
  * The cap is Unicode code points of the system text plus the user text.
  */
 
-export const DEFAULT_REFLECTOR_PROMPT_CHARS = 48_000;
+export const DEFAULT_REFLECTOR_PROMPT_CHARS = 96_000;
 export const REFLECTOR_PROMPT_CHARS_MAX = 2_000_000;
+/**
+ * Minimum code points reserved for one task when the prompt budget can hold
+ * that much for every task. A tighter budget keeps the weighted split.
+ */
+export const DEFAULT_REFLECTOR_TASK_FLOOR = 1_200;
 /** Head-and-tail cap for one stored action, output, or check message. */
 export const STORED_TRACE_FIELD_CHARS = 4_000;
 
 export const OMITTED = "\n[...omitted...]\n";
 
 export const REFLECTOR_SYSTEM =
-  "You are the reflector. Read each train task. You will see the agent's code, the environment output, and the requirement checks that passed or failed. Write short lessons about the failures and the successes. Plain text only.";
+  "You are the reflector. Read each train task. You will see the agent's code, the environment output, and the requirement checks that passed or failed. " +
+  'Return only JSON: {"tasks":[{"taskId":"...","error":"...","rootCause":"...","correctApproach":"...","keyInsight":"...","bullets":[{"id":"...","tag":"helpful"}]}]}. ' +
+  "tag is helpful, harmful, or neutral for a playbook bullet this task used. " +
+  "Phrase every field in terms the agent could observe. Do not mention private_data, ground truth, or expected outputs.";
+
+const EVALUATOR_LINE =
+  /private_data|ground[\s-]?truth|expected\s+(?:output|answer|null|result|value)/i;
+
+export interface ReflectionBulletTag {
+  id: string;
+  tag: "helpful" | "harmful" | "neutral";
+}
+
+export interface ReflectionTask {
+  taskId: string;
+  error: string;
+  rootCause: string;
+  correctApproach: string;
+  keyInsight: string;
+  bullets: ReflectionBulletTag[];
+}
+
+/** Drop lines that carry evaluator-only fields. Text without those phrases is unchanged. */
+export function stripEvaluatorDetail(text: string): string {
+  if (!EVALUATOR_LINE.test(text)) return text;
+  return text
+    .split("\n")
+    .filter((line) => !EVALUATOR_LINE.test(line))
+    .join("\n")
+    .trim();
+}
+
+/**
+ * Read a structured reflection. Null when the text is not that JSON object.
+ * The lesson text omits task ids and evaluator-only lines.
+ */
+export function parseReflection(text: string): { tasks: ReflectionTask[]; lessons: string } | null {
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start < 0 || end < start) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text.slice(start, end + 1)) as unknown;
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const tasks = (parsed as { tasks?: unknown }).tasks;
+  if (!Array.isArray(tasks)) return null;
+  const parsedTasks: ReflectionTask[] = [];
+  for (const item of tasks) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const row = item as Record<string, unknown>;
+    const taskId = typeof row.taskId === "string" ? row.taskId : "";
+    const bullets: ReflectionBulletTag[] = [];
+    if (Array.isArray(row.bullets)) {
+      for (const mark of row.bullets) {
+        if (!mark || typeof mark !== "object" || Array.isArray(mark)) continue;
+        const tag = (mark as { tag?: unknown }).tag;
+        const id = (mark as { id?: unknown }).id;
+        if (typeof id !== "string" || (tag !== "helpful" && tag !== "harmful" && tag !== "neutral"))
+          continue;
+        bullets.push({ id, tag });
+      }
+    }
+    parsedTasks.push({
+      taskId,
+      error: fieldText(row.error),
+      rootCause: fieldText(row.rootCause),
+      correctApproach: fieldText(row.correctApproach),
+      keyInsight: fieldText(row.keyInsight),
+      bullets,
+    });
+  }
+  if (parsedTasks.length === 0) return null;
+  const lessons = parsedTasks
+    .map((task) => {
+      const lines = [
+        task.error ? `Error: ${task.error}` : "",
+        task.rootCause ? `Root cause: ${task.rootCause}` : "",
+        task.correctApproach ? `Correct approach: ${task.correctApproach}` : "",
+        task.keyInsight ? `Key insight: ${task.keyInsight}` : "",
+      ].filter((line) => line.length > 0);
+      return lines.join("\n");
+    })
+    .filter((block) => block.length > 0)
+    .join("\n\n");
+  return { tasks: parsedTasks, lessons: stripEvaluatorDetail(lessons) };
+}
+
+function fieldText(value: unknown): string {
+  return typeof value === "string" ? stripEvaluatorDetail(value) : "";
+}
 
 export interface ReflectorStep {
   action: string;
@@ -64,17 +161,28 @@ export function fitText(text: string, budget: number): string {
 
 export function assembleReflectorPrompt(
   tasks: readonly ReflectorTask[],
-  options?: { maxChars?: number },
+  options?: { maxChars?: number; minTaskChars?: number; bullets?: readonly { id: string; section: string; text: string }[] },
 ): ReflectorPrompt {
   const maxChars = options?.maxChars ?? DEFAULT_REFLECTOR_PROMPT_CHARS;
+  const minTaskChars = options?.minTaskChars ?? DEFAULT_REFLECTOR_TASK_FLOOR;
   if (!Number.isSafeInteger(maxChars) || maxChars < 1 || maxChars > REFLECTOR_PROMPT_CHARS_MAX) {
     throw new Error(
       `Reflector prompt cap must be an integer from 1 to ${REFLECTOR_PROMPT_CHARS_MAX}.`,
     );
   }
+  if (!Number.isSafeInteger(minTaskChars) || minTaskChars < 0)
+    throw new Error("Reflector per-task floor must be a non-negative integer.");
   const system = codePoints(REFLECTOR_SYSTEM) <= maxChars ? REFLECTOR_SYSTEM : fitText(REFLECTOR_SYSTEM, maxChars);
-  const user = renderTasks(orderTasks(tasks), maxChars - codePoints(system));
-  return { system, user };
+  const bulletText = formatBullets(options?.bullets ?? []);
+  const userBudget = maxChars - codePoints(system);
+  const userBody = renderTasks(orderTasks(tasks), Math.max(0, userBudget - codePoints(bulletText) - (bulletText ? 2 : 0)), minTaskChars);
+  const user = bulletText && userBody ? `${bulletText}\n\n${userBody}` : bulletText || userBody;
+  return { system, user: codePoints(user) <= userBudget ? user : fitText(user, userBudget) };
+}
+
+function formatBullets(bullets: readonly { id: string; section: string; text: string }[]): string {
+  if (bullets.length === 0) return "";
+  return ["Playbook bullets:", ...bullets.map((bullet) => `${bullet.id} [${bullet.section}] ${bullet.text}`)].join("\n");
 }
 
 export function reflectorPromptSize(prompt: ReflectorPrompt): number {
@@ -91,7 +199,7 @@ function orderTasks(tasks: readonly ReflectorTask[]): ReflectorTask[] {
   });
 }
 
-function renderTasks(tasks: readonly ReflectorTask[], budget: number): string {
+function renderTasks(tasks: readonly ReflectorTask[], budget: number, floor = 0): string {
   if (budget <= 0) return "";
   if (tasks.length === 0) return fitText("No train tasks.", budget);
   const full = tasks.map((task) => renderTask(task, Number.MAX_SAFE_INTEGER));
@@ -103,7 +211,10 @@ function renderTasks(tasks: readonly ReflectorTask[], budget: number): string {
   const bodyBudget = Math.max(0, budget - gaps);
   // A failed task weighs three times a success so its trace and checks survive first.
   const weights = tasks.map((task) => (task.success ? 1 : 3));
-  let shares = allocate(weights, bodyBudget);
+  const useFloor = floor > 0 && tasks.length * floor <= bodyBudget;
+  let shares = useFloor
+    ? allocate(weights, bodyBudget - tasks.length * floor).map((extra) => floor + extra)
+    : allocate(weights, bodyBudget);
   let spare = 0;
   for (let index = 0; index < tasks.length; index += 1) {
     const need = codePoints(full[index] ?? "");

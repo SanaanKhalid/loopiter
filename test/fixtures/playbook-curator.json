@@ -1,6 +1,6 @@
 {
   "prompt": {
-    "system": "You are the curator. Return only a JSON object with an operations array. Do not return the playbook. Each operation is ADD, EDIT, or REMOVE. ADD is {\"type\":\"ADD\",\"section\":\"...\",\"text\":\"...\"}. EDIT is {\"type\":\"EDIT\",\"id\":\"...\",\"text\":\"...\"} and may also include section. REMOVE is {\"type\":\"REMOVE\",\"id\":\"...\"}. Use an existing bullet's id. Add a lesson only when the playbook does not already state it.",
+    "system": "You are the curator. Return only a JSON object with an operations array. Do not return the playbook and do not rewrite it. Each operation is ADD: {\"type\":\"ADD\",\"section\":\"...\",\"text\":\"...\"}. Add a lesson only when the playbook does not already state it. Each lesson is a general, behavioral, reusable rule of at most 40 words. Name the section by the app, API, or skill area, never by a task id. Ground truth, private data, and test details will not exist when the playbook is used, so a lesson must be something the agent can follow from what it sees. Do not copy ids or amounts from a trace. Do not tell the agent to add or write tests. Do not tell the agent to withhold or skip a final answer. Examples: {\"type\":\"ADD\",\"section\":\"lists\",\"text\":\"Page through list endpoints until a page comes back empty.\"} {\"type\":\"ADD\",\"section\":\"auth\",\"text\":\"Read account credentials from the supervisor app before calling other apps.\"} {\"type\":\"ADD\",\"section\":\"finish\",\"text\":\"Call complete_task after the requested change is done.\"}",
     "lessons": "Lists were truncated.",
     "playbook": {
       "version": 1,
@@ -1094,7 +1094,7 @@
       "name": "text-at-the-length-limit",
       "maxTextLength": 8,
       "input": [],
-      "operations": [{ "type": "ADD", "section": "lessons", "text": "12345678" }],
+      "operations": [{ "type": "ADD", "section": "lessons", "text": "abcdefgh" }],
       "expect": {
         "rejected": false,
         "rejectReason": null,
@@ -1106,7 +1106,7 @@
           {
             "id": "b-00001",
             "section": "lessons",
-            "text": "12345678",
+            "text": "abcdefgh",
             "helpful": 0,
             "harmful": 0,
             "seeded": false

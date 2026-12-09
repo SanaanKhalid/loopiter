@@ -889,7 +889,7 @@ class AcceptanceGateTest(unittest.TestCase):
         self.assertNotIn(encoded, changed)
         self.assertEqual(trim_partial_redaction_marker("Bearer [re"), "Bearer ")
         self.assertEqual(trim_partial_redaction_marker("done [redacted]"), "done [redacted]")
-        summary = rejection_summary("a" * 230 + "Bearer [redacted]TAIL")
+        summary = rejection_summary("a" * (REJECTION_SUMMARY_LIMIT - 10) + "Bearer [redacted]TAIL")
         self.assertFalse(summary.endswith(("[re", "[red", "[reda")))
         self.assertNotIn("TAIL", summary)
         alphabet = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -938,12 +938,12 @@ class AcceptanceGateTest(unittest.TestCase):
             loopiter.fingerprint({"label": "café"}),
             "980621f334b0074835b912bdd9b6df41498b76781d00c7442a50773041092463",
         )
-        summary = rejection_summary(("é" * 100) + "😀" + ("é" * 200))
+        summary = rejection_summary(("é" * 100) + "😀" + ("é" * REJECTION_SUMMARY_LIMIT))
         self.assertEqual(len(summary), REJECTION_SUMMARY_LIMIT)
         self.assertIn("😀", summary)
         self.assertEqual(
             rejection_proposal_key(summary),
-            "0fbdb686fff3efdad592898986f1bca090249332783de2a8053fd30812be27ce",
+            "8a0fed834d3f1ec7944b3a1ed7f1a742fb78b53b02b5a3dcbee1a9476fb792ab",
         )
 
     def test_rejection_summary_redacts_secrets_before_it_is_cut(self):
@@ -957,7 +957,7 @@ class AcceptanceGateTest(unittest.TestCase):
         self.assertNotIn(harness_key, summary)
         self.assertIn("[redacted]", summary)
         secret = "zq-planted-secret-token"
-        lead = 230 - len('{"note":"')
+        lead = REJECTION_SUMMARY_LIMIT - len('{"note":"') - 12
         straddling = rejection_summary(
             {"note": ("a" * lead) + secret + "tail"},
             [secret],

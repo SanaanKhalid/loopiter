@@ -38,6 +38,30 @@ Held-out ids are not passed to propose, reflect, or curate.
 
 `--rounds` defaults to 1. A value greater than 1 runs that many playbook rounds through `improvePlaybook` instead of the single controller cycle. `--round-train-scenarios` lists one positive scenario count per round, for example `30,20,10`, and the list length must equal `--rounds`. The counts do not have to shrink. Any positive integers of that length are accepted. With one round, omit it and keep using `--train-scenarios`. Each count is sampled from the seeded train split and does not overlap validation, audit, or held-out. Later rounds take scenarios that earlier rounds did not use. When the unused remainder is smaller than the next count, that round continues from the start of the same seeded order, so a scenario can be trained again. A count larger than the train pool is rejected before any episode is scored. On a challenge-source run the pool is `--train-scenarios`. Raise that pool to at least the sum of the schedule when every round should be fresh. Each round reflects and curates from its own train traces and gates the candidate against the current best on the validation set. Only an accepted playbook is the base for the next round. After the last round, audit and held-out run once on the playbook those rounds kept, against the same baseline comparison as a single cycle. The report lists each finished round's train count, verdict, gate decision, and stop reason. `--resume` cannot continue a multi-round playbook run. Start a new report directory. A multi-round run does not load rejected edits from an earlier decision file.
 
+The reflector prompt default is 96,000 code points, with a per-task floor of 1,200 when the budget can hold it. The reflector is asked for JSON: an error, a root cause, a correct approach, a key insight, and a helpful, harmful, or neutral tag for each playbook bullet the task used. Evaluator-only lines are removed before that text is shown to the curator. The curator prompt asks for ADD-only rules. A lint drops bullets that name a task id, mention evaluator-only fields, copy a literal id or amount, tell the agent to write tests, or tell the agent to withhold a final answer. Dropped bullets are stored on the decision. At most 8 bullets are added (`--max-adds`). Bullets whose harmful count exceeds the helpful count are removed.
+
+`--playbook-placement system` is the default and appends the bullets to the system turn. `user` puts the same bullets in a user-turn notes block. Both include a line that says to read the playbook first and apply the matching sections. `--step-ratio` defaults to 0.9. A candidate whose validation mean steps fall below that ratio times the baseline mean is not served, and the ratio is stored on the decision. `--playbook-model` selects the reflector and curator deployment. When it is omitted, those calls use the agent model. Spend for every call, including those, is accounted with the single `LOOPITER_BENCH_PRICE_INPUT_PER_1M`, `LOOPITER_BENCH_PRICE_CACHED_INPUT_PER_1M`, and `LOOPITER_BENCH_PRICE_OUTPUT_PER_1M` rate card. A deployment name that differs from the agent model is refused unless `--playbook-model-same-rate-card` is also set. That flag confirms the other deployment bills at those same rates. The same deployment name does not need the flag.
+
+`--train` and `--dev` select official train and dev tasks. The value is `all` or a positive count. They are only used with `--source official`. When both are omitted, the pilot split is unchanged.
+
+`--cross-fit` splits a task pool into two folds by scenario. It runs the baseline on every task for `--baseline-repeats` (default 2), learns one playbook from the other fold's baseline rollouts, and scores that playbook on the held-out fold with system placement for `--system-repeats` (default 2) and user placement for `--user-repeats` (default 0). The acceptance gate runs in shadow on each held-out fold and is recorded, not used to choose the playbook. Spend still goes through `--hard-cap-usd`, `--warn-usd`, and the price variables. Episodes, the report, and `cross-fit.json` are written under `--report-dir`.
+
+```sh
+node dist/benchmarks/appworld/run.js \
+  --source official \
+  --cross-fit \
+  --train all \
+  --dev all \
+  --baseline-repeats 2 \
+  --system-repeats 2 \
+  --user-repeats 1 \
+  --hard-cap-usd <usd> \
+  --warn-usd <usd> \
+  --report-dir <report-dir>
+```
+
+`--bundle-reports --report-dir <report-dir>` writes `<report-dir>.tar.gz` next to that directory. Pass `--bundle-path` to choose the archive path. The archive is the way to copy `episodes.jsonl` and the other report files off a machine.
+
 ## Commands
 
 Estimate, no model calls and no task data. Prices come from the environment:

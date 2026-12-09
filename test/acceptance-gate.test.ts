@@ -1042,7 +1042,7 @@ test("rejection summaries redact shaped tokens, case changes, and a cut marker",
   assert.equal(changed.includes(Buffer.from(secret).toString("base64")), false);
   assert.equal(trimPartialRedactionMarker("Bearer [re"), "Bearer ");
   assert.equal(trimPartialRedactionMarker("done [redacted]"), "done [redacted]");
-  const summary = rejectionSummary(`${"a".repeat(230)}Bearer [redacted]TAIL`);
+  const summary = rejectionSummary(`${"a".repeat(REJECTION_SUMMARY_LIMIT - 10)}Bearer [redacted]TAIL`);
   assert.equal(summary.endsWith("[re") || summary.endsWith("[red") || summary.endsWith("[reda"), false);
   assert.equal(summary.includes("TAIL"), false);
   const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -1062,12 +1062,12 @@ test("proposal digests match for non-ASCII text and negative zero", () => {
     "f338757d02e796c3b5e7a1b5680d57e7186b13c6ee7664d4c3ed2f732c96d464",
   );
   assert.equal(rejectionProposalKey(-0), rejectionProposalKey(0));
-  const summary = rejectionSummary(`${"é".repeat(100)}😀${"é".repeat(200)}`);
+  const summary = rejectionSummary(`${"é".repeat(100)}😀${"é".repeat(REJECTION_SUMMARY_LIMIT)}`);
   assert.equal([...summary].length, REJECTION_SUMMARY_LIMIT);
   assert.equal(summary.includes("😀"), true);
   assert.equal(
     rejectionProposalKey(summary),
-    "0fbdb686fff3efdad592898986f1bca090249332783de2a8053fd30812be27ce",
+    "8a0fed834d3f1ec7944b3a1ed7f1a742fb78b53b02b5a3dcbee1a9476fb792ab",
   );
 });
 
@@ -1082,7 +1082,7 @@ test("a rejection summary redacts secrets before it is cut", () => {
   assert.equal(summary.includes(harnessKey), false);
   assert.match(summary, /\[redacted\]/);
   const secret = "zq-planted-secret-token";
-  const lead = 230 - '{"note":"'.length;
+  const lead = REJECTION_SUMMARY_LIMIT - '{"note":"'.length - 12;
   const straddling = rejectionSummary(
     { note: `${"a".repeat(lead)}${secret}tail` },
     [secret],

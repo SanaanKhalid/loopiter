@@ -31,7 +31,10 @@ import {
   bulletTexts,
   curatorUserPrompt,
   fitPlaybook,
+  isAnswerGating,
   loadPlaybook,
+  prunePlaybook,
+  recordBulletFeedback,
   serializePlaybook,
   type CuratorMerge,
   type Playbook,
@@ -54,7 +57,13 @@ import {
 } from "./constants.js";
 import { assignRoundTrain, type RoundTrainAssignment } from "./splits.js";
 import type { EnvClient } from "./env.js";
-import { appendSystem, playbookBlock, taskCredentialValue, type ChatMessage, type TaskView } from "./messages.js";
+import {
+  placePlaybook,
+  taskCredentialValue,
+  type ChatMessage,
+  type PlaybookPlacement,
+  type TaskView,
+} from "./messages.js";
 import {
   BudgetedModel,
   CapStop,
@@ -66,7 +75,10 @@ import { redactStoredText, runEpisode, type EpisodeResult, type EpisodeSplit } f
 import {
   assembleReflectorPrompt,
   DEFAULT_REFLECTOR_PROMPT_CHARS,
+  DEFAULT_REFLECTOR_TASK_FLOOR,
   fitText,
+  parseReflection,
+  stripEvaluatorDetail,
   STORED_TRACE_FIELD_CHARS,
   type ReflectorCheck,
   type ReflectorStep,
@@ -120,6 +132,7 @@ export interface PlaybookEvidence {
       rejected: boolean;
       rejectReason: string | null;
       ignored: { index: number; reason: string }[];
+      dropped: { index: number; section: string; text: string; reason: string }[];
     };
   };
   decision: {
@@ -133,6 +146,10 @@ export interface PlaybookEvidence {
     audit: PlaybookSplitDecision | null;
     /** Refused edits, including those loaded from an earlier decision file. */
     rejections: RejectionLedger;
+    /** Mean-step guard on validation. Null when validation was not scored. */
+    stepGuard?: StepGuardResult | null;
+    /** Bullets that tell the agent to withhold a final answer. */
+    answerGating?: { rejected: boolean; bullets: string[] } | null;
     /** Present when the playbook ran more than one round. */
     rounds?: PlaybookRoundReport[];
     stopReason?: string;
@@ -206,14 +223,25 @@ export function hashPlaybookBullets(bullets: readonly PlaybookBullet[]): string 
   return sha256Text(JSON.stringify(bullets));
 }
 
+export const DEFAULT_STEP_RATIO = 0.9;
+
+export interface StepGuardResult {
+  ratio: number;
+  baselineMean: number | null;
+  candidateMean: number | null;
+  rejected: boolean;
+}
+
 function mergeRecord(merge: CuratorMerge | null): PlaybookEvidence["candidate"]["merge"] {
-  if (!merge) return { applied: 0, removed: 0, rejected: false, rejectReason: null, ignored: [] };
+  if (!merge)
+    return { applied: 0, removed: 0, rejected: false, rejectReason: null, ignored: [], dropped: [] };
   return {
     applied: merge.applied,
     removed: merge.removed,
     rejected: merge.rejected,
     rejectReason: merge.rejectReason,
     ignored: merge.ignored,
+    dropped: merge.dropped,
   };
 }
 
@@ -303,14 +331,42 @@ function curatorPrompt(
   lessons: string,
   rejections: RejectionLedger,
   secrets: readonly string[],
+  notes: readonly string[] = [],
 ): string {
   const body = curatorUserPrompt(current, lessons);
   const refused = rejections.entries
-    .filter((entry) => entry.summary.length > 0)
-    .map((entry) => `${redactStoredText(entry.summary, secrets)} (${entry.reason})`)
-    .join("\n");
-  if (refused.length === 0) return body;
-  return `${body}\n\nDo not repeat a rejected edit:\n${refused}`;
+    .filter((entry) => entry.summary.length > 0 || (entry.brokenTasks ?? []).length > 0)
+    .map((entry) => {
+      const broken = entry.brokenTasks ?? [];
+      const tasks = broken.length > 0 ? broken.join(", ") : "none recorded";
+      const summary = entry.summary.length > 0 ? redactStoredText(entry.summary, secrets) : "";
+      return `Reason: ${entry.reason}\nValidation tasks broken: ${tasks}\nRejected playbook:\n${summary}`;
+    });
+  const extra = [...refused, ...notes.map((note) => redactStoredText(note, secrets)).filter((note) => note.length > 0)];
+  if (extra.length === 0) return body;
+  return `${body}\n\nDo not repeat a rejected edit:\n${extra.join("\n\n")}`;
+}
+
+export function answerGatingBullets(bullets: readonly PlaybookBullet[]): string[] {
+  return bullets.filter((bullet) => isAnswerGating(bullet.text)).map((bullet) => bullet.text);
+}
+
+export function stepRatioGuard(
+  baselineSteps: readonly number[],
+  candidateSteps: readonly number[],
+  ratio = DEFAULT_STEP_RATIO,
+): StepGuardResult {
+  const mean = (values: readonly number[]) =>
+    values.length === 0 ? null : values.reduce((sum, value) => sum + value, 0) / values.length;
+  const baselineMean = mean(baselineSteps);
+  const candidateMean = mean(candidateSteps);
+  const rejected =
+    baselineMean !== null &&
+    candidateMean !== null &&
+    baselineMean > 0 &&
+    ratio > 0 &&
+    candidateMean < ratio * baselineMean;
+  return { ratio, baselineMean, candidateMean, rejected };
 }
 
 function row(taskId: string, occurredAt: string): DatasetRow {
@@ -470,6 +526,20 @@ export async function runPlaybookGate(input: {
   secrets?: readonly string[];
   /** Discard a merge that removes more than this share of the current bullets. Default 0.5. */
   maxRemovalFraction?: number;
+  /** Reflector and curator model. Omitted uses the agent model. */
+  playbookModel?: ChatModel;
+  /** Where the served playbook is placed. Default `system`. */
+  placement?: PlaybookPlacement;
+  /** Reject a candidate whose validation mean steps fall below this times the baseline. Default 0.9. */
+  stepRatio?: number;
+  /** ADD operations kept from one curator response. Default 8. */
+  maxAdds?: number;
+  /** Per-task floor for the reflector prompt, in code points. */
+  minTaskChars?: number;
+  /** Prune when harmful - helpful is at least this value. Default 1. */
+  pruneMargin?: number;
+  /** Extra refusal notes shown to the next curator. */
+  guardNotes?: readonly string[];
 }): Promise<PlaybookGate> {
   const harnessSecrets = resolveHarnessSecrets(input.secrets);
   const episodeSecrets = input.secrets !== undefined ? { secrets: harnessSecrets } : {};
@@ -558,37 +628,28 @@ export async function runPlaybookGate(input: {
         // Trajectories stay on these optimization ids. Held-out rows are not included.
         tasks.push(reflectorTask(episode, secrets));
       });
-      const prompt = assembleReflectorPrompt(tasks, {
-        maxChars: input.reflectorPromptChars ?? DEFAULT_REFLECTOR_PROMPT_CHARS,
-      });
-      const lessons = await input.model.complete(
-        [
-          { role: "system", content: prompt.system },
-          { role: "user", content: prompt.user },
-        ],
-        callContext(context, input.signal),
-      );
       const current = loadPlaybook((await registry.current()).artifact);
-      const curated = await input.model.complete(
-        [
-          { role: "system", content: CURATOR_SYSTEM_PROMPT },
-          { role: "user", content: curatorPrompt(current, lessons.text, priorRejections, summarySecrets) },
-        ],
-        callContext(context, input.signal),
-      );
-      const merged = applyCuratorText(
-        current,
-        curated.text,
-        input.maxRemovalFraction === undefined ? undefined : { maxRemovalFraction: input.maxRemovalFraction },
-      );
-      const fitted = fitPlaybook(merged.playbook, PLAYBOOK_BULLETS_MAX, current);
-      reflectorText = lessons.text;
-      curatorText = curated.text;
-      curatorMerge = merged;
+      const curated = await reflectAndCurate({
+        tasks,
+        playbook: current,
+        model: input.playbookModel ?? input.model,
+        secrets: summarySecrets,
+        rejections: priorRejections,
+        notes: input.guardNotes ?? [],
+        call: callContext(context, input.signal),
+        reflectorPromptChars: input.reflectorPromptChars,
+        minTaskChars: input.minTaskChars,
+        maxAdds: input.maxAdds,
+        maxRemovalFraction: input.maxRemovalFraction,
+        pruneMargin: input.pruneMargin,
+      });
+      const fitted = curated.playbook;
+      reflectorText = curated.reflectorText;
+      curatorText = curated.curatorText;
+      curatorMerge = curated.merge;
       const encoded = encodePlaybook(fitted);
       if (
-        merged.rejected ||
-        merged.applied === 0 ||
+        curated.merge.rejected ||
         serializePlaybook(fitted) === serializePlaybook(current) ||
         ledgerBlocks(priorRejections, rejectionProposalKey(encoded))
       ) {
@@ -603,7 +664,7 @@ export async function runPlaybookGate(input: {
     evaluateBatch: async (batch, context) => {
       const playbook = loadPlaybook(batch.change);
       const bullets = bulletTexts(playbook.bullets);
-      const extra = playbookBlock(bullets);
+      const placement = input.placement ?? "system";
       const cases = [];
       for (const example of batch.examples) {
         const taskId = taskIdOf(example);
@@ -643,7 +704,7 @@ export async function runPlaybookGate(input: {
             arm: "playbook",
             split: batch.partition,
             maxSteps: input.maxSteps,
-            messagesFor: async (task) => appendSystem(await input.baselineMessages(task), extra),
+            messagesFor: async (task) => placePlaybook(await input.baselineMessages(task), bullets, placement),
             context: callContext(context, input.signal),
             ...episodeSecrets,
           },
@@ -718,11 +779,26 @@ export async function runPlaybookGate(input: {
     guard += 1;
     if (guard > 500) throw new Error("Playbook controller did not finish.");
   }
-  const accepted = !halted.cap && result.state === "completed";
+  let accepted = !halted.cap && result.state === "completed";
   const candidateId = result.candidateIds[0];
   if (candidateId) {
     const candidate = await loop.getCandidate(candidateId);
     if (candidate) proposed = loadPlaybook(candidate.proposedChange);
+  }
+  const gatingBullets = answerGatingBullets(proposed.bullets);
+  const scoredEpisodes = [...(input.priorEpisodes ?? []), ...episodes];
+  const stepGuard = stepRatioGuard(
+    stepsFor(scoredEpisodes, incumbent, "validation"),
+    stepsFor(scoredEpisodes, "playbook", "validation"),
+    input.stepRatio ?? DEFAULT_STEP_RATIO,
+  );
+  let guardReason: string | null = null;
+  if (!halted.cap && gatingBullets.length > 0) {
+    accepted = false;
+    guardReason = "answer_gating";
+  } else if (accepted && stepGuard.rejected) {
+    accepted = false;
+    guardReason = "step_ratio";
   }
   const servedSeed = !halted.cap && !accepted && seedPlaybook.bullets.length > 0;
   const servedBaseline = !servedSeed && (halted.cap || !accepted || servedIsBaseline(proposed.bullets));
@@ -741,6 +817,17 @@ export async function runPlaybookGate(input: {
     tx.get("coordination", targetKey),
   );
   const rejections = loadRejectionLedger(coordination?.data.rejections ?? priorRejections);
+  const validation = splitDecision(
+    validationComparison,
+    policy.objective.minimumValidationDecisive ?? null,
+    acceptance?.split === "validation" ? acceptance : undefined,
+  );
+  const broken = (validation?.paired ?? [])
+    .filter((row) => row.candidate < row.baseline)
+    .map((row) => row.id);
+  const lastRejection = rejections.entries[rejections.entries.length - 1];
+  if (lastRejection && lastRejection.brokenTasks.length === 0 && broken.length > 0)
+    lastRejection.brokenTasks = broken;
   const evidence: PlaybookEvidence = {
     candidate: {
       bullets: proposed.bullets,
@@ -751,22 +838,20 @@ export async function runPlaybookGate(input: {
       merge: mergeRecord(curatorMerge),
     },
     decision: {
-      state: halted.cap ? "failed" : result.state,
-      reason: halted.cap ? halted.capReason : result.reason,
+      state: halted.cap ? "failed" : guardReason ? "no_improvement" : result.state,
+      reason: halted.cap ? halted.capReason : guardReason ?? result.reason,
       servedBaseline,
       incumbent,
       required: policy.objective.minimumValidationDecisive ?? null,
-      validation: splitDecision(
-        validationComparison,
-        policy.objective.minimumValidationDecisive ?? null,
-        acceptance?.split === "validation" ? acceptance : undefined,
-      ),
+      validation,
       audit: splitDecision(
         stored?.data.audit,
         policy.objective.minimumAuditDecisive ?? null,
         acceptance?.split === "audit" ? acceptance : undefined,
       ),
       rejections,
+      stepGuard,
+      answerGating: { rejected: gatingBullets.length > 0, bullets: gatingBullets },
     },
   };
   return {
@@ -782,7 +867,7 @@ export async function runPlaybookGate(input: {
 }
 
 /** Same acceptance settings as the single-cycle playbook policy. */
-function playbookAcceptanceGate(): {
+export function playbookAcceptanceGate(): {
   minimumEffect: number;
   confidence: number;
   samples: number;
@@ -814,11 +899,105 @@ function ledgerStop(model: ChatModel): CapStop | null {
 }
 
 function mergeIsUnchanged(before: Playbook, merged: CuratorMerge): boolean {
-  return (
-    merged.rejected ||
-    merged.applied === 0 ||
-    serializePlaybook(merged.playbook) === serializePlaybook(before)
+  return merged.rejected || serializePlaybook(merged.playbook) === serializePlaybook(before);
+}
+
+function stepsFor(episodes: readonly EpisodeResult[], arm: ArmName, split: string): number[] {
+  return episodes
+    .filter(
+      (episode) =>
+        episode.arm === arm &&
+        episode.split === split &&
+        !episode.incomplete &&
+        episode.stopReason !== "error",
+    )
+    .map((episode) => episode.steps);
+}
+
+export async function reflectAndCurate(input: {
+  tasks: readonly ReflectorTask[];
+  playbook: Playbook;
+  model: ChatModel;
+  secrets: readonly string[];
+  rejections: RejectionLedger;
+  notes?: readonly string[];
+  call?: ModelCallContext;
+  reflectorPromptChars?: number | undefined;
+  minTaskChars?: number | undefined;
+  maxAdds?: number | undefined;
+  maxRemovalFraction?: number | undefined;
+  pruneMargin?: number | undefined;
+}): Promise<{
+  playbook: Playbook;
+  reflectorText: string;
+  curatorText: string;
+  lessons: string;
+  merge: CuratorMerge;
+  marks: { id: string; helpful?: number; harmful?: number }[];
+  tokens: number;
+}> {
+  const prompt = assembleReflectorPrompt(input.tasks, {
+    maxChars: input.reflectorPromptChars ?? DEFAULT_REFLECTOR_PROMPT_CHARS,
+    minTaskChars: input.minTaskChars ?? DEFAULT_REFLECTOR_TASK_FLOOR,
+    bullets: input.playbook.bullets.map((bullet) => ({
+      id: bullet.id,
+      section: bullet.section,
+      text: bullet.text,
+    })),
+  });
+  const call = input.call;
+  const lessons = await input.model.complete(
+    [
+      { role: "system", content: prompt.system },
+      { role: "user", content: prompt.user },
+    ],
+    call,
   );
+  const parsed = parseReflection(lessons.text);
+  const lessonText = parsed ? parsed.lessons : stripEvaluatorDetail(lessons.text);
+  const marks = parsed
+    ? parsed.tasks.flatMap((task) =>
+        task.bullets
+          .filter((bullet) => bullet.tag !== "neutral")
+          .map((bullet) =>
+            bullet.tag === "helpful"
+              ? { id: bullet.id, helpful: 1 }
+              : { id: bullet.id, harmful: 1 },
+          ),
+      )
+    : [];
+  let prepared = input.playbook;
+  if (marks.length > 0) prepared = recordBulletFeedback(prepared, marks).playbook;
+  if (marks.length > 0 || input.pruneMargin !== undefined)
+    prepared = prunePlaybook(
+      prepared,
+      input.pruneMargin === undefined ? undefined : { margin: input.pruneMargin },
+    ).playbook;
+  const curated = await input.model.complete(
+    [
+      { role: "system", content: CURATOR_SYSTEM_PROMPT },
+      {
+        role: "user",
+        content: curatorPrompt(prepared, lessonText, input.rejections, input.secrets, input.notes ?? []),
+      },
+    ],
+    call,
+  );
+  const merged = applyCuratorText(prepared, curated.text, {
+    ...(input.maxRemovalFraction === undefined ? {} : { maxRemovalFraction: input.maxRemovalFraction }),
+    ...(input.maxAdds === undefined ? {} : { maxAdds: input.maxAdds }),
+    addsOnly: true,
+  });
+  const fitted = fitPlaybook(merged.playbook, PLAYBOOK_BULLETS_MAX, prepared);
+  return {
+    playbook: fitted,
+    reflectorText: lessons.text,
+    curatorText: curated.text,
+    lessons: lessonText,
+    merge: { ...merged, playbook: fitted },
+    marks,
+    tokens: lessons.inputTokens + lessons.outputTokens + curated.inputTokens + curated.outputTokens,
+  };
 }
 
 function roundReports(
@@ -861,6 +1040,13 @@ export async function runPlaybookRounds(input: {
   secrets?: readonly string[];
   onEpisode?: (episode: EpisodeResult) => Promise<void> | void;
   reflectorPromptChars?: number;
+  playbookModel?: ChatModel;
+  placement?: PlaybookPlacement;
+  stepRatio?: number;
+  maxAdds?: number;
+  minTaskChars?: number;
+  pruneMargin?: number;
+  guardNotes?: readonly string[];
 }): Promise<PlaybookGate> {
   if (input.roundTrainScenarios.length < 2)
     throw new Error("Multiple playbook rounds require a train count for each round.");
@@ -902,11 +1088,12 @@ export async function runPlaybookRounds(input: {
   const finished: ImprovementRoundRecord[] = [];
   const signal = input.signal ? { signal: input.signal } : {};
 
+  const placement = input.placement ?? "system";
   const messagesForBullets = (bullets: readonly PlaybookBullet[], seededPlaybook: boolean) => {
     if (seededPlaybook && incumbent === "strong") return incumbentMessages;
-    const extra = playbookBlock(bulletTexts(bullets));
+    const texts = bulletTexts(bullets);
     return async (task: TaskView & { sessionId: string }) =>
-      appendSystem(await input.baselineMessages(task), extra);
+      placePlaybook(await input.baselineMessages(task), texts, placement);
   };
 
   const scoreIds = async (
@@ -961,6 +1148,8 @@ export async function runPlaybookRounds(input: {
       gate,
       rejectionSummary: true,
       secrets: summarySecrets,
+      addsOnly: true,
+      ...(input.maxAdds === undefined ? {} : { maxAdds: input.maxAdds }),
       onRecord: (record) => {
         finished.push(record);
       },
@@ -976,46 +1165,48 @@ export async function runPlaybookRounds(input: {
           trainArm === "baseline" ? sha256Text("baseline") : hashPlaybookBullets(round.playbook.bullets);
         const trained = await scoreIds(slice.taskIds, trainArm, "train", trainMessages, trainHash);
         const tasks = trained.rows.map((episode) => reflectorTask(episode, harnessSecrets));
-        const prompt = assembleReflectorPrompt(tasks, {
-          maxChars: input.reflectorPromptChars ?? DEFAULT_REFLECTOR_PROMPT_CHARS,
+        const curated = await reflectAndCurate({
+          tasks,
+          playbook: round.playbook,
+          model: input.playbookModel ?? input.model,
+          secrets: summarySecrets,
+          rejections: round.rejections,
+          notes: input.guardNotes ?? [],
+          call: signal,
+          reflectorPromptChars: input.reflectorPromptChars,
+          minTaskChars: input.minTaskChars,
+          maxAdds: input.maxAdds,
+          pruneMargin: input.pruneMargin,
         });
-        const lessons = await input.model.complete(
-          [
-            { role: "system", content: prompt.system },
-            { role: "user", content: prompt.user },
-          ],
-          signal,
-        );
-        tokens += lessons.inputTokens + lessons.outputTokens;
-        const curated = await input.model.complete(
-          [
-            { role: "system", content: CURATOR_SYSTEM_PROMPT },
-            {
-              role: "user",
-              content: curatorPrompt(round.playbook, lessons.text, round.rejections, summarySecrets),
-            },
-          ],
-          signal,
-        );
-        tokens += curated.inputTokens + curated.outputTokens;
-        reflectorText = lessons.text;
-        curatorText = curated.text;
-        const merged = applyCuratorText(round.playbook, curated.text);
-        curatorMerge = merged;
-        const produced = prompt.user;
+        tokens += curated.tokens;
+        reflectorText = curated.reflectorText;
+        curatorText = curated.curatorText;
+        curatorMerge = curated.merge;
+        const produced = curated.lessons;
         const charged = tokens;
         tokens = 0;
-        if (mergeIsUnchanged(round.playbook, merged))
-          return { curatorText: curated.text, traces: produced, tokens: charged };
-        if (ledgerBlocks(round.rejections, rejectionProposalKey(merged.playbook)))
-          return { curatorText: curated.text, traces: produced, tokens: charged };
-        const candidateMessages = messagesForBullets(merged.playbook.bullets, false);
+        const marks = curated.marks;
+        const pruneMargin = input.pruneMargin;
+        if (mergeIsUnchanged(round.playbook, curated.merge))
+          return { curatorText: curated.curatorText, traces: produced, tokens: charged, bulletMarks: marks, ...(pruneMargin === undefined ? {} : { pruneMargin }) };
+        if (ledgerBlocks(round.rejections, rejectionProposalKey(curated.playbook)))
+          return { curatorText: curated.curatorText, traces: produced, tokens: charged };
+        if (answerGatingBullets(curated.playbook.bullets).length > 0)
+          return {
+            curatorText: curated.curatorText,
+            traces: produced,
+            tokens: charged,
+            bulletMarks: marks,
+            ...(pruneMargin === undefined ? {} : { pruneMargin }),
+            forceReject: "answer_gating",
+          };
+        const candidateMessages = messagesForBullets(curated.playbook.bullets, false);
         const candidateScores = await scoreIds(
           input.ids.validation,
           "playbook",
           "validation",
           candidateMessages,
-          hashPlaybookBullets(merged.playbook.bullets),
+          hashPlaybookBullets(curated.playbook.bullets),
         );
         const output: {
           curatorText: string;
@@ -1023,10 +1214,15 @@ export async function runPlaybookRounds(input: {
           tokens: number;
           scores: { id: string; score: number }[];
           incumbentScores?: { id: string; score: number }[];
+          bulletMarks?: { id: string; helpful?: number; harmful?: number }[];
+          pruneMargin?: number;
+          forceReject?: string;
         } = {
-          curatorText: curated.text,
+          curatorText: curated.curatorText,
           traces: produced,
           tokens,
+          bulletMarks: marks,
+          ...(pruneMargin === undefined ? {} : { pruneMargin }),
           scores: [...candidateScores.scores.entries()].map(([id, score]) => ({ id, score })),
         };
         tokens = 0;
@@ -1047,6 +1243,12 @@ export async function runPlaybookRounds(input: {
           tokens = 0;
           needIncumbent = false;
         }
+        const stepGuard = stepRatioGuard(
+          stepsFor(episodes, incumbent, "validation"),
+          candidateScores.rows.map((row) => row.steps),
+          input.stepRatio ?? DEFAULT_STEP_RATIO,
+        );
+        if (stepGuard.rejected) output.forceReject = "step_ratio";
         return output;
       },
     });
@@ -1160,6 +1362,8 @@ export async function runPlaybookRounds(input: {
     serveBest = decision.accept;
     auditReason = decision.reason;
   }
+  const gatingBullets = answerGatingBullets(best.bullets);
+  if (gatingBullets.length > 0) serveBest = false;
   const servedSeed = !serveBest && incumbent === "strong";
   const servedBaseline = !serveBest && !servedSeed;
   const servedBullets = serveBest ? best.bullets : servedSeed ? initial.bullets : [];
@@ -1177,7 +1381,13 @@ export async function runPlaybookRounds(input: {
       }
     : null;
   const state = serveBest ? "completed" : "no_improvement";
-  const reason = serveBest ? "accepted" : changed ? auditReason : summary.stopReason;
+  const reason = serveBest
+    ? "accepted"
+    : gatingBullets.length > 0
+      ? "answer_gating"
+      : changed
+        ? auditReason
+        : summary.stopReason;
   return {
     state,
     reason,
