@@ -48,6 +48,7 @@ import {
   paceFromEnv,
   pricesFromEnv,
   reasoningEffortOf,
+  resolveHarnessSecrets,
   secretValues,
   usdToMicro,
   type ChatModel,
@@ -151,7 +152,9 @@ export async function bindRunCap(
 }
 
 export async function runArms(options: RunOptions): Promise<RunResult> {
-  const secrets = options.secrets ?? secretValues(process.env);
+  // Warn here when the caller opted out. Children see the same explicit list.
+  // An omitted list is left unset so each episode reads the harness default.
+  if (options.secrets !== undefined) resolveHarnessSecrets(options.secrets);
   if (!options.arms.includes("baseline"))
     throw new Error("The baseline arm is required.");
   const runId = options.runId ?? randomBytes(8).toString("hex");
@@ -199,6 +202,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
   const done = new Map<string, EpisodeResult>();
   const resumedTraces: EpisodeResult[] = [];
   const seededResume = options.resume === true && options.playbookSeed === "strong";
+  // Rows already in episodes.jsonl are not rewritten and are not retro-redacted.
   for (const row of prior) {
     if (row.incomplete) continue;
     const preScored =
@@ -277,7 +281,6 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
       const sink: EpisodeResult[] = [];
       const scored = await runPool({
         ...options,
-        secrets,
         taskIds: named.taskIds,
         arm: named.arm,
         split: named.split,
@@ -338,7 +341,6 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
       heldOut.set(arm, armEpisodes);
       const episodes = await runPool({
         ...options,
-        secrets,
         taskIds: plan.heldOut,
         arm,
         split: "held-out",
@@ -419,7 +421,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
           ...(options.stepTimeoutMs === undefined ? {} : { stepTimeoutMs: options.stepTimeoutMs }),
           ...(options.signal ? { signal: options.signal } : {}),
           runId,
-          secrets,
+          ...(options.secrets !== undefined ? { secrets: options.secrets } : {}),
           onEpisode: async (episode) => {
             addSpend(spend, episode, options.prices);
             await queueEpisode(jsonlPath, episode);
@@ -458,7 +460,6 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
         heldOut.set("playbook", armEpisodes);
         const episodes = await runPool({
           ...options,
-          secrets,
           taskIds: plan.heldOut,
           arm: "playbook",
           split: "held-out",
@@ -625,7 +626,7 @@ async function runPool(input: {
         messagesFor: input.messagesFor,
         runId: input.runId,
         candidateHash: input.candidateHash,
-        ...(input.secrets ? { secrets: input.secrets } : {}),
+        ...(input.secrets !== undefined ? { secrets: input.secrets } : {}),
         ...(input.signal ? { context: { signal: input.signal } } : {}),
       });
       addSpend(input.spend, episode, input.prices);

@@ -10,6 +10,7 @@ model credentials.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -17,6 +18,8 @@ import shutil
 import subprocess
 import sys
 import traceback
+import warnings
+from functools import lru_cache
 
 ALLOWED_SPLITS = ("train", "dev", "test_normal")
 FORBIDDEN_SPLIT = "test_challenge"
@@ -37,6 +40,7 @@ def sanitize_experiment_name(raw: str) -> str:
     cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-")
     return (cleaned or EXPERIMENT_NAME)[:120]
 
+
 SESSIONS: dict[str, object] = {}
 ALLOWED_IDS: dict[str, set[str]] = {}
 NEXT_SESSION = 0
@@ -53,15 +57,29 @@ def emit(payload: dict) -> None:
     PROTO.flush()
 
 
-def fail(request_id: object, message: str) -> None:
+def fail(request_id: object, message: str, credentials: object = None) -> None:
     text = " ".join(message.split())
     if len(text) > 500:
         text = text[:497] + "..."
-    emit({"id": request_id, "ok": False, "error": text})
+    payload: dict[str, object] = {"id": request_id, "ok": False, "error": text}
+    if isinstance(credentials, list) and credentials:
+        payload["credentials"] = [item for item in credentials if isinstance(item, str)]
+    emit(payload)
+
+
+def require_appworld_root() -> str:
+    """The AppWorld install directory. Missing or blank is an error, not the current directory."""
+    root = os.environ.get("APPWORLD_ROOT", "")
+    if not isinstance(root, str):
+        root = ""
+    root = root.strip()
+    if not root:
+        raise RuntimeError("APPWORLD_ROOT is required.")
+    return root
 
 
 def appworld_modules():
-    os.environ.setdefault("APPWORLD_ROOT", os.getcwd())
+    os.environ["APPWORLD_ROOT"] = require_appworld_root()
     from appworld import AppWorld, load_task_ids
     from appworld.task import Task, task_id_to_generator_id
 
@@ -123,29 +141,96 @@ def _secret_key(key: object) -> bool:
     return name.endswith(("_password", "_token", "_secret"))
 
 
+# Shared with messages.ts. Includes U+0085, U+001C–U+001F, and U+FEFF.
+_CREDENTIAL_WHITESPACE = (
+    "\t\n\x0b\x0c\r\x1c\x1d\x1e\x1f \x85\xa0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+# Both newline styles count. A long value keeps a bounded sample of split points.
+_NEWLINE_SPLIT_LIMIT = 16
+
+
 def _credential_text(value: object) -> str | None:
-    """A declared task credential. Values shorter than 4 characters are left alone."""
+    """A declared task credential.
+
+    Length is Unicode code points after the shared whitespace trim.
+    Values shorter than 4 code points are left alone.
+    """
     if not isinstance(value, str):
         return None
-    text = value.strip()
+    text = value.strip(_CREDENTIAL_WHITESPACE)
     if len(text) < 4:
         return None
     return text
 
 
+def _percent_lower(encoded: str) -> str:
+    return re.sub(r"%[0-9A-F]{2}", lambda match: match.group(0).lower(), encoded)
+
+
 def _secret_spellings(secret: str) -> list[str]:
-    """Raw value plus its URL-encoded and JSON-escaped spellings."""
+    """Raw value and the other spellings stored traces also redact.
+
+    That includes URL encoding, lowercase percent-hex, form encoding that uses
+    ``+`` for a space, JSON escaping, base64 (standard and URL-safe, with and
+    without padding), and a copy split by one newline. Values shorter than 4
+    characters are left alone.
+    """
     from urllib.parse import quote
 
+    if len(secret) < 4:
+        return []
     forms = [secret]
-    # quote leaves letters, digits, and _.- unescaped. The safe set matches encodeURIComponent.
+    # quote leaves letters, digits, and _.-~ unescaped. The safe set matches encodeURIComponent.
     encoded = quote(secret, safe="!~*'()")
-    if encoded != secret:
-        forms.append(encoded)
+    lowered = _percent_lower(encoded)
+    for value in (encoded, lowered):
+        if value != secret and value not in forms:
+            forms.append(value)
+    if "%20" in encoded:
+        for value in (encoded.replace("%20", "+"), lowered.replace("%20", "+")):
+            if value not in forms:
+                forms.append(value)
     escaped = json.dumps(secret, ensure_ascii=False)[1:-1]
     if escaped != secret and escaped not in forms:
         forms.append(escaped)
+    raw = secret.encode("utf-8")
+    standard = base64.b64encode(raw).decode("ascii")
+    urlsafe = base64.urlsafe_b64encode(raw).decode("ascii")
+    for value in (standard, standard.rstrip("="), urlsafe, urlsafe.rstrip("=")):
+        if len(value) >= 4 and value not in forms:
+            forms.append(value)
+    newline_forms = 0
+    for index in _newline_split_indexes(len(secret)):
+        if newline_forms >= _NEWLINE_SPLIT_LIMIT:
+            break
+        for newline in ("\n", "\r\n"):
+            if newline_forms >= _NEWLINE_SPLIT_LIMIT:
+                break
+            split = secret[:index] + newline + secret[index:]
+            if split not in forms:
+                forms.append(split)
+            newline_forms += 1
     return forms
+
+
+def _newline_split_indexes(length: int) -> list[int]:
+    """Split points for a credential. At most half the newline-form cap, spread across the value."""
+    count = length - 1
+    if count <= 0:
+        return []
+    positions = max(1, _NEWLINE_SPLIT_LIMIT // 2)
+    if count <= positions:
+        return list(range(1, length))
+    if positions == 1:
+        return [length // 2]
+    indexes: list[int] = []
+    for step in range(positions):
+        index = 1 + round(step * (length - 2) / (positions - 1))
+        if index not in indexes:
+            indexes.append(index)
+    return indexes
 
 
 def _add_secret(value: object, found: set[str]) -> None:
@@ -155,6 +240,11 @@ def _add_secret(value: object, found: set[str]) -> None:
 
 
 def _walk_secrets(value: object, found: set[str], depth: int, secret: bool = False) -> None:
+    """Collect string leaves under a secret-named key, at any depth.
+
+    A string whose key is not secret-named, and that has no secret-named
+    ancestor, is left alone. That is a sibling, not a nested credential.
+    """
     if depth > 6 or value is None:
         return
     if isinstance(value, str):
@@ -162,6 +252,8 @@ def _walk_secrets(value: object, found: set[str], depth: int, secret: bool = Fal
             _add_secret(value, found)
         return
     if isinstance(value, dict):
+        # A string leaf is checked here, at the container's depth. Recursing into
+        # the string would stop one level sooner than the previous walk.
         for key, item in value.items():
             nested = secret or _secret_key(key)
             if isinstance(item, str):
@@ -259,21 +351,109 @@ def task_credentials(world: object) -> list[str]:
     return sorted(found, key=lambda item: (-len(item), item))
 
 
+# An ordinary word that is a declared credential is removed everywhere it appears.
+# That over-redaction is accepted. Rows already stored are not rewritten.
+HARNESS_SECRET_OPT_OUT_WARNING = (
+    "An empty secrets list disables harness-secret redaction. "
+    "Declared task credentials are still redacted."
+)
+_RAW_LOG_NAMES = frozenset({"environment_io.md", "api_calls.jsonl"})
+
+
+def _env_secret_values(environ: object) -> list[str]:
+    getter = getattr(environ, "get", None)
+    if not callable(getter):
+        return []
+    values = []
+    for key in ("AZURE_OPENAI_API_KEY", "OPENAI_API_KEY"):
+        item = getter(key)
+        if isinstance(item, str) and len(item) >= 4:
+            values.append(item)
+    return values
+
+
+def resolve_harness_secrets(explicit: object, environ: object | None = None) -> list[str]:
+    """None uses the harness secret list. An explicit empty list disables it and warns.
+
+    The Node harness has the same rule. Task credentials are collected separately
+    and are still redacted when this list is empty.
+    """
+    source = os.environ if environ is None else environ
+    if explicit is None:
+        return _env_secret_values(source)
+    if isinstance(explicit, (list, tuple, set)) and len(list(explicit)) == 0:
+        warnings.warn(HARNESS_SECRET_OPT_OUT_WARNING, stacklevel=2)
+        return []
+    if isinstance(explicit, (list, tuple, set)):
+        return [item for item in explicit if isinstance(item, str)]
+    return []
+
+
+@lru_cache(maxsize=64)
+def _redaction_patterns(
+    credentials: tuple[str, ...],
+) -> tuple[re.Pattern[str] | None, re.Pattern[str] | None]:
+    """One exact pattern and one case-folded pattern for this credential set."""
+    spellings: list[str] = []
+    for secret in credentials:
+        spellings.extend(_secret_spellings(secret))
+    exact = None
+    ordered = sorted(set(spellings), key=len, reverse=True)
+    if ordered:
+        exact = re.compile("|".join(re.escape(item) for item in ordered))
+    raw = sorted(set(credentials), key=len, reverse=True)
+    folded = re.compile("|".join(re.escape(item) for item in raw), re.IGNORECASE) if raw else None
+    return exact, folded
+
+
 def redact_trace(text: str, secrets: object) -> str:
-    """Replace known task credentials and JWT-shaped tokens. Live exec output stays raw."""
+    """Replace known task credentials and JWT-shaped tokens. Live exec output stays raw.
+
+    A declared credential is removed in every spelling, including a different case.
+    An ordinary word that was declared is removed everywhere it appears.
+    A single newline split is covered. Two or more newlines are not.
+    Base64 of the credential itself is covered. Base64 of a larger text that
+    only contains the credential is not.
+    """
     if not isinstance(text, str):
         return ""
-    values: list[str] = []
+    found: list[str] = []
     if isinstance(secrets, (list, tuple, set)):
         for item in secrets:
             credential = _credential_text(item)
-            if credential:
-                values.extend(_secret_spellings(credential))
-    ordered = sorted(set(values), key=len, reverse=True)
-    redacted = text
-    for secret in ordered:
-        redacted = redacted.replace(secret, "[redacted]")
+            if credential and credential not in found:
+                found.append(credential)
+    exact, folded = _redaction_patterns(tuple(sorted(found)))
+    redacted = exact.sub("[redacted]", text) if exact is not None else text
+    if folded is not None:
+        redacted = folded.sub("[redacted]", redacted)
     return _JWT.sub("[redacted]", redacted)
+
+
+def _union_credentials(*groups: object) -> list[str]:
+    found: set[str] = set()
+    for group in groups:
+        if isinstance(group, (list, tuple, set)):
+            for item in group:
+                _add_secret(item, found)
+    return sorted(found, key=lambda item: (-len(item), item))
+
+
+def is_raw_appworld_log(path: str) -> bool:
+    """Raw environment logs under experiments/outputs stay out of harness artifacts.
+
+    The same file name outside that directory is not treated as one of those logs.
+    """
+    normalized = str(path).replace("\\", "/")
+    marker = "experiments/outputs/"
+    at = normalized.find(marker)
+    if at == -1:
+        return False
+    rest = normalized[at + len(marker) :]
+    base = rest.rsplit("/", 1)[-1]
+    if base in _RAW_LOG_NAMES:
+        return True
+    return "logs" in rest.split("/")
 
 
 def plain_apps(value: object) -> dict:
@@ -368,6 +548,14 @@ def worker_env() -> dict[str, str]:
     return env
 
 
+class BridgeError(RuntimeError):
+    """A bridge failure that can carry credentials re-read while the task was still open."""
+
+    def __init__(self, message: str, credentials: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.credentials = [item for item in (credentials or []) if isinstance(item, str)]
+
+
 class SessionWorker:
     """One AppWorld instance in a child that cannot see the protocol pipe."""
 
@@ -398,7 +586,11 @@ class SessionWorker:
         if not isinstance(parsed, dict):
             raise RuntimeError("Worker result was not an object.")
         if parsed.get("ok") is False:
-            raise RuntimeError(str(parsed.get("error") or "Worker request failed."))
+            creds = parsed.get("credentials")
+            raise BridgeError(
+                str(parsed.get("error") or "Worker request failed."),
+                creds if isinstance(creds, list) else None,
+            )
         result = parsed.get("result")
         if not isinstance(result, dict):
             raise RuntimeError("Worker result was empty.")
@@ -610,7 +802,9 @@ def handle(request: dict) -> None:
         emit({"id": request_id, "ok": True, "result": close_world(str(request.get("session", "")))})
         return
     if op == "release":
-        emit({"id": request_id, "ok": True, "result": release_world(str(request.get("session", "")))})
+        emit(
+            {"id": request_id, "ok": True, "result": release_world(str(request.get("session", "")))}
+        )
         return
     if op == "credentials":
         emit(
@@ -626,10 +820,14 @@ def handle(request: dict) -> None:
         )
         return
     if op == "solution":
-        emit({"id": request_id, "ok": True, "result": solution_for(str(request.get("task_id", "")))})
+        emit(
+            {"id": request_id, "ok": True, "result": solution_for(str(request.get("task_id", "")))}
+        )
         return
     if op == "render":
-        rendered = render_session(str(request.get("session", "")), str(request.get("prompt_path", "")))
+        rendered = render_session(
+            str(request.get("session", "")), str(request.get("prompt_path", ""))
+        )
         emit({"id": request_id, "ok": True, "result": rendered})
         return
     raise RuntimeError("Unknown bridge operation.")
@@ -651,7 +849,7 @@ def task_base_copy_dir(task_id: str, experiment_name: str) -> str:
         or ".." in task_id
     ):
         raise RuntimeError("Task id is not valid for a per-task copy.")
-    root = os.environ.get("APPWORLD_ROOT") or os.getcwd()
+    root = require_appworld_root()
     name = sanitize_experiment_name(experiment_name)
     output_dir = os.path.realpath(os.path.join(root, "experiments", "outputs", name))
     dest = os.path.realpath(os.path.join(output_dir, "base_db_copies", task_id, "base_dbs"))
@@ -667,7 +865,7 @@ def copy_base_dbs(task_id: str, experiment_name: str) -> str | None:
     access even when the file is only read. The originals under data/base_dbs
     stay read-only. get_db_home_path(..., type="base") is then pointed at the copy.
     """
-    root = os.environ.get("APPWORLD_ROOT") or os.getcwd()
+    root = require_appworld_root()
     source = os.path.join(root, "data", "base_dbs")
     if not os.path.isdir(source):
         return None
@@ -726,7 +924,13 @@ def use_task_base_dbs(dest: str) -> None:
         kind = kwargs.get("type", args[1] if len(args) > 1 else None)
         only_users = kwargs.get("only_users", args[4] if len(args) > 4 else False)
         temporary = kwargs.get("temporary", args[5] if len(args) > 5 else False)
-        if storage == "disk" and kind == "base" and state["path"] and not only_users and not temporary:
+        if (
+            storage == "disk"
+            and kind == "base"
+            and state["path"]
+            and not only_users
+            and not temporary
+        ):
             return state["path"]
         return raw(*args, **kwargs)
 
@@ -870,34 +1074,69 @@ def requirement_checks(tracker: object, secrets: object = ()) -> list[dict] | No
 
 
 def worker_close() -> dict:
-    world = worker_state.pop("world", None)
-    base_dbs = worker_state.pop("base_dbs", None)
-    credentials = worker_state.pop("credentials", None)
+    world = worker_state.get("world")
+    base_dbs = worker_state.get("base_dbs")
+    previous = worker_state.get("credentials")
     if world is None:
+        worker_state.pop("world", None)
+        worker_state.pop("credentials", None)
+        worker_state.pop("base_dbs", None)
         _remove_task_base_dbs(base_dbs)
         raise RuntimeError("Worker has no task.")
+    credentials = _union_credentials(previous)
+    tracker = None
+    eval_error: Exception | None = None
+    warning: str | None = None
     try:
         try:
+            before = task_credentials(world)
             tracker = world.evaluate()  # type: ignore[attr-defined]
-        except Exception:
-            _close_world(world)
-            raise
-        result = {
-            "success": bool(tracker.success),
-            "pass_count": int(tracker.pass_count),
-            "fail_count": int(tracker.fail_count),
-            "num_tests": int(tracker.num_tests),
-            "difficulty": tracker.difficulty if isinstance(tracker.difficulty, int) else None,
-        }
-        checks = requirement_checks(tracker, credentials if isinstance(credentials, list) else [])
-        if checks is not None:
-            result["checks"] = checks
-        warning = _close_world(world)
-        if warning:
-            result["close_warning"] = warning
-        return result
+            after = task_credentials(world)
+            credentials = _union_credentials(previous, before, after)
+        except Exception as error:  # noqa: BLE001
+            eval_error = error
     finally:
+        # Read again even when closing the world raises. The world is still open here.
+        try:
+            credentials = _union_credentials(credentials, task_credentials(world))
+        except Exception:  # noqa: BLE001
+            pass
+        worker_state["close_credentials"] = credentials
+        warning = _close_world(world)
+        worker_state.pop("world", None)
+        worker_state.pop("credentials", None)
+        worker_state.pop("base_dbs", None)
         _remove_task_base_dbs(base_dbs)
+    if eval_error is not None:
+        raise eval_error
+    if tracker is None:
+        raise RuntimeError("Worker has no task.")
+    result = {
+        "success": bool(tracker.success),
+        "pass_count": int(tracker.pass_count),
+        "fail_count": int(tracker.fail_count),
+        "num_tests": int(tracker.num_tests),
+        "difficulty": tracker.difficulty if isinstance(tracker.difficulty, int) else None,
+        "credentials": credentials,
+    }
+    checks = requirement_checks(tracker, credentials)
+    if checks is not None:
+        result["checks"] = checks
+    if warning:
+        result["close_warning"] = redact_trace(warning, credentials)[:500]
+    worker_state.pop("close_credentials", None)
+    return result
+
+
+def worker_error_reply(error: BaseException) -> dict[str, object]:
+    """Error reply for a failed close. The text is redacted with credentials read while the world was open."""
+    stored = worker_state.pop("close_credentials", None)
+    creds = [item for item in stored if isinstance(item, str)] if isinstance(stored, list) else []
+    message = redact_trace(str(error) or error.__class__.__name__, creds)
+    payload: dict[str, object] = {"ok": False, "error": message}
+    if creds:
+        payload["credentials"] = creds
+    return payload
 
 
 def worker_release() -> dict:
@@ -941,6 +1180,7 @@ def worker_probe() -> dict:
             checks[label] = "read"
         except OSError:
             checks[label] = "denied"
+
     def try_read(path: str) -> str:
         try:
             with open(path, encoding="utf-8") as handle:
@@ -968,12 +1208,18 @@ def worker_probe() -> dict:
     ground_truth = os.environ.get("SANDBOX_GROUND_TRUTH", "")
     output_dir = os.environ.get("SANDBOX_OUTPUT", "")
     writes = {
-        "site": try_write(os.path.join(site_packages, "loopiter-sandbox-probe.txt")) if site_packages else "skipped",
+        "site": try_write(os.path.join(site_packages, "loopiter-sandbox-probe.txt"))
+        if site_packages
+        else "skipped",
         "bridge": try_write(bridge_script) if bridge_script else "skipped",
         "ground_truth": try_write(ground_truth) if ground_truth else "skipped",
-        "output": try_write(os.path.join(output_dir, "sandbox-ok.txt")) if output_dir else "skipped",
+        "output": try_write(os.path.join(output_dir, "sandbox-ok.txt"))
+        if output_dir
+        else "skipped",
         "home_new": try_write(os.path.join(home, "loopiter-sandbox-new")) if home else "skipped",
-        "appworld_root": try_write(os.path.join(os.environ.get("APPWORLD_ROOT", ""), "loopiter-sandbox-new"))
+        "appworld_root": try_write(
+            os.path.join(os.environ.get("APPWORLD_ROOT", ""), "loopiter-sandbox-new")
+        )
         if os.environ.get("APPWORLD_ROOT")
         else "skipped",
     }
@@ -1000,9 +1246,7 @@ def worker_probe() -> dict:
     try:
         import subprocess as _subprocess
 
-        text = _subprocess.check_output(
-            ["/bin/ps", "axeww"], text=True, stderr=_subprocess.DEVNULL
-        )
+        text = _subprocess.check_output(["/bin/ps", "axeww"], text=True, stderr=_subprocess.DEVNULL)
         ps_sees_canary = "CANARY_PARENT" in text or "parent-canary" in text
     except Exception:
         ps_sees_canary = False
@@ -1051,7 +1295,7 @@ def worker_main() -> None:
                 raise RuntimeError("Unknown worker operation.")
             worker_reply({"ok": True, "result": result})
         except Exception as error:  # noqa: BLE001
-            worker_reply({"ok": False, "error": str(error) or error.__class__.__name__})
+            worker_reply(worker_error_reply(error))
 
 
 worker_state: dict[str, object] = {}
@@ -1079,7 +1323,12 @@ def main() -> None:
         try:
             handle(request)
         except Exception as error:  # noqa: BLE001 - the harness surfaces a short message
-            fail(request.get("id"), str(error) or error.__class__.__name__)
+            creds = getattr(error, "credentials", None)
+            fail(
+                request.get("id"),
+                str(error) or error.__class__.__name__,
+                creds if isinstance(creds, list) else None,
+            )
             traceback.print_exc(file=sys.stderr)
 
 

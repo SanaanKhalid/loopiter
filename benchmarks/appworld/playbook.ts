@@ -47,7 +47,7 @@ import {
 } from "./constants.js";
 import type { EnvClient } from "./env.js";
 import { appendSystem, playbookBlock, taskCredentialValue, type ChatMessage, type TaskView } from "./messages.js";
-import { CapStop, secretValues, type ChatModel, type ModelCallContext } from "./model.js";
+import { CapStop, resolveHarnessSecrets, type ChatModel, type ModelCallContext } from "./model.js";
 import { redactStoredText, runEpisode, type EpisodeResult, type EpisodeSplit } from "./react.js";
 import {
   assembleReflectorPrompt,
@@ -437,7 +437,8 @@ export async function runPlaybookGate(input: {
   /** Discard a merge that removes more than this share of the current bullets. Default 0.5. */
   maxRemovalFraction?: number;
 }): Promise<PlaybookGate> {
-  const harnessSecrets = input.secrets ?? secretValues(process.env);
+  const harnessSecrets = resolveHarnessSecrets(input.secrets);
+  const episodeSecrets = input.secrets !== undefined ? { secrets: harnessSecrets } : {};
   const summarySecrets: string[] = [];
   const seenSecrets = new Set<string>();
   const addSummarySecret = (value: string) => {
@@ -509,14 +510,14 @@ export async function runPlaybookGate(input: {
             maxSteps: input.maxSteps,
             messagesFor: input.baselineMessages,
             context: callContext(context, input.signal),
-            secrets: harnessSecrets,
+            ...episodeSecrets,
           },
           episodes,
           halted,
           input.onEpisode,
         );
-        // A row stored earlier does not carry this task's credentials. Read them
-        // again, without scoring, before the reflector sees the trace.
+        // A row stored earlier is not rewritten. Read this task's credentials
+        // again, without scoring, and redact only the copy fed to the reflector.
         const secrets = prior
           ? await secretsForReusedRow(input.env, taskId, harnessSecrets)
           : harnessSecrets;
@@ -587,7 +588,7 @@ export async function runPlaybookGate(input: {
               maxSteps: input.maxSteps,
               messagesFor: incumbentMessages,
               context: callContext(context, input.signal),
-              secrets: harnessSecrets,
+              ...episodeSecrets,
             },
             episodes,
             halted,
@@ -610,7 +611,7 @@ export async function runPlaybookGate(input: {
             maxSteps: input.maxSteps,
             messagesFor: async (task) => appendSystem(await input.baselineMessages(task), extra),
             context: callContext(context, input.signal),
-            secrets: harnessSecrets,
+            ...episodeSecrets,
           },
           episodes,
           halted,

@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { FakeEnv } from "./env.js";
 import { plainMessages, taskCredentialValue } from "./messages.js";
-import { FakeChatModel } from "./model.js";
+import { FakeChatModel, HARNESS_SECRET_OPT_OUT_WARNING } from "./model.js";
 import { runPlaybookGate } from "./playbook.js";
-import { redactStoredText, runEpisode, type EpisodeResult } from "./react.js";
+import { redactStoredText, runEpisode, secretSpellings, type EpisodeResult } from "./react.js";
 import { appendEpisode, readEpisodes } from "./report.js";
 import {
   assembleReflectorPrompt,
@@ -376,6 +377,124 @@ test("declared credentials use a minimum length and encoded spellings are redact
   assert.equal(text.includes(escaped), false);
   assert.match(text, /\[redacted\]/);
   assert.match(text, /keep/);
+  assert.equal(redactStoredText("ada", ["ada"]), "ada");
+  assert.equal(redactStoredText("ADA", ["ada"]), "ADA");
+});
+
+test("declared credential length matches code points and the shared trim", () => {
+  assert.equal(taskCredentialValue("😀😀"), null);
+  assert.equal(taskCredentialValue("\ufeffabcd"), "abcd");
+  assert.equal(taskCredentialValue("\x85abcd\x85"), "abcd");
+  const dotted = "\u0130nside";
+  assert.equal(redactStoredText(`see ${dotted} now`, ["inside"]).includes(dotted), false);
+  assert.match(redactStoredText(`see ${dotted} now`, ["inside"]), /\[redacted\]/);
+});
+
+test("a thrown close still redacts credentials read for that close", async () => {
+  const late = ["late", "close", "credential"].join("-");
+  const env = new FakeEnv(splits, () => ({
+    instruction: "Complete the task.",
+    successOnComplete: false,
+  }));
+  env.failAllCloses = true;
+  env.credentialsAtClose = () => [late];
+  const exec = env.exec.bind(env);
+  env.exec = async (sessionId, code) => {
+    const result = await exec(sessionId, code);
+    return { ...result, output: `${result.output}\n${late}` };
+  };
+  const episode = await runEpisode({
+    env,
+    model: new FakeChatModel(() => "```python\nprint(1)\n```"),
+    taskId: "train_000",
+    arm: "baseline",
+    split: "train",
+    maxSteps: 1,
+    messagesFor: () => [{ role: "user", content: "Task" }],
+  });
+  const stored = JSON.stringify(episode);
+  assert.equal(stored.includes(late), false);
+  assert.match(stored, /\[redacted\]/);
+  assert.equal(episode.stopReason, "error");
+});
+
+test("newline spellings of a long credential stay bounded", () => {
+  const secret = "k".repeat(64);
+  const splits = secretSpellings(secret).filter((value) => value.includes("\n"));
+  assert.ok(splits.length > 0);
+  assert.ok(splits.length <= 16);
+  assert.ok(splits.length < secret.length - 1);
+  const sample = splits[0] ?? "";
+  assert.equal(redactStoredText(sample, [secret]).includes(sample), false);
+});
+
+test("each stored spelling of a declared credential is redacted", () => {
+  const secret = ["Qw", " ", "x/y", "+z"].join("");
+  const encoded = encodeURIComponent(secret);
+  const lower = encoded.replace(/%[0-9A-F]{2}/g, (token) => token.toLowerCase());
+  const form = encoded.replaceAll("%20", "+");
+  const formLower = lower.replaceAll("%20", "+");
+  const standard = Buffer.from(secret, "utf8").toString("base64");
+  const standardBare = standard.replace(/=+$/u, "");
+  const url = standard.replaceAll("+", "-").replaceAll("/", "_");
+  const urlBare = url.replace(/=+$/u, "");
+  const split = `${secret.slice(0, 4)}\n${secret.slice(4)}`;
+  const changed = secret.toUpperCase();
+  assert.notEqual(encoded, lower);
+  assert.notEqual(form, encoded);
+  assert.notEqual(changed, secret);
+  const pieces = [secret, encoded, lower, form, formLower, standard, standardBare, url, urlBare, split, changed];
+  const redacted = redactStoredText(["keep", ...pieces, "tail"].join("\n"), [secret]);
+  for (const value of pieces) assert.equal(redacted.includes(value), false, value);
+  assert.match(redacted, /keep/);
+  assert.match(redacted, /tail/);
+});
+
+test("an ordinary declared word is redacted everywhere in a stored trace", () => {
+  const word = "note";
+  const text = redactStoredText("leave a note and then Note the result", [word]);
+  assert.equal(text.includes("note"), false);
+  assert.equal(text.includes("Note"), false);
+  assert.match(text, /leave a \[redacted\] and then \[redacted\] the result/);
+});
+
+test("credentials present at close are redacted before the episode is stored", async () => {
+  const early = ["early", "task", "credential"].join("-");
+  const late = ["late", "task", "credential"].join("-");
+  const env = new FakeEnv(splits, () => ({
+    instruction: "Complete the task.",
+    successOnComplete: false,
+    credentials: [early],
+  }));
+  env.credentialsAtClose = () => [early, late];
+  const exec = env.exec.bind(env);
+  env.exec = async (sessionId, code) => {
+    const result = await exec(sessionId, code);
+    return { ...result, output: `${result.output}\n${early}\n${late}` };
+  };
+  const close = env.close.bind(env);
+  env.close = async (sessionId) => {
+    const score = await close(sessionId);
+    return {
+      ...score,
+      closeWarning: `closed ${late}`,
+      checks: [{ requirement: `used ${late}`, passed: false, message: late, label: "check" }],
+    };
+  };
+  const episode = await runEpisode({
+    env,
+    model: new FakeChatModel(() => "```python\nprint(1)\n```"),
+    taskId: "train_000",
+    arm: "baseline",
+    split: "train",
+    maxSteps: 1,
+    messagesFor: () => [{ role: "user", content: "Task" }],
+  });
+  const stored = JSON.stringify(episode);
+  assert.equal(stored.includes(early), false);
+  assert.equal(stored.includes(late), false);
+  assert.match(stored, /\[redacted\]/);
+  assert.equal("credentials" in episode, false);
 });
 
 test("runEpisode and runPlaybookGate redact a harness secret when secrets is omitted", async () => {
@@ -452,6 +571,87 @@ test("runEpisode and runPlaybookGate redact a harness secret when secrets is omi
   }
 });
 
+test("an explicit empty secret list warns and skips harness secrets", async () => {
+  const secret = ["opt", "out", "harness", "value"].join("-");
+  const previous = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = secret;
+  const warnings: string[] = [];
+  const original = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(" "));
+  };
+  try {
+    const quiet = await runEpisode({
+      env: new FakeEnv(splits),
+      model: new FakeChatModel(() => "```python\nprint(1)\n```"),
+      taskId: "train_000",
+      arm: "baseline",
+      split: "train",
+      maxSteps: 1,
+      messagesFor: () => [{ role: "user", content: "Task" }],
+    });
+    assert.equal(warnings.length, 0);
+    assert.equal(JSON.stringify(quiet).includes(secret), false);
+
+    warnings.length = 0;
+    const env = new FakeEnv(splits);
+    const exec = env.exec.bind(env);
+    env.exec = async (sessionId, code) => {
+      const result = await exec(sessionId, code);
+      return { ...result, output: `${result.output}\n${secret}` };
+    };
+    const episode = await runEpisode({
+      env,
+      model: new FakeChatModel(() => "```python\nprint(1)\n```"),
+      taskId: "train_000",
+      arm: "baseline",
+      split: "train",
+      maxSteps: 1,
+      messagesFor: () => [{ role: "user", content: "Task" }],
+      secrets: [],
+    });
+    assert.equal(JSON.stringify(episode.trace).includes(secret), true);
+    assert.ok(warnings.some((line) => line.includes(HARNESS_SECRET_OPT_OUT_WARNING)));
+
+    warnings.length = 0;
+    const seen: string[] = [];
+    const gateEnv = new FakeEnv(splits);
+    const gateExec = gateEnv.exec.bind(gateEnv);
+    gateEnv.exec = async (sessionId, code) => {
+      const result = await gateExec(sessionId, code);
+      return { ...result, output: `${result.output}\n${secret}` };
+    };
+    await runPlaybookGate({
+      env: gateEnv,
+      model: new FakeChatModel((messages) => {
+        const blob = messages.map((message) => message.content).join("\n");
+        if (blob.includes("You are the reflector")) {
+          seen.push(blob);
+          return "Paginate list calls.";
+        }
+        if (blob.includes("You are the curator")) return "[]";
+        return "```python\nprint(1)\n```";
+      }),
+      ids: {
+        optimization: ["train_000", "train_001", "train_002", "train_003", "train_004"],
+        validation: ["dev_000", "dev_001", "dev_002", "dev_003", "dev_004"],
+        audit: ["dev_028", "dev_029", "dev_030", "dev_031", "dev_032"],
+      },
+      maxSteps: 1,
+      concurrency: 1,
+      baselineMessages: async () => [{ role: "user", content: "baseline" }],
+      perCallTokens: 8_000,
+      secrets: [],
+    });
+    assert.ok(warnings.some((line) => line.includes(HARNESS_SECRET_OPT_OUT_WARNING)));
+    assert.equal((seen[0] ?? "").includes(secret), true);
+  } finally {
+    console.warn = original;
+    if (previous === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = previous;
+  }
+});
+
 test("a reused train row is redacted with that task's credentials", async () => {
   const credential = "synthetic-app-password-9f3a";
   const seen: string[] = [];
@@ -470,6 +670,7 @@ test("a reused train row is redacted with that task's credentials", async () => 
     successOnComplete: false,
     credentials: [credential],
   }));
+  const priors = optimization.map((taskId) => priorWithSecret(taskId, credential));
   await runPlaybookGate({
     env,
     model,
@@ -482,12 +683,13 @@ test("a reused train row is redacted with that task's credentials", async () => 
     concurrency: 1,
     baselineMessages: async () => [{ role: "user", content: "baseline" }],
     perCallTokens: 8_000,
-    priorEpisodes: optimization.map((taskId) => priorWithSecret(taskId, credential)),
+    priorEpisodes: priors,
   });
   assert.equal(seen.length, 1);
   const prompt = seen[0] ?? "";
   assert.equal(prompt.includes(credential), false);
   assert.match(prompt, /\[redacted\]/);
+  assert.equal(JSON.stringify(priors).includes(credential), true);
   assert.equal(env.closeAttempts.includes("train_000"), false);
 });
 

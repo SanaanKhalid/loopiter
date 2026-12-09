@@ -24,6 +24,11 @@ export interface TaskScore {
   closeWarning?: string;
   /** Present when the bridge returned per-requirement checks. */
   checks?: RequirementCheck[];
+  /**
+   * Declared credentials on the task at close. They can differ from the list
+   * returned when the task was opened. Not stored on the episode row.
+   */
+  credentials?: readonly string[];
 }
 
 export interface EnvClient {
@@ -43,6 +48,7 @@ interface BridgeResult {
   ok: boolean;
   result?: unknown;
   error?: string;
+  credentials?: unknown;
 }
 
 const BRIDGE_ENV_ALLOW = [
@@ -188,8 +194,14 @@ export class BridgeProcess {
     const pending = this.pending.get(parsed.id);
     if (!pending) return;
     this.pending.delete(parsed.id);
-    if (!parsed.ok) pending.reject(new Error(parsed.error || "AppWorld bridge request failed."));
-    else pending.resolve(parsed.result);
+    if (!parsed.ok) {
+      const error = new Error(parsed.error || "AppWorld bridge request failed.");
+      const credentials = Array.isArray(parsed.credentials)
+        ? parsed.credentials.filter((item): item is string => typeof item === "string")
+        : [];
+      if (credentials.length > 0) Object.assign(error, { credentials });
+      pending.reject(error);
+    } else pending.resolve(parsed.result);
   }
 }
 
@@ -303,6 +315,7 @@ export class PythonEnv implements EnvClient {
         scenarioId: session.scenarioId,
         ...(closeWarning ? { closeWarning } : {}),
         ...(checks ? { checks } : {}),
+        ...credentialFields(result.credentials),
       };
     } finally {
       this.sessions.delete(sessionId);
@@ -514,6 +527,11 @@ export class FakeEnv implements EnvClient {
   readonly splitCalls: string[] = [];
   readonly closeAttempts: string[] = [];
   failAllCloses = false;
+  /**
+   * Credentials returned at close. When unset, close returns the task's
+   * declared list. A test can return values that appeared during the episode.
+   */
+  credentialsAtClose: ((taskId: string) => readonly string[]) | null = null;
   private sessions = new Map<
     string,
     { taskId: string; completed: boolean; next: number }
@@ -594,9 +612,18 @@ export class FakeEnv implements EnvClient {
     if (!session) throw new Error("Unknown environment session.");
     this.closeAttempts.push(session.taskId);
     this.sessions.delete(sessionId);
-    if (this.failAllCloses) throw new Error("close failed");
     const task = this.tasks(session.taskId);
     const success = session.completed && task.successOnComplete;
+    const credentials = this.credentialsAtClose
+      ? this.credentialsAtClose(session.taskId)
+      : task.credentials;
+    if (this.failAllCloses) {
+      const error = new Error("close failed");
+      // Only credentials that appear at close travel with the error. Open-time
+      // values are already on the task and must not hide a missing close re-read.
+      if (this.credentialsAtClose) Object.assign(error, credentialFields(credentials));
+      throw error;
+    }
     return {
       success,
       passCount: success ? 1 : 0,
@@ -607,6 +634,7 @@ export class FakeEnv implements EnvClient {
       checks: success
         ? [{ requirement: "task completed", passed: true, message: "" }]
         : [{ requirement: "task completed", passed: false, message: "agent did not finish the task" }],
+      ...credentialFields(credentials),
     };
   }
 

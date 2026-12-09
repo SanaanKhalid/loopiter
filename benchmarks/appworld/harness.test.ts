@@ -46,6 +46,7 @@ import {
 import { CURATOR_SYSTEM_PROMPT, curatorUserPrompt, emptyPlaybook } from "../../src/playbook.js";
 import { bulletsFromRules, decodeBullets, encodeBullets, parseBullets, playbookPolicy, runPlaybookGate } from "./playbook.js";
 import { runEpisode, type EpisodeResult } from "./react.js";
+import { isRawAppWorldLog } from "./artifacts.js";
 import { armReport, closeWarningSummary, PLAYBOOK_DECISION_FILE, readEpisodes, writePlaybookEvidence } from "./report.js";
 import { fingerprintOf, sha256Text } from "./resume.js";
 import { bindRunCap, iclTrainIds, loadDemos, parseArms, runArms } from "./run.js";
@@ -2300,6 +2301,41 @@ test("runArms redacts a harness secret when secrets is omitted", async () => {
       (await readEpisodes(join(overrideDir, "episodes.jsonl"))).filter((row) => row.split === "train"),
     );
     assert.equal(overridden.includes(secret), true);
+
+    const warnings: string[] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "));
+    };
+    const pooledDir = await mkdtemp(join(tmpdir(), "appworld-pool-opt-out-"));
+    const pooledEnv = world();
+    const pooledClose = pooledEnv.close.bind(pooledEnv);
+    pooledEnv.close = async (sessionId) => {
+      const score = await pooledClose(sessionId);
+      return { ...score, closeWarning: secret };
+    };
+    try {
+      await runArms({
+        env: pooledEnv,
+        model: model(),
+        seed: 1,
+        arms: ["baseline"],
+        source: "test_challenge",
+        challengeSizes: sizes,
+        maxSteps: 1,
+        concurrency: 1,
+        demoTokenBudget: 100,
+        reportDir: pooledDir,
+        reactPromptText: "baseline instructions",
+        prices: TEST_PRICES,
+        secrets: [],
+      });
+      const pooled = await readFile(join(pooledDir, "episodes.jsonl"), "utf8");
+      assert.equal(pooled.includes(secret), true);
+      assert.ok(warnings.some((line) => line.includes("disables harness-secret redaction")));
+    } finally {
+      console.warn = originalWarn;
+    }
   } finally {
     if (previous === undefined) delete process.env.OPENAI_API_KEY;
     else process.env.OPENAI_API_KEY = previous;
@@ -2329,6 +2365,42 @@ test("a hung bridge is restarted and the episode is an infra error", async () =>
   await assert.rejects(() => env.split("train"), /timed out/);
   await assert.rejects(() => env.split("train"), /timed out/);
   await env.closeAll();
+});
+
+test("raw log names count only under experiments/outputs", () => {
+  assert.equal(isRawAppWorldLog("experiments/outputs/run/tasks/t/logs/environment_io.md"), true);
+  assert.equal(isRawAppWorldLog("experiments/outputs/run/tasks/t/logs/api_calls.jsonl"), true);
+  assert.equal(isRawAppWorldLog("experiments/outputs/run/tasks/t/logs/other.log"), true);
+  assert.equal(isRawAppWorldLog("reports/environment_io.md"), false);
+  assert.equal(isRawAppWorldLog("reports/api_calls.jsonl"), false);
+  assert.equal(isRawAppWorldLog("/tmp/environment_io.md"), false);
+});
+
+test("resume does not rewrite episode rows already on disk", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "appworld-old-rows-"));
+  const options = {
+    env: new FakeEnv(catalog()),
+    model: new FakeChatModel(() => "```python\napis.supervisor.complete_task()\n```"),
+    seed: 1,
+    arms: ["baseline"] as const,
+    maxSteps: 1,
+    concurrency: 1,
+    demoTokenBudget: 100,
+    reportDir: directory,
+    reactPromptText: "baseline instructions",
+    prices: TEST_PRICES,
+  };
+  await runArms(options);
+  const path = join(directory, "episodes.jsonl");
+  const marker = ["prior", "row", "marker"].join("-");
+  const lines = (await readFile(path, "utf8")).trim().split("\n");
+  const first = JSON.parse(lines[0] ?? "") as { error: string | null };
+  first.error = marker;
+  lines[0] = JSON.stringify(first);
+  const stamped = `${lines.join("\n")}\n`;
+  await writeFile(path, stamped);
+  await runArms({ ...options, env: new FakeEnv(catalog()), resume: true });
+  assert.equal(await readFile(path, "utf8"), stamped);
 });
 
 test("a second run does not append duplicate episode rows", async () => {
