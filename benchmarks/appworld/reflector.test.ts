@@ -963,9 +963,50 @@ test("anchored summaries discard evaluator blocks and literal values in requirem
     "Tiles selected [123456789, 123456788] for $555.99",
   ]) {
     const check = sanitizeCheck({ requirement, passed: false, message: "RuntimeError: secret_name", label: "assert_secret" });
-    assert.match(check.requirement, /Tiles selected/);
+    assert.equal(check.requirement, "Task requirement");
     assert.equal(check.label, "execution_error");
     assert.doesNotMatch(JSON.stringify(check), /secret_name|assert_secret|555|12345678/);
     assert.equal(check.message, "");
   }
+});
+
+test("anchored requirement headings replace free prose with the generic fallback", () => {
+  for (const requirement of [
+    "Assert that the answer is Lisbon",
+    "The total cost is seventeen euros",
+    "album named Quiet Harbor contains the song Amber Road by Lena Marsh",
+    "Tiles selected",
+    "Quiet Harbor ids must match the requested set",
+    "selected Lisbon ids must match the requested set",
+  ]) {
+    const check = sanitizeCheck({ requirement, passed: false, message: "" });
+    assert.equal(check.requirement, "Task requirement", requirement);
+  }
+});
+
+test("anchored requirement headings keep generic phrases and ID-set templates", () => {
+  for (const [requirement, expected] of [
+    ["assert all selected tile_ids match private_data.hidden_tiles (ignore_order)", "selected tile ids must match the requested set"],
+    ["assert all removed album_ids match private_data.to_remove_library_album_ids (ignore_order)", "removed album ids must match the requested set"],
+    ["answers match", "answers match"],
+    ["no extra writes", "no extra writes"],
+    ["task completed", "task completed"],
+    ["Answer  Matches", "Answer  Matches"],
+    ["task requirement", "task requirement"],
+    ["selected song ids must match the requested set", "selected song ids must match the requested set"],
+  ] as const) {
+    const check = sanitizeCheck({ requirement, passed: true, message: "" });
+    assert.equal(check.requirement, expected, requirement);
+  }
+});
+
+test("non-anchored reflector prompts keep raw requirement headings", () => {
+  const requirement = "Assert that the answer is Lisbon";
+  const prompt = assembleReflectorPrompt([{
+    taskId: "train_raw_requirement",
+    success: false,
+    steps: 1,
+    checks: [{ requirement, passed: false, message: "" }],
+  }]);
+  assert.ok(prompt.user.includes(requirement));
 });

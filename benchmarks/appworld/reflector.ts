@@ -26,6 +26,11 @@ export const REFLECTOR_SYSTEM = REFLECTION_FORMAT +
 const EVALUATOR_LINE =
   /private_data|ground[\s-]?truth|expected\s+(?:output|answer|null|result|value)/i;
 
+const GENERIC_REQUIREMENT_HEADINGS = [
+  /^(?:task requirement|answers match|answer matches|no extra writes|task completed)$/i,
+  /^(?:(?:selected|removed|added|created|updated|deleted|kept|remaining|returned|new) )?(?:(?:songs?|albums?|playlists?|files?|notes?|tasks?|items?|contacts?|messages?|events?|transactions?|tiles?|accounts?|orders?|users?) )?ids? must match the requested set\.?$/i,
+];
+
 export interface ReflectionBulletTag {
   id: string;
   tag: "helpful" | "harmful" | "neutral";
@@ -148,8 +153,10 @@ export function sanitizeCheck(check: ReflectorCheck): ReflectorCheck {
     .trim();
   // Fail closed on code, literal values, identifiers and long opaque strings.
   const safe = /^[a-z][a-z ,.-]*$/i.test(summary) && !/\w\.\w|\S{32}|\b(?:assert|left|right|import|lambda|yield|raise|def|return)\b/i.test(summary);
+  const normalized = summary.replace(/\s+/g, " ");
+  const allowListed = GENERIC_REQUIREMENT_HEADINGS.some((re) => re.test(normalized));
   return {
-    requirement: safe ? summary.slice(0, 160) : "Task requirement",
+    requirement: safe && allowListed ? summary.slice(0, 160) : "Task requirement",
     passed: check.passed,
     message: "",
     ...(check.passed ? {} : { label: category }),
