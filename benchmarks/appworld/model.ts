@@ -13,6 +13,7 @@ import {
   readMaxTpm,
   redactSecrets,
   type LivePrices,
+  type RateCard,
   type TokenUse,
 } from "../kb-qa/live.js";
 import { rateLimitDelayMs, readUsage } from "../../examples/prompt-improvement/provider.js";
@@ -64,6 +65,17 @@ export function pricesFromEnv(env: NodeJS.ProcessEnv): LivePrices {
     inputUsdPerMillion: priceOf(env, LIVE_ENV.priceInput, false),
     cachedInputUsdPerMillion: priceOf(env, LIVE_ENV.priceCached, true),
     outputUsdPerMillion: priceOf(env, LIVE_ENV.priceOutput, false),
+  };
+}
+
+export function playbookPricesFromEnv(env: NodeJS.ProcessEnv): LivePrices | undefined {
+  const prefix = "LOOPITER_BENCH_PLAYBOOK_PRICE_";
+  const keys = ["INPUT_PER_1M", "CACHED_INPUT_PER_1M", "OUTPUT_PER_1M"] as const;
+  if (keys.every((key) => env[prefix + key] === undefined)) return undefined;
+  return {
+    inputUsdPerMillion: priceOf(env, prefix + keys[0], false),
+    cachedInputUsdPerMillion: priceOf(env, prefix + keys[1], true),
+    outputUsdPerMillion: priceOf(env, prefix + keys[2], false),
   };
 }
 
@@ -139,8 +151,11 @@ function mutex() {
   };
 }
 
+const ledgerLocks = new WeakMap<LiveLedger, ReturnType<typeof mutex>>();
+
 export class BudgetedModel implements ChatModel {
-  private readonly lock = mutex();
+  private readonly lock: ReturnType<typeof mutex>;
+  readonly rateCard: RateCard;
   private readonly tokens: TokenMinuteWindow;
   private readonly requests: RequestMinuteWindow;
   readonly secrets: readonly string[];
@@ -155,11 +170,15 @@ export class BudgetedModel implements ChatModel {
       maxRequestsPerMinute: number;
       stopAtWarn: boolean;
       secrets: readonly string[];
+      rateCard?: RateCard;
       droppedOutputTokens?: number;
       now?: () => number;
       sleep?: (ms: number) => Promise<void>;
     },
   ) {
+    this.lock = ledgerLocks.get(ledger) ?? mutex();
+    ledgerLocks.set(ledger, this.lock);
+    this.rateCard = options.rateCard ?? { id: "agent", prices: ledger.prices };
     this.maxOutputTokens = options.maxOutputTokens;
     this.droppedOutputTokens = options.droppedOutputTokens ?? DROPPED_ATTEMPT_OUTPUT_TOKENS;
     this.stopAtWarn = options.stopAtWarn;
@@ -189,9 +208,9 @@ export class BudgetedModel implements ChatModel {
       callContext?.signal?.throwIfAborted();
       const worst = worstCaseUse(messages, this.maxOutputTokens);
       const held = await this.lock(async () => {
-        if (!this.ledger.allow(worst, this.stopAtWarn))
+        if (!this.ledger.allow(worst, this.stopAtWarn, this.rateCard.prices))
           throw new CapStop(this.ledger.stopReason ?? "total_cap");
-        return this.ledger.beginAttempt(worst, callContext?.signal);
+        return this.ledger.beginAttempt(worst, callContext?.signal, this.rateCard);
       });
       let sent = false;
       let settled = false;

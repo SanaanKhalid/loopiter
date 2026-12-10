@@ -9,6 +9,8 @@ import type { ReflectorCheck } from "./reflector.js";
 export type RequirementCheck = ReflectorCheck;
 
 export interface ExecResult {
+  docLookupCalls?: number;
+  completeTaskCalled?: boolean;
   output: string;
   completed: boolean;
   /** Credentials learned while the task was open. Used if close cannot reply. */
@@ -35,8 +37,8 @@ export interface TaskScore {
 
 export interface EnvClient {
   split(name: string): Promise<string[]>;
-  open(taskId: string, experimentName?: string): Promise<TaskView & { sessionId: string }>;
-  exec(sessionId: string, code: string): Promise<ExecResult>;
+  open(taskId: string, experimentName?: string, includeApiNames?: boolean): Promise<TaskView & { sessionId: string }>;
+  exec(sessionId: string, code: string, recordCalls?: boolean): Promise<ExecResult>;
   close(sessionId: string): Promise<TaskScore>;
   /** Known task credentials. Does not start or score an episode. */
   credentials(taskId: string): Promise<readonly string[]>;
@@ -254,7 +256,7 @@ export class PythonEnv implements EnvClient {
     });
   }
 
-  async open(taskId: string, experimentName = "loopiter"): Promise<TaskView & { sessionId: string }> {
+  async open(taskId: string, experimentName = "loopiter", includeApiNames = false): Promise<TaskView & { sessionId: string }> {
     const process = await this.acquire();
     try {
       const result = asRecord(
@@ -262,6 +264,7 @@ export class PythonEnv implements EnvClient {
           op: "open",
           task_id: taskId,
           experiment_name: experimentName,
+          include_api_names: includeApiNames,
           source: this.source,
         }),
         "open",
@@ -276,6 +279,7 @@ export class PythonEnv implements EnvClient {
         taskId: asString(result.task_id, "task"),
         instruction: asString(result.instruction, "instruction"),
         supervisor: supervisorOf(result.supervisor),
+        ...(Array.isArray(result.api_names) ? { apiNames: result.api_names.filter((n): n is string => typeof n === "string") } : {}),
         appDescriptions: appsOf(result.app_descriptions),
         scenarioId,
         ...credentialFields(result.credentials),
@@ -286,15 +290,16 @@ export class PythonEnv implements EnvClient {
     }
   }
 
-  async exec(sessionId: string, code: string): Promise<ExecResult> {
+  async exec(sessionId: string, code: string, recordCalls?: boolean): Promise<ExecResult> {
     const session = this.sessionFor(sessionId);
     const result = asRecord(
-      await session.process.request({ op: "exec", session: session.bridgeSession, code }),
+      await session.process.request({ op: "exec", session: session.bridgeSession, code, record_calls: recordCalls === true }),
       "exec",
     );
     return {
       output: asString(result.output, "output"),
       completed: result.completed === true,
+      ...(typeof result.doc_lookup_calls === "number" ? { docLookupCalls: result.doc_lookup_calls, completeTaskCalled: result.complete_task_called === true } : {}),
       ...credentialFields(result.credentials),
     };
   }
@@ -521,6 +526,8 @@ function checksOf(value: unknown): RequirementCheck[] | undefined {
 export interface FakeTask {
   instruction: string;
   successOnComplete: boolean;
+  appDescriptions?: TaskView["appDescriptions"];
+  apiNames?: readonly string[];
   /** Synthetic account passwords or tokens. The model prompt does not include these. */
   credentials?: readonly string[];
 }
@@ -564,7 +571,7 @@ export class FakeEnv implements EnvClient {
     return [...this.splits[split]];
   }
 
-  async open(taskId: string, _experimentName = "loopiter"): Promise<TaskView & { sessionId: string }> {
+  async open(taskId: string, _experimentName = "loopiter", includeApiNames = false): Promise<TaskView & { sessionId: string }> {
     const admitted =
       this.mode === "test_challenge"
         ? this.challengeIds
@@ -592,7 +599,9 @@ export class FakeEnv implements EnvClient {
       appDescriptions: {
         supervisor: "Credentials and task completion.",
         api_docs: "Documentation for the other apps.",
+        ...task.appDescriptions,
       },
+      ...(includeApiNames ? { apiNames: task.apiNames ?? ["supervisor.complete_task"] } : {}),
       scenarioId: taskId.slice(0, Math.max(0, taskId.lastIndexOf("_"))) || taskId,
       ...credentialFields(task.credentials),
     };

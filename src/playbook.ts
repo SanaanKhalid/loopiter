@@ -44,6 +44,22 @@ export const CURATOR_SYSTEM_PROMPT =
   '{"type":"ADD","section":"auth","text":"Read account credentials from the supervisor app before calling other apps."} ' +
   '{"type":"ADD","section":"finish","text":"Call complete_task after the requested change is done."}';
 
+export const CURATOR_ANCHORED_SYSTEM_PROMPT =
+  "You are the curator. Return only a JSON object with an operations array. Each addition has type ADD and string fields section and text. Zero additions are fine. Use at most 40 words per lesson. Name a public app.api from the supplied list in the text. Describe an observable trigger and an action grounded in the trajectory. Omit evaluator vocabulary, literal task data, generic advice and instructions to withhold an answer.";
+
+/** Mirrors the packaged Python evaluator_tokens.json. SDK parity is checked in CI. */
+export const EVALUATOR_TOKENS = [
+  "private_data",
+  "ground[ _-]+truth",
+  "groundtruth",
+  "expected\\s+(?:value|output|answer)",
+  "changed_model_names",
+  "\\btest\\.case\\b",
+  "\\bassert\\s",
+  "\\bwith\\s+test\\s*\\(",
+  "\\b(?:test_|assert_)\\w+",
+] as const;
+
 export interface PlaybookBullet {
   id: string;
   section: string;
@@ -100,6 +116,8 @@ export interface MergePlaybookOptions {
   maxAdds?: number;
   /** Ignore EDIT and REMOVE. The curator prompt asks for ADD only. Default false. */
   addsOnly?: boolean;
+  profile?: "default" | "appworld-anchored";
+  apiNames?: readonly string[];
 }
 
 export interface BulletFeedback {
@@ -187,6 +205,32 @@ export function lintPlaybookBullet(section: string, text: string): string | null
   if (isAnswerGating(text)) return "answer_gating";
   const words = text.trim().split(/\s+/).filter((word) => word.length > 0);
   if (words.length > DEFAULT_BULLET_WORDS) return "word_limit";
+  return null;
+}
+
+const anchoredEvaluator = new RegExp(EVALUATOR_TOKENS.join("|"), "i");
+const copiedExamples = new Set(
+  [...CURATOR_SYSTEM_PROMPT.split("Examples: ")[1]!.matchAll(/"text":"([^"]+)"/g)].map((m) => normalizeBulletText(m[1]!)),
+);
+
+export function lintAnchoredBullet(
+  section: string,
+  text: string,
+  context: { apiNames: readonly string[] },
+): string | null {
+  const normalized = normalizeBulletText(text);
+  const standard = lintPlaybookBullet(section, normalized);
+  if (anchoredEvaluator.test(section + " " + normalized)) return "evaluator_token";
+  if (standard) return standard;
+  if (copiedExamples.has(normalized)) return "copied_example";
+  if (/\b(?:retr(?:y|ies|ying)|back[ -]?off|jitter|timeouts?|logging|exponential(?:ly)?|sensible defaults?)\b/.test(normalized)) return "generic_advice";
+  const known = new Set(context.apiNames.map((name) => name.toLowerCase()));
+  const apps = new Set([...known].map((name) => name.split(".", 1)[0]!));
+  const anchors = [...normalized.matchAll(/(?<![\w.])(apis\.)?(([a-z_]\w*)\.[a-z_]\w*)(?!\w|\.\w)/g)]
+    .filter(([, prefix, , app]) => prefix || apps.has(app!));
+  if (!anchors.length) return "no_api_anchor";
+  if (anchors.some(([, , name]) => !known.has(name!))) return "unknown_api";
+  if (!/\b(?:when|if|after|before|until|whenever|once)\s+\w/.test(normalized)) return "no_trigger";
   return null;
 }
 
@@ -312,7 +356,9 @@ export function mergePlaybook(
         ignored.push({ index, reason: "add_cap" });
         continue;
       }
-      const lint = lintPlaybookBullet(operation.section, operation.text);
+      const lint = options?.profile === "appworld-anchored"
+        ? lintAnchoredBullet(operation.section, operation.text, { apiNames: options.apiNames ?? [] })
+        : lintPlaybookBullet(operation.section, operation.text);
       if (lint) {
         ignored.push({ index, reason: lint });
         dropped.push({ index, section: operation.section, text: operation.text, reason: lint });
@@ -344,6 +390,15 @@ export function mergePlaybook(
         continue;
       }
       const key = normalizeBulletText(operation.text);
+      if (options?.profile === "appworld-anchored") {
+        const section = operation.section ?? bullet.section;
+        const reason = lintAnchoredBullet(section, operation.text, { apiNames: options.apiNames ?? [] });
+        if (reason) {
+          ignored.push({ index, reason });
+          dropped.push({ index, section, text: operation.text, reason });
+          continue;
+        }
+      }
       const owner = textOwners(bullets).get(key);
       if (owner !== undefined && owner !== bullet.id) {
         ignored.push({ index, reason: "duplicate" });

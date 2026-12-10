@@ -10,6 +10,7 @@ model credentials.
 
 from __future__ import annotations
 
+import ast
 import base64
 import errno
 import json
@@ -669,7 +670,7 @@ class SessionWorker:
         return warning
 
 
-def open_world(task_id: str, experiment_name: str, source: object = "official") -> dict:
+def open_world(task_id: str, experiment_name: str, source: object = "official", include_api_names: bool = False) -> dict:
     global NEXT_SESSION
     require_task(task_id, source)
     worker = SessionWorker()
@@ -679,6 +680,7 @@ def open_world(task_id: str, experiment_name: str, source: object = "official") 
                 "op": "open",
                 "task_id": task_id,
                 "experiment_name": sanitize_experiment_name(experiment_name),
+                "include_api_names": include_api_names,
             }
         )
     except Exception:
@@ -693,7 +695,7 @@ def open_world(task_id: str, experiment_name: str, source: object = "official") 
     return {"session": session, **result}
 
 
-def exec_code(session: str, code: str) -> dict:
+def exec_code(session: str, code: str, record_calls: bool = False) -> dict:
     # exec, close, and render continue the session that open already admitted.
     # They do not take a task id. solution_for stays on the official train split.
     worker = SESSIONS.get(session)
@@ -701,7 +703,7 @@ def exec_code(session: str, code: str) -> dict:
         raise RuntimeError("Unknown environment session.")
     # The parent builds the protocol reply from this object. The worker's
     # stdout is not a protocol channel.
-    result = worker.call({"op": "exec", "code": "" if code is None else str(code)})
+    result = worker.call({"op": "exec", "code": "" if code is None else str(code), "record_calls": record_calls})
     remember = getattr(worker, "remember_credentials", None)
     if callable(remember):
         remember(result.get("credentials"))
@@ -887,6 +889,7 @@ def handle(request: dict) -> None:
                     str(request.get("task_id", "")),
                     str(request.get("experiment_name", "")),
                     request.get("source", "official"),
+                    request.get("include_api_names") is True,
                 ),
             }
         )
@@ -896,7 +899,7 @@ def handle(request: dict) -> None:
             {
                 "id": request_id,
                 "ok": True,
-                "result": exec_code(str(request.get("session", "")), str(request.get("code", ""))),
+                "result": exec_code(str(request.get("session", "")), str(request.get("code", "")), request.get("record_calls") is True),
             }
         )
         return
@@ -1062,7 +1065,7 @@ def _remove_task_base_dbs(path: object) -> None:
     shutil.rmtree(resolved, ignore_errors=True)
 
 
-def worker_open(task_id: str, experiment_name: str) -> dict:
+def worker_open(task_id: str, experiment_name: str, include_api_names: bool = False) -> dict:
     AppWorld, _, _, task_id_to_generator_id = appworld_modules()
     name = sanitize_experiment_name(experiment_name)
     try:
@@ -1083,18 +1086,86 @@ def worker_open(task_id: str, experiment_name: str) -> dict:
         "task_id": task_id,
         "instruction": str(world.task.instruction),
         "supervisor": plain_supervisor(world.task.supervisor),
+        **({"api_names": public_api_names(world.task)} if include_api_names else {}),
         "app_descriptions": plain_apps(world.task.app_descriptions),
         "scenario_id": str(task_id_to_generator_id(task_id)),
         "credentials": credentials,
     }
 
 
-def worker_exec(code: str) -> dict:
+def public_api_names(task: object) -> list[str]:
+    docs = task.api_docs  # type: ignore[attr-defined]
+    return sorted(
+        f"{app}.{api}" for app in docs.keys() for api in docs[app].keys()
+        if re.fullmatch(r"[a-z_]\w*", app) and re.fullmatch(r"[a-z_]\w*", api)
+    )
+
+
+def action_calls(code: str) -> dict:
+    """Count direct API call sites in the submitted action, excluding comments and strings."""
+    docs = 0
+    finish = False
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError):
+        return {"doc_lookup_calls": 0, "complete_task_called": False}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        app = node.func.value
+        if isinstance(app, ast.Attribute) and isinstance(app.value, ast.Name) and app.value.id == "apis":
+            docs += int(app.attr == "api_docs")
+            finish |= app.attr == "supervisor" and node.func.attr == "complete_task"
+    return {"doc_lookup_calls": docs, "complete_task_called": finish}
+
+
+def tracked_requests(world: object) -> list | None:
+    requester = getattr(world, "requester", None)
+    tracker = getattr(requester, "request_tracker", None)
+    requests = getattr(tracker, "requests", None)
+    return requests if isinstance(requests, list) else None
+
+
+def execution_calls(world: object, code: str, start: int | None) -> dict:
+    calls = action_calls(code)
+    requests = tracked_requests(world)
+    if start is None or requests is None or len(requests) < start:
+        return calls
+    docs = 0
+    finished = False
+    completion_known = True
+    for entry in requests[start:]:
+        if not isinstance(entry, dict):
+            return calls
+        if isinstance(entry.get("app_name"), str):
+            docs += int(entry["app_name"] == "api_docs")
+            if entry["app_name"] == "supervisor":
+                if isinstance(entry.get("api_name"), str):
+                    finished |= entry["api_name"] == "complete_task"
+                else:
+                    completion_known = False
+        elif isinstance(entry.get("url"), str):
+            path = entry["url"].split("?", 1)[0].split("/")
+            docs += int("api_docs" in path)
+            if "supervisor" in path:
+                completion_known = False
+        else:
+            return calls
+    if completion_known:
+        calls["complete_task_called"] = finished
+    calls["doc_lookup_calls"] = docs
+    return calls
+
+
+def worker_exec(code: str, record_calls: bool = False) -> dict:
     world = worker_state.get("world")
     if world is None:
         raise RuntimeError("Worker has no task.")
     # The agent reads this output on the next turn, so it stays unredacted.
+    requests = tracked_requests(world) if record_calls else None
+    start = len(requests) if requests is not None else None
     output = world.execute("" if code is None else str(code))  # type: ignore[attr-defined]
+    calls = execution_calls(world, code, start) if record_calls else {}
     if output is None:
         output = ""
     current: list[str] = []
@@ -1104,6 +1175,7 @@ def worker_exec(code: str) -> dict:
         current = []
     return {
         "output": str(output),
+        **calls,
         "completed": bool(world.task_completed()),  # type: ignore[attr-defined]
         "credentials": current,
     }
@@ -1450,9 +1522,10 @@ def worker_main() -> None:
                 result = worker_open(
                     str(request.get("task_id", "")),
                     str(request.get("experiment_name", "")),
+                    request.get("include_api_names") is True,
                 )
             elif op == "exec":
-                result = worker_exec(str(request.get("code", "")))
+                result = worker_exec(str(request.get("code", "")), request.get("record_calls") is True)
             elif op == "close":
                 result = worker_close()
             elif op == "release":

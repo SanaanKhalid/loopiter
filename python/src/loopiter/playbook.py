@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from importlib.resources import files
 from typing import Any
 
 from . import _validation as v
@@ -53,6 +54,12 @@ CURATOR_SYSTEM_PROMPT = (
     '{"type":"ADD","section":"lists","text":"Page through list endpoints until a page comes back empty."} '
     '{"type":"ADD","section":"auth","text":"Read account credentials from the supervisor app before calling other apps."} '
     '{"type":"ADD","section":"finish","text":"Call complete_task after the requested change is done."}'
+)
+
+CURATOR_ANCHORED_SYSTEM_PROMPT = "You are the curator. Return only a JSON object with an operations array. Each addition has type ADD and string fields section and text. Zero additions are fine. Use at most 40 words per lesson. Name a public app.api from the supplied list in the text. Describe an observable trigger and an action grounded in the trajectory. Omit evaluator vocabulary, literal task data, generic advice and instructions to withhold an answer."
+
+EVALUATOR_TOKENS = tuple(
+    json.loads(files(__package__).joinpath("evaluator_tokens.json").read_text("utf-8"))
 )
 
 _TASK_LABEL = re.compile(r"\btask\s+[0-9a-f]{5,}\b", re.IGNORECASE)
@@ -114,6 +121,39 @@ def lint_playbook_bullet(section: str, text: str) -> str | None:
     return None
 
 
+def lint_anchored_bullet(section: str, text: str, context: dict[str, Any]) -> str | None:
+    normalized = normalize_bullet_text(text)
+    standard = lint_playbook_bullet(section, normalized)
+    if re.search("|".join(EVALUATOR_TOKENS), section + " " + normalized, re.I | re.ASCII):
+        return "evaluator_token"
+    if standard:
+        return standard
+    if normalized in _COPIED_EXAMPLES:
+        return "copied_example"
+    if re.search(
+        r"\b(?:retr(?:y|ies|ying)|back[ -]?off|jitter|timeouts?|logging|exponential(?:ly)?|sensible defaults?)\b",
+        normalized,
+        re.ASCII,
+    ):
+        return "generic_advice"
+    known = {name.lower() for name in context["apiNames"]}
+    apps = {name.partition(".")[0] for name in known}
+    anchors = [
+        name
+        for prefix, name, app in re.findall(
+            r"(?<![\w.])(apis\.)?(([a-z_]\w*)\.[a-z_]\w*)(?!\w|\.\w)", normalized, re.ASCII
+        )
+        if prefix or app in apps
+    ]
+    if not anchors:
+        return "no_api_anchor"
+    if any(anchor not in known for anchor in anchors):
+        return "unknown_api"
+    if not re.search(r"\b(?:when|if|after|before|until|whenever|once)\s+\w", normalized, re.ASCII):
+        return "no_trigger"
+    return None
+
+
 def prune_playbook(playbook: dict[str, Any], margin: int | None = None) -> dict[str, Any]:
     """Drop bullets whose harmful count exceeds the helpful count by ``margin``.
 
@@ -167,6 +207,12 @@ def normalize_bullet_text(text: str) -> str:
 
 def bullet_texts(bullets: list[dict[str, Any]]) -> list[str]:
     return [bullet["text"] for bullet in bullets]
+
+
+_COPIED_EXAMPLES = {
+    normalize_bullet_text(text)
+    for text in re.findall(r'"text":"([^"]+)"', CURATOR_SYSTEM_PROMPT.split("Examples: ")[1])
+}
 
 
 def curator_user_prompt(playbook: dict[str, Any], lessons: str) -> str:
@@ -250,6 +296,8 @@ def merge_playbook(
     max_text_length: int | None = None,
     max_adds: int | None = None,
     adds_only: bool = False,
+    profile: str = "default",
+    api_names: list[str] | None = None,
 ) -> dict[str, Any]:
     fraction = (
         DEFAULT_MAX_REMOVAL_FRACTION if max_removal_fraction is None else max_removal_fraction
@@ -295,7 +343,13 @@ def merge_playbook(
             if added >= add_limit:
                 ignored.append({"index": index, "reason": "add_cap"})
                 continue
-            lint = lint_playbook_bullet(operation["section"], operation["text"])
+            lint = (
+                lint_anchored_bullet(
+                    operation["section"], operation["text"], {"apiNames": api_names or []}
+                )
+                if profile == "appworld-anchored"
+                else lint_playbook_bullet(operation["section"], operation["text"])
+            )
             if lint:
                 ignored.append({"index": index, "reason": lint})
                 dropped.append(
@@ -332,6 +386,22 @@ def merge_playbook(
                 ignored.append({"index": index, "reason": "unknown_id"})
                 continue
             key = normalize_bullet_text(operation["text"])
+            if profile == "appworld-anchored":
+                section = operation.get("section", bullet["section"])
+                reason = lint_anchored_bullet(
+                    section, operation["text"], {"apiNames": api_names or []}
+                )
+                if reason:
+                    ignored.append({"index": index, "reason": reason})
+                    dropped.append(
+                        {
+                            "index": index,
+                            "section": section,
+                            "text": operation["text"],
+                            "reason": reason,
+                        }
+                    )
+                    continue
             owner = _text_owners(bullets).get(key)
             if owner is not None and owner != bullet["id"]:
                 ignored.append({"index": index, "reason": "duplicate"})
@@ -382,6 +452,8 @@ def apply_curator_text(
     max_text_length: int | None = None,
     max_adds: int | None = None,
     adds_only: bool = False,
+    profile: str = "default",
+    api_names: list[str] | None = None,
 ) -> dict[str, Any]:
     try:
         operations = _operations_from_text(text)
@@ -405,6 +477,8 @@ def apply_curator_text(
         max_text_length=max_text_length,
         max_adds=max_adds,
         adds_only=adds_only,
+        profile=profile,
+        api_names=api_names,
     )
 
 

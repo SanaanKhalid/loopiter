@@ -15,10 +15,12 @@ export const STORED_TRACE_FIELD_CHARS = 4_000;
 
 export const OMITTED = "\n[...omitted...]\n";
 
-export const REFLECTOR_SYSTEM =
+const REFLECTION_FORMAT =
   "You are the reflector. Read each train task. You will see the agent's code, the environment output, and the requirement checks that passed or failed. " +
   'Return only JSON: {"tasks":[{"taskId":"...","error":"...","rootCause":"...","correctApproach":"...","keyInsight":"...","bullets":[{"id":"...","tag":"helpful"}]}]}. ' +
-  "tag is helpful, harmful, or neutral for a playbook bullet this task used. " +
+  "tag is helpful, harmful, or neutral for a playbook bullet this task used. ";
+
+export const REFLECTOR_SYSTEM = REFLECTION_FORMAT +
   "Phrase every field in terms the agent could observe. Do not mention private_data, ground truth, or expected outputs.";
 
 const EVALUATOR_LINE =
@@ -123,6 +125,37 @@ export interface ReflectorCheck {
   label?: string;
 }
 
+/** Use only the requirement heading as prose. Diagnostics and labels can classify
+ * a failure but are never interpolated into the anchored prompt. */
+export function sanitizeCheck(check: ReflectorCheck): ReflectorCheck {
+  const diagnostic = [check.requirement, check.label, check.message].join(" ");
+  let category = "other";
+  if (/changed_model_names|model[ _-]change/i.test(diagnostic)) category = "model_change_mismatch";
+  else if (/execution[ _-]error|exception|http [45]\d\d|(?:type|name|runtime)error/i.test(diagnostic)) category = "execution_error";
+  else if (/answer|assertionerror|\bmatch/i.test(diagnostic)) category = "answer_mismatch";
+
+  const prose = check.requirement.replace(/(```|~~~)[\s\S]*?(?:\1|$)/g, "\n").trim();
+  const heading = prose.split(/[\r\n]|```|~~~|\bwith\s+test\s*\(|\b(?:assertionerror|original values|in (?:left|right) but not|left\s*\/\s*right|expected\b|actual\b|left\s*:|right\s*:)/i)[0]!;
+  const summary = heading
+    .replace(/^assert\s+(?:all\s+)?/i, "")
+    .replace(/\b(?:must\s+)?match(?:es)?\s+(?:private_data|ground[ _-]truth)\b.*/i, "must match the requested set")
+    .replace(/\b(?:private_data|ground[ _-]truth)\b.*/i, "")
+    .replace(/\b(?:test_|assert_)\w+|changed_model_names|test\.case/gi, "")
+    .replace(/\[[^\]]*(?:\]|$)/g, "the requested set")
+    .replace(/(?:[$£€]\s*|\b(?:usd|eur|gbp)\s*)\d[\d,.]*/gi, "the requested amount")
+    .replace(/\b\d[\w-]{5,}\b/g, "the requested item")
+    .replace(/_ids?\b/g, (word) => word.replace("_", " "))
+    .trim();
+  // Fail closed on code, literal values, identifiers and long opaque strings.
+  const safe = /^[a-z][a-z ,.-]*$/i.test(summary) && !/\w\.\w|\S{32}|\b(?:assert|left|right|import|lambda|yield|raise|def|return)\b/i.test(summary);
+  return {
+    requirement: safe ? summary.slice(0, 160) : "Task requirement",
+    passed: check.passed,
+    message: "",
+    ...(check.passed ? {} : { label: category }),
+  };
+}
+
 export interface ReflectorTask {
   taskId: string;
   success: boolean;
@@ -133,7 +166,17 @@ export interface ReflectorTask {
   checks?: readonly ReflectorCheck[];
 }
 
+export interface PackingStats {
+  totalChars: number;
+  traceChars: number;
+  checkChars: number;
+  otherChars: number;
+  traceShare: number;
+  checkShare: number;
+}
+
 export interface ReflectorPrompt {
+  packing: PackingStats;
   system: string;
   user: string;
 }
@@ -161,7 +204,13 @@ export function fitText(text: string, budget: number): string {
 
 export function assembleReflectorPrompt(
   tasks: readonly ReflectorTask[],
-  options?: { maxChars?: number; minTaskChars?: number; bullets?: readonly { id: string; section: string; text: string }[] },
+  options?: {
+    sanitizeChecks?: boolean;
+    traceShare?: number;
+    maxChars?: number;
+    minTaskChars?: number;
+    bullets?: readonly { id: string; section: string; text: string }[];
+  },
 ): ReflectorPrompt {
   const maxChars = options?.maxChars ?? DEFAULT_REFLECTOR_PROMPT_CHARS;
   const minTaskChars = options?.minTaskChars ?? DEFAULT_REFLECTOR_TASK_FLOOR;
@@ -172,12 +221,31 @@ export function assembleReflectorPrompt(
   }
   if (!Number.isSafeInteger(minTaskChars) || minTaskChars < 0)
     throw new Error("Reflector per-task floor must be a non-negative integer.");
-  const system = codePoints(REFLECTOR_SYSTEM) <= maxChars ? REFLECTOR_SYSTEM : fitText(REFLECTOR_SYSTEM, maxChars);
+  const instructions = options?.sanitizeChecks
+    ? REFLECTION_FORMAT + "Use the action, output, and short requirement summaries. Phrase each lesson in terms the agent can observe."
+    : REFLECTOR_SYSTEM;
+  const system = fitText(instructions, maxChars);
   const bulletText = formatBullets(options?.bullets ?? []);
   const userBudget = maxChars - codePoints(system);
-  const userBody = renderTasks(orderTasks(tasks), Math.max(0, userBudget - codePoints(bulletText) - (bulletText ? 2 : 0)), minTaskChars);
-  const user = bulletText && userBody ? `${bulletText}\n\n${userBody}` : bulletText || userBody;
-  return { system, user: codePoints(user) <= userBudget ? user : fitText(user, userBudget) };
+  const counts = { traceChars: 0, checkChars: 0 };
+  const traceShare = options?.sanitizeChecks ? options.traceShare ?? 0.6 : undefined;
+  if (traceShare !== undefined && !(traceShare >= 0 && traceShare <= 1))
+    throw new Error("Trace share must be between zero and one.");
+  const ordered = orderTasks(tasks).map((task) =>
+    options?.sanitizeChecks && task.checks ? { ...task, checks: task.checks.map(sanitizeCheck) } : task,
+  );
+  const taskBudget = Math.max(0, userBudget - codePoints(bulletText) - (bulletText ? 2 : 0));
+  const userBody = renderTasks(ordered, taskBudget, minTaskChars, counts, traceShare);
+  const user = fitText(bulletText && userBody ? `${bulletText}\n\n${userBody}` : bulletText || userBody, userBudget);
+  const total = codePoints(system) + codePoints(user);
+  const packing = {
+    totalChars: total,
+    ...counts,
+    otherChars: total - counts.traceChars - counts.checkChars,
+    traceShare: counts.traceChars / total,
+    checkShare: counts.checkChars / total,
+  };
+  return { system, user, packing };
 }
 
 function formatBullets(bullets: readonly { id: string; section: string; text: string }[]): string {
@@ -199,14 +267,18 @@ function orderTasks(tasks: readonly ReflectorTask[]): ReflectorTask[] {
   });
 }
 
-function renderTasks(tasks: readonly ReflectorTask[], budget: number, floor = 0): string {
+function renderTasks(tasks: readonly ReflectorTask[], budget: number, floor: number, counts: ExcerptCounts, traceShare?: number): string {
   if (budget <= 0) return "";
   if (tasks.length === 0) return fitText("No train tasks.", budget);
-  const full = tasks.map((task) => renderTask(task, Number.MAX_SAFE_INTEGER));
+  const naturalCounts = { traceChars: 0, checkChars: 0 };
+  const full = tasks.map((task) => renderTask(task, Number.MAX_SAFE_INTEGER, naturalCounts, traceShare));
   const separator = "\n\n";
   const gaps = separator.length * Math.max(0, tasks.length - 1);
   const natural = full.reduce((sum, section) => sum + codePoints(section), 0) + gaps;
-  if (natural <= budget) return full.join(separator);
+  if (natural <= budget) {
+    Object.assign(counts, naturalCounts);
+    return full.join(separator);
+  }
 
   const bodyBudget = Math.max(0, budget - gaps);
   // A failed task weighs three times a success so its trace and checks survive first.
@@ -233,7 +305,7 @@ function renderTasks(tasks: readonly ReflectorTask[], budget: number, floor = 0)
       spare -= give;
     }
   }
-  const sections = tasks.map((task, index) => renderTask(task, shares[index] ?? 0));
+  const sections = tasks.map((task, index) => renderTask(task, shares[index] ?? 0, counts, traceShare));
   const joined = sections.filter((section) => section.length > 0).join(separator);
   return codePoints(joined) <= budget ? joined : fitText(joined, budget);
 }
@@ -253,36 +325,64 @@ function allocate(weights: readonly number[], budget: number): number[] {
   return shares;
 }
 
-function renderTask(task: ReflectorTask, budget: number): string {
+type ExcerptCounts = Pick<PackingStats, "traceChars" | "checkChars">;
+
+function renderTask(task: ReflectorTask, budget: number, counts: ExcerptCounts, traceShare?: number): string {
   if (budget <= 0) return "";
   const header = `Task ${task.taskId}\nsuccess=${task.success ? 1 : 0} steps=${task.steps}`;
   const headerText = codePoints(header) <= budget ? header : fitText(header, budget);
   if (codePoints(headerText) >= budget) return headerText;
-  const body = packBody(budget - codePoints(headerText) - 1, task);
+  const body = packBody(budget - codePoints(headerText) - 1, task, counts, traceShare);
   if (!body) return headerText;
   const combined = `${headerText}\n${body}`;
   return codePoints(combined) <= budget ? combined : fitText(combined, budget);
 }
 
-function packBody(budget: number, task: ReflectorTask): string {
+function packBody(budget: number, task: ReflectorTask, counts: ExcerptCounts, traceShare?: number): string {
   if (budget <= 0) return "";
   const fails = formatFailures(task.checks);
   const passes = formatPasses(task.checks);
-  const trace = formatTrace(task.trace);
-  const checks = joinParts([fails, passes]);
-  const full = joinParts([checks, trace]);
-  if (codePoints(full) <= budget) return full;
-  if (!checks) return fitText(trace, budget);
-  // Keep requirement checks, failed ones before passes, and give the rest of the task to the trace.
-  if (codePoints(checks) >= budget) {
-    if (fails && codePoints(fails) < budget) {
-      const room = budget - codePoints(fails) - 1;
-      return joinParts([fails, fitLines(passes, room)]);
+  let checks = joinParts([fails, passes]);
+  let trace: string;
+  if (traceShare !== undefined && task.trace?.length) {
+    const reserve = Math.floor(budget * traceShare);
+    const available = Math.min(budget, Math.max(reserve, budget - codePoints(checks) - 1));
+    trace = prioritizedTrace(task.trace, available);
+    checks = fitText(checks, budget - codePoints(trace) - 1);
+  } else {
+    trace = formatTrace(task.trace);
+    if (codePoints(checks) >= budget) {
+      checks = fails && codePoints(fails) < budget
+        ? joinParts([fails, fitLines(passes, budget - codePoints(fails) - 1)])
+        : fitText(fails || passes, budget);
+      trace = "";
+    } else {
+      trace = fitText(trace, budget - codePoints(checks) - Number(Boolean(checks)));
     }
-    return fitText(fails || passes, budget);
   }
-  const traceBudget = budget - codePoints(checks) - 1;
-  return joinParts([checks, fitText(trace, traceBudget)]);
+  if (task.checks?.length) counts.checkChars += codePoints(checks);
+  if (task.trace?.length) counts.traceChars += codePoints(trace);
+  return joinParts([checks, trace]);
+}
+
+function prioritizedTrace(steps: readonly ReflectorStep[], budget: number): string {
+  const error = /traceback|exception|\w+error\b|HTTP[^\n]{0,12}[45]\d\d/i;
+  const ranked = steps.map((step, index) => ({ ...step, index, error: error.test(step.output) }))
+    .sort((a, b) => Number(b.error) - Number(a.error) || b.index - a.index);
+  const parts: string[] = [];
+  let remaining = budget;
+  for (const step of ranked) {
+    const action = `Step ${step.index + 1} action:\n${step.action}`;
+    const output = `Step ${step.index + 1} output:\n${step.output}`;
+    const actionBudget = Math.max(Math.floor(remaining / 2), remaining - codePoints(output) - 1);
+    const excerpt = fitText(action, actionBudget);
+    const block = joinParts([excerpt, fitText(output, remaining - codePoints(excerpt) - 1)]);
+    if (!block) break;
+    parts.push(block);
+    remaining -= codePoints(block) + 1;
+    if (remaining <= 0) break;
+  }
+  return joinParts(parts);
 }
 
 function joinParts(parts: readonly string[]): string {

@@ -175,6 +175,7 @@ export function profileMicro(profile: CostProfile, prices: LivePrices, calls: nu
 export function renderEstimate(input: {
   plan: EstimatePlan;
   prices: LivePrices;
+  playbookPrices?: LivePrices;
   maxSteps: number;
   deployment: string;
   source?: string;
@@ -229,7 +230,7 @@ export function renderEstimate(input: {
             output: profile.outputTokens,
             cached: Math.min(reflectorInput, Math.floor(reflectorInput * profile.cacheRate)),
           },
-          input.prices,
+          input.playbookPrices ?? input.prices,
         ) +
       input.plan.curatorCalls *
         liveCostMicroUsd(
@@ -238,7 +239,7 @@ export function renderEstimate(input: {
             output: profile.outputTokens,
             cached: Math.min(8_000, Math.floor(8_000 * profile.cacheRate)),
           },
-          input.prices,
+          input.playbookPrices ?? input.prices,
         );
     lines.push(
       `${profile.name}: ${profile.steps} steps, ${formatUsd(episodes + extras)} USD`,
@@ -246,4 +247,20 @@ export function renderEstimate(input: {
   }
   lines.push("No provider calls were made.");
   return `${lines.join("\n")}\n`;
+}
+
+export function crossFitEpisodes(tasks: number, repeats: {
+  baseline: number;
+  full: number;
+  user: number;
+  retrieved: number;
+  placebo: number;
+}) {
+  return {
+    baseline: tasks * repeats.baseline,
+    full: tasks * repeats.full,
+    user: tasks * repeats.user,
+    retrieved: tasks * repeats.retrieved,
+    placebo: tasks * repeats.placebo,
+  };
 }

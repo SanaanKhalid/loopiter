@@ -21,6 +21,7 @@ import {
   fitText,
   OMITTED,
   reflectorPromptSize,
+  sanitizeCheck,
   STORED_TRACE_FIELD_CHARS,
   type ReflectorTask,
 } from "./reflector.js";
@@ -921,3 +922,50 @@ function priorWithSecret(taskId: string, secret: string): EpisodeResult {
     checks: [{ requirement: secret, passed: false, message: `saw ${secret}`, label: secret }],
   };
 }
+
+test("anchored packing keeps safe requirement headings and prioritized action evidence across 150 entries", () => {
+  const raw = {
+    requirement: "assert all selected tile_ids match private_data.hidden_tiles (ignore_order)",
+    message: "with test('unseen'):\n```python\nassert_internal(98765)\n```\nAssertionError: Original values: left/right [123456789]",
+    label: "test_hidden_tiles",
+    passed: false,
+  };
+  const tasks = Array.from({ length: 150 }, (_, i) => ({
+    taskId: `entry_${i}`, success: false, steps: 3,
+    checks: Array.from({ length: 20 }, () => raw),
+    trace: [
+      { action: "start", output: "a".repeat(800) },
+      { action: `call_tile_${i}()`, output: "HTTP 409 " + "b".repeat(800) },
+      { action: "finish", output: "c".repeat(800) },
+    ],
+  }));
+  const prompt = assembleReflectorPrompt(tasks, { sanitizeChecks: true });
+  assert.match(prompt.user, /selected tile ids must match the requested set/);
+  assert.match(prompt.user, /answer_mismatch/);
+  assert.doesNotMatch(prompt.system, /private_data|ground.truth|expected output/);
+  assert.doesNotMatch(prompt.user, /hidden|private_data|with test|```|98765|123456789|left\/right|AssertionError|Original values/);
+  for (let i = 0; i < tasks.length; i++) assert.ok(prompt.user.includes(`call_tile_${i}()`));
+  const stats = prompt.packing;
+  assert.equal(stats.totalChars, reflectorPromptSize(prompt));
+  assert.equal(stats.traceChars + stats.checkChars + stats.otherChars, reflectorPromptSize(prompt));
+  assert.ok(stats.traceShare >= 0.5);
+  assert.ok(stats.checkShare > 0);
+  assert.ok(reflectorPromptSize(prompt) <= 96_000);
+});
+
+test("anchored summaries discard evaluator blocks and literal values in requirement fields", () => {
+  for (const requirement of [
+    "Tiles selected\nwith test(secret_name):\n    assert secret_name",
+    "```python\nwith test(secret_name):\n    assert secret_name\n```\nTiles selected",
+    "Tiles selected\nOriginal values: secret_name",
+    "Tiles selected\nIn left but not right: [secret_name]",
+    "Tiles selected\nAssertionError: expected value secret_name",
+    "Tiles selected [123456789, 123456788] for $555.99",
+  ]) {
+    const check = sanitizeCheck({ requirement, passed: false, message: "RuntimeError: secret_name", label: "assert_secret" });
+    assert.match(check.requirement, /Tiles selected/);
+    assert.equal(check.label, "execution_error");
+    assert.doesNotMatch(JSON.stringify(check), /secret_name|assert_secret|555|12345678/);
+    assert.equal(check.message, "");
+  }
+});

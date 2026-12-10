@@ -31,7 +31,7 @@ import {
 } from "./constants.js";
 import { runCrossFit } from "./cross-fit.js";
 import { PythonEnv, type EnvClient } from "./env.js";
-import { estimatePlan, renderEstimate } from "./estimate.js";
+import { crossFitEpisodes, estimatePlan, renderEstimate } from "./estimate.js";
 import {
   appendSystem,
   demoBlock,
@@ -52,6 +52,7 @@ import {
   outputTokenCap,
   paceFromEnv,
   pricesFromEnv,
+  playbookPricesFromEnv,
   reasoningEffortOf,
   resetHarnessSecretOptOutWarning,
   resolveHarnessSecrets,
@@ -205,6 +206,8 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
   const prior = await readEpisodes(jsonlPath);
   if (prior.length > 0 && !options.resume)
     throw new Error("Episode log already has rows. Pass --resume to continue.");
+  const playbookPrices = options.playbookModel instanceof BudgetedModel && options.playbookModel.rateCard.id === "playbook"
+    ? options.playbookModel.rateCard.prices : undefined;
   const fingerprint =
     options.configFingerprint ??
     fingerprintOf({
@@ -215,6 +218,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
       demoTokenBudget: options.demoTokenBudget,
       deployment: options.deployment ?? "",
       prices: options.prices,
+      ...(playbookPrices ? { playbookPrices } : {}),
       hardCapUsd: options.hardCapUsd ?? "",
       warnUsd: options.warnUsd ?? "",
       maxOutputTokens: options.maxOutputTokens ?? 0,
@@ -265,6 +269,7 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
 
   const publish = async (complete: boolean) => {
     const baseline = heldOut.get("baseline") ?? [];
+    const byCardMicroUsd = options.model instanceof BudgetedModel ? options.model.ledger.runByCardMicroUsd : undefined;
     const report: AppWorldReport = {
       schemaVersion: 1,
       complete,
@@ -295,7 +300,12 @@ export async function runArms(options: RunOptions): Promise<RunResult> {
           }
         : null,
       heldOutComparisons: heldOutComparisons(heldOut, options.playbookSeed === "strong"),
-      spend,
+      spend: {
+        ...spend,
+        ...(byCardMicroUsd ? { byCardMicroUsd } : {}),
+        ...(byCardMicroUsd && playbookPrices
+          ? { totalMicroUsd: byCardMicroUsd.agent + byCardMicroUsd.playbook } : {}),
+      },
     };
     await writeReport(reportPath, report);
     return report;
@@ -864,8 +874,9 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
           "--dropped-output-tokens sets the output allowance for a dropped request.",
           "--playbook-seed strong starts the playbook from the strong arm's rules.",
           "--playbook-model names the reflector and curator deployment.",
-          "Spend uses the LOOPITER_BENCH_PRICE_* rate card for every call.",
-          "A different deployment needs --playbook-model-same-rate-card.",
+          "LOOPITER_BENCH_PLAYBOOK_PRICE_* sets a separate rate card under the shared cap.",
+          "A different deployment needs that triplet or --playbook-model-same-rate-card.",
+          "Cross-fit supports --anchored-profile, --retrieval-repeats, --placebo-repeats and --record-heldout-traces.",
           "--rounds defaults to 1. A higher value runs that many playbook rounds.",
           "--round-train-scenarios lists one train-scenario count per round.",
           "Multi-round playbook improvement cannot be resumed.",
@@ -883,10 +894,12 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
     const playbookDeployment = option(argv, "--playbook-model");
     const deployment =
       option(argv, "--deployment") ?? (env.AZURE_OPENAI_DEPLOYMENT?.trim() || DEFAULT_DEPLOYMENT);
+    const playbookPrices = playbookPricesFromEnv(env);
     assertPlaybookModelRateCard(
       deployment,
       playbookDeployment,
       argv.includes("--playbook-model-same-rate-card"),
+      playbookPrices,
     );
     const arms = parseArms(option(argv, "--arms"));
     const playbookSeed = parsePlaybookSeed(option(argv, "--playbook-seed"));
@@ -911,6 +924,14 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
     const baselineRepeats = parseOptionalRepeats(option(argv, "--baseline-repeats"), "--baseline-repeats");
     const systemRepeats = parseOptionalRepeats(option(argv, "--system-repeats"), "--system-repeats");
     const userRepeats = parseOptionalRepeats(option(argv, "--user-repeats"), "--user-repeats");
+    const retrievalRepeats = parseOptionalRepeats(option(argv, "--retrieval-repeats"), "--retrieval-repeats") ?? 0;
+    const placeboRepeats = parseOptionalRepeats(option(argv, "--placebo-repeats"), "--placebo-repeats") ?? 0;
+    const anchoredProfile = argv.includes("--anchored-profile");
+    const recordHeldoutTraces = argv.includes("--record-heldout-traces");
+    if (!crossFit && (anchoredProfile || recordHeldoutTraces || argv.includes("--retrieval-repeats") || argv.includes("--placebo-repeats")))
+      throw new Error("Anchored profile, recording and arm repeats are only used with --cross-fit.");
+    if ((retrievalRepeats || placeboRepeats) && !anchoredProfile)
+      throw new Error("Retrieval and placebo repeats require --anchored-profile.");
     const playbookPlacement = parsePlacement(option(argv, "--playbook-placement"));
     const stepRatio = parseStepRatio(option(argv, "--step-ratio"));
     const maxAdds = option(argv, "--max-adds");
@@ -939,16 +960,22 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
           ? DEV_COUNT
           : officialSelection.dev;
       const tasks = train + dev;
-      const baselineN = baselineRepeats ?? 2;
-      const systemN = systemRepeats ?? 2;
-      const userN = userRepeats ?? 0;
+      const episodes = crossFitEpisodes(tasks, {
+        baseline: baselineRepeats ?? 2,
+        full: systemRepeats ?? 2,
+        user: userRepeats ?? 0,
+        retrieved: retrievalRepeats,
+        placebo: placeboRepeats,
+      });
       process.stdout.write(
         [
           "AppWorld cross-fit estimate",
           `Tasks: ${tasks}`,
-          `Baseline episodes: ${tasks * baselineN}`,
-          `System placement episodes: ${tasks * systemN}`,
-          `User placement episodes: ${tasks * userN}`,
+          `Baseline episodes: ${episodes.baseline}`,
+          `System placement episodes: ${episodes.full}`,
+          `User placement episodes: ${episodes.user}`,
+          `Retrieved episodes: ${episodes.retrieved}`,
+          `Placebo episodes: ${episodes.placebo}`,
           "Reflector calls: 2",
           "Curator calls: 2",
           "No provider calls were made.",
@@ -987,6 +1014,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
               : {}),
           }),
           prices,
+          ...(playbookPrices ? { playbookPrices } : {}),
           maxSteps,
           deployment,
           source,
@@ -1050,14 +1078,6 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
         ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
       });
     }
-    const model = new BudgetedModel(azure, ledger, {
-      maxOutputTokens: maxOutput,
-      droppedOutputTokens,
-      maxTokensPerMinute: pace.maxTokensPerMinute,
-      maxRequestsPerMinute: pace.maxRequestsPerMinute,
-      stopAtWarn: argv.includes("--stop-at-warn"),
-      secrets: [apiKey, ...secrets],
-    });
     const budgetOptions = {
       maxOutputTokens: maxOutput,
       droppedOutputTokens,
@@ -1066,7 +1086,13 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
       stopAtWarn: argv.includes("--stop-at-warn"),
       secrets: [apiKey, ...secrets],
     };
-    const playbookModel = playbookAzure ? new BudgetedModel(playbookAzure, ledger, budgetOptions) : model;
+    const model = new BudgetedModel(azure, ledger, budgetOptions);
+    const playbookModel = playbookAzure
+      ? new BudgetedModel(playbookAzure, ledger, {
+          ...budgetOptions,
+          ...(playbookPrices ? { rateCard: { id: "playbook", prices: playbookPrices } } : {}),
+        })
+      : model;
     const bridgeTimeoutMs =
       positiveInt(
         option(argv, "--bridge-timeout-seconds") ?? String(DEFAULT_BRIDGE_TIMEOUT_MS / 1000),
@@ -1151,6 +1177,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
           ...(baselineRepeats === undefined ? {} : { baselineRepeats }),
           ...(systemRepeats === undefined ? {} : { systemRepeats }),
           ...(userRepeats === undefined ? {} : { userRepeats }),
+          retrievalRepeats, placeboRepeats, anchoredProfile, recordHeldoutTraces,
           baselineMessages,
           reportDir,
           runId,
@@ -1331,28 +1358,29 @@ function parseSplitSelection(raw: string, name: string): number | "all" {
 function parseOptionalRepeats(raw: string | undefined, name: string): number | undefined {
   if (raw === undefined) return undefined;
   if (!/^\d+$/.test(raw.trim())) throw new Error(`${name} must be a non-negative integer.`);
-  return Number(raw.trim());
+  const count = Number(raw.trim());
+  if (!Number.isSafeInteger(count)) throw new Error(`${name} exceeds the safe integer range.`);
+  return count;
 }
 
-/**
- * Spend is accounted with one rate card, the LOOPITER_BENCH_PRICE_* variables.
- * A reflector deployment that differs from the agent deployment is refused
- * until the caller confirms it bills at those same rates.
- */
 export function assertPlaybookModelRateCard(
   agentDeployment: string,
   playbookDeployment: string | undefined,
   acknowledged: boolean,
+  prices?: LivePrices,
 ): void {
+  if (prices && acknowledged)
+    throw new Error("Choose either LOOPITER_BENCH_PLAYBOOK_PRICE_* or --playbook-model-same-rate-card.");
+  if (prices && !playbookDeployment) throw new Error("Playbook pricing requires --playbook-model.");
   if (!playbookDeployment) {
     if (acknowledged)
       throw new Error("--playbook-model-same-rate-card requires --playbook-model.");
     return;
   }
-  if (playbookDeployment === agentDeployment) return;
+  if (playbookDeployment === agentDeployment || prices) return;
   if (!acknowledged) {
     throw new Error(
-      "--playbook-model uses the agent rate card (LOOPITER_BENCH_PRICE_INPUT_PER_1M, LOOPITER_BENCH_PRICE_CACHED_INPUT_PER_1M, and LOOPITER_BENCH_PRICE_OUTPUT_PER_1M). Pass --playbook-model-same-rate-card when that deployment bills at those same rates.",
+      "--playbook-model uses the agent rate card (LOOPITER_BENCH_PRICE_INPUT_PER_1M, LOOPITER_BENCH_PRICE_CACHED_INPUT_PER_1M, and LOOPITER_BENCH_PRICE_OUTPUT_PER_1M). Set the LOOPITER_BENCH_PLAYBOOK_PRICE_* triplet or pass --playbook-model-same-rate-card when that deployment bills at the same rates.",
     );
   }
 }

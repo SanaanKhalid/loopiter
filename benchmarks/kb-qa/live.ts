@@ -437,7 +437,20 @@ export interface PlanSummary {
   calls: PlannedCall[];
 }
 
+export interface RateCard {
+  id: "agent" | "playbook";
+  prices: LivePrices;
+}
+
+interface Reservation {
+  micro: number;
+  tokens: TokenUse;
+  card: RateCard;
+}
+
 interface LedgerFile {
+  byCardMicroUsd?: Record<RateCard["id"], number>;
+  playbookRuns?: Record<string, number>;
   schemaVersion: 1;
   currency: "USD";
   totalMicroUsd: number;
@@ -485,6 +498,16 @@ export class LiveLedger {
   warnCrossed = false;
   rejectedAttempts = 0;
   stopReason: LiveStopReason | null = null;
+  readonly byCardMicroUsd = { agent: 0, playbook: 0 };
+  readonly invocationByCard = { agent: 0, playbook: 0 };
+  private playbookRuns: Record<string, number> = {};
+
+  get runByCardMicroUsd() {
+    if (!this.runKey) return { ...this.invocationByCard };
+    const playbook = this.playbookRuns[this.runKey] ?? 0;
+    return { agent: this.runSpendMicroUsd - playbook, playbook };
+  }
+
   /** When set, hard and warn caps apply to this run's stored spend. */
   private runCaps = false;
   private runKey: string | null = null;
@@ -559,22 +582,22 @@ export class LiveLedger {
     return this.runCaps ? this.runSpendMicroUsd : this.totalMicroUsd;
   }
 
-  worstMicro(tokens: TokenUse): number {
+  worstMicro(tokens: TokenUse, prices = this.prices): number {
     const rate = Math.max(
-      this.prices.inputUsdPerMillion,
-      this.prices.cachedInputUsdPerMillion,
+      prices.inputUsdPerMillion,
+      prices.cachedInputUsdPerMillion,
     );
-    return roundedMicro(tokens.input * rate + tokens.output * this.prices.outputUsdPerMillion);
+    return roundedMicro(tokens.input * rate + tokens.output * prices.outputUsdPerMillion);
   }
 
-  allow(tokens: TokenUse, stopAtWarn: boolean): boolean {
+  allow(tokens: TokenUse, stopAtWarn: boolean, prices = this.prices): boolean {
     if (this.stopReason) return false;
     const spent = this.spendAgainstCap();
     if (stopAtWarn && spent >= this.caps.warnMicroUsd) {
       this.stopReason = "warn";
       return false;
     }
-    const worst = this.worstMicro(tokens);
+    const worst = this.worstMicro(tokens, prices);
     if (this.invocationMicroUsd + worst > this.caps.invocationMicroUsd) {
       this.stopReason = "invocation_cap";
       return false;
@@ -590,20 +613,22 @@ export class LiveLedger {
   async beginAttempt(
     tokens: TokenUse,
     signal?: AbortSignal,
-  ): Promise<{ micro: number; tokens: TokenUse }> {
+    rateCard: RateCard = { id: "agent", prices: this.prices },
+  ): Promise<Reservation> {
     signal?.throwIfAborted();
-    const micro = this.worstMicro(tokens);
-    this.apply(micro, tokens, 1);
+    const card = { id: rateCard.id, prices: { ...rateCard.prices } };
+    const micro = this.worstMicro(tokens, card.prices);
+    this.apply(micro, tokens, 1, card.id);
     this.attempts += 1;
     this.invocationAttempts += 1;
     try {
       await this.persist(signal);
     } catch (error) {
-      this.undoHold(micro, tokens);
+      this.undoHold(micro, tokens, card.id);
       throw error;
     }
     if (signal?.aborted) {
-      this.undoHold(micro, tokens);
+      this.undoHold(micro, tokens, card.id);
       const bound = boundAbort(REPORT_IO_MS);
       try {
         await this.persist(bound.signal);
@@ -614,7 +639,7 @@ export class LiveLedger {
       }
       throw abortReason(signal);
     }
-    return { micro, tokens };
+    return { micro, tokens, card };
   }
 
   /** A 4xx rejected before processing. The pre-call hold is already gone. */
@@ -624,31 +649,31 @@ export class LiveLedger {
 
   /** Drop a hold that never sent a request, so an aborted attempt is not billed. */
   async releaseAttempt(
-    held: { micro: number; tokens: TokenUse },
+    held: Reservation,
     signal?: AbortSignal,
   ): Promise<void> {
-    this.undoHold(held.micro, held.tokens);
+    this.undoHold(held.micro, held.tokens, held.card.id);
     await this.persist(signal).catch(() => undefined);
   }
 
   /** Drop a reservation that was not billed. The attempt stays counted. */
   async releaseUnbilled(
-    held: { micro: number; tokens: TokenUse },
+    held: Reservation,
     signal?: AbortSignal,
   ): Promise<void> {
-    this.apply(held.micro, held.tokens, -1);
+    this.apply(held.micro, held.tokens, -1, held.card.id);
     this.noteRejected();
     await this.persist(signal).catch(() => undefined);
   }
 
   async finishAttempt(
-    held: { micro: number; tokens: TokenUse },
+    held: Reservation,
     actual: TokenUse,
     completed: boolean,
     signal?: AbortSignal,
   ): Promise<void> {
-    this.apply(held.micro, held.tokens, -1);
-    this.apply(liveCostMicroUsd(actual, this.prices), actual, 1);
+    this.apply(held.micro, held.tokens, -1, held.card.id);
+    this.apply(liveCostMicroUsd(actual, held.card.prices), actual, 1, held.card.id);
     if (completed) {
       this.calls += 1;
       this.invocationCalls += 1;
@@ -661,8 +686,8 @@ export class LiveLedger {
     await this.persist(signal);
   }
 
-  private undoHold(micro: number, tokens: TokenUse): void {
-    this.apply(micro, tokens, -1);
+  private undoHold(micro: number, tokens: TokenUse, id: RateCard["id"]): void {
+    this.apply(micro, tokens, -1, id);
     this.attempts = Math.max(0, this.attempts - 1);
     this.invocationAttempts = Math.max(0, this.invocationAttempts - 1);
   }
@@ -711,9 +736,19 @@ export class LiveLedger {
         ? file.rejectedAttempts
         : 0;
     this.runs = readRunSpend(file.runs);
+    this.playbookRuns = readRunSpend(file.playbookRuns);
+    const cards = readRunSpend(file.byCardMicroUsd);
+    this.byCardMicroUsd.playbook = cards.playbook ?? 0;
+    this.byCardMicroUsd.agent = this.totalMicroUsd - this.byCardMicroUsd.playbook;
+    if (this.byCardMicroUsd.agent < 0 || (file.byCardMicroUsd && cards.agent !== this.byCardMicroUsd.agent))
+      throw new LiveGateError("Spend ledger card totals are inconsistent.");
   }
 
-  private apply(micro: number, tokens: TokenUse, direction: 1 | -1): void {
+  private apply(micro: number, tokens: TokenUse, direction: 1 | -1, id: RateCard["id"]): void {
+    this.byCardMicroUsd[id] += direction * micro;
+    this.invocationByCard[id] += direction * micro;
+    if (this.runKey && id === "playbook")
+      this.playbookRuns[this.runKey] = (this.playbookRuns[this.runKey] ?? 0) + direction * micro;
     this.totalMicroUsd += direction * micro;
     this.invocationMicroUsd += direction * micro;
     if (this.runCaps && this.runKey) {
@@ -745,6 +780,8 @@ export class LiveLedger {
       warnCrossed: this.warnCrossed,
       rejectedAttempts: this.rejectedAttempts,
       runs: this.runs,
+      playbookRuns: this.playbookRuns,
+      byCardMicroUsd: this.byCardMicroUsd,
       updatedAt: new Date().toISOString(),
     };
     const json = `${JSON.stringify(file)}\n`;

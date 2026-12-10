@@ -1104,6 +1104,49 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
         self.assertIn("TAIL", failed["message"])
         self.assertNotIn("credentials", self.bridge.worker_state)
 
+    def test_public_catalog_and_action_metrics(self):
+        class Task:
+            api_docs = {"venmo": {"login": {}}, "spotify": {"show_song_library": {}}}
+
+        self.assertEqual(
+            self.bridge.public_api_names(Task()), ["spotify.show_song_library", "venmo.login"]
+        )
+        action = (
+            "# apis.api_docs.fake()\n"
+            "print('apis.api_docs.fake()')\n"
+            "apis.api_docs.show_api_doc()\n"
+            "apis.supervisor.complete_task()"
+        )
+        self.assertEqual(
+            self.bridge.action_calls(action), {"doc_lookup_calls": 1, "complete_task_called": True}
+        )
+
+        class Tracker:
+            requests = [
+                {"app_name": "api_docs"},
+                {"url": "/api_docs/description"},
+                {"app_name": "supervisor", "api_name": "complete_task"},
+            ]
+
+        class World:
+            class requester:
+                request_tracker = Tracker()
+
+        self.assertEqual(
+            self.bridge.execution_calls(World(), "", 0),
+            {
+                "doc_lookup_calls": 2,
+                "complete_task_called": True,
+            },
+        )
+        self.assertEqual(
+            self.bridge.execution_calls(World(), action, 3),
+            {
+                "doc_lookup_calls": 0,
+                "complete_task_called": False,
+            },
+        )
+
     def test_live_exec_output_keeps_task_credentials(self):
         credential = "synthetic-app-password-9f3a"
 

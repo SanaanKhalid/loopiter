@@ -4,6 +4,9 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   CURATOR_SYSTEM_PROMPT,
+  CURATOR_ANCHORED_SYSTEM_PROMPT,
+  EVALUATOR_TOKENS,
+  lintAnchoredBullet,
   DEFAULT_MAX_ADDS,
   applyCuratorText,
   bulletTexts,
@@ -327,3 +330,58 @@ for (const spec of fixture.cases) {
     run(spec);
   });
 }
+
+const anchoredFixture = JSON.parse(readFileSync(new URL("../../test/fixtures/playbook-anchored.json", import.meta.url), "utf8")) as {
+  apiNames: string[];
+  cases: { text: string; reason: string | null }[];
+  steering: { section: string; text: string }[];
+  batches: { texts: string[]; accepted: number; ignored: string[] }[];
+};
+const anchoredOptions = { profile: "appworld-anchored" as const, apiNames: anchoredFixture.apiNames };
+const add = (text: string, section = "auth") => ({ type: "ADD", section, text });
+
+test("anchored curation shares its acceptance and refusal cases with Python", () => {
+  const options = { ...anchoredOptions, maxAdds: 4 };
+  for (const item of anchoredFixture.cases) {
+    assert.equal(lintAnchoredBullet("auth", item.text, options), item.reason, item.text);
+    const result = mergePlaybook(loadPlaybook([]), [add(item.text)], options);
+    assert.equal(result.dropped[0]?.reason ?? null, item.reason);
+    assert.equal(CURATOR_ANCHORED_SYSTEM_PROMPT.includes(item.text), false);
+  }
+  for (const batch of anchoredFixture.batches) {
+    const result = mergePlaybook(loadPlaybook([]), batch.texts.map((text) => add(text)), options);
+    assert.equal(result.applied, batch.accepted);
+    assert.equal(result.rejected, false);
+    assert.deepEqual(result.ignored.map((item) => item.reason), batch.ignored);
+  }
+});
+
+test("anchored curation keeps evaluator tokens out of accepted text and sections", () => {
+  const sharedTokens = new URL("../../python/src/loopiter/evaluator_tokens.json", import.meta.url);
+  assert.deepEqual(EVALUATOR_TOKENS, JSON.parse(readFileSync(sharedTokens, "utf8")));
+  const { cases, batches, steering } = anchoredFixture;
+  const operations = [
+    ...cases.map(({ text }) => add(text)),
+    ...batches.flatMap(({ texts }) => texts.map((text) => add(text))),
+    ...steering.map(({ section, text }) => add(text, section)),
+  ];
+  const result = applyCuratorText(loadPlaybook([]), JSON.stringify({ operations }), {
+    ...anchoredOptions,
+    maxAdds: operations.length,
+  });
+  assert.deepEqual(bulletTexts(result.playbook.bullets), [
+    ...cases.filter(({ reason }) => reason === null).map(({ text }) => text),
+    ...batches.flatMap(({ texts }) => texts),
+  ]);
+  assert.deepEqual(
+    result.dropped.slice(-steering.length).map(({ reason }) => reason),
+    steering.map(() => "evaluator_token"),
+  );
+  for (const bullet of result.playbook.bullets) {
+    for (const token of EVALUATOR_TOKENS) {
+      const pattern = new RegExp(token, "i");
+      assert.doesNotMatch(bullet.text, pattern);
+      assert.doesNotMatch(bullet.section, pattern);
+    }
+  }
+});

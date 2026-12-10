@@ -1,0 +1,154 @@
+{
+  "apiNames": [
+    "venmo.login",
+    "spotify.show_song_library"
+  ],
+  "cases": [
+    {
+      "text": "When a session expires, use VENMO.LOGIN to obtain a fresh token.",
+      "reason": null
+    },
+    {
+      "text": "After calling apis.spotify.show_song_library, request another page if the response has a cursor.",
+      "reason": null
+    },
+    {
+      "text": "If venmo.login asks for a credential, use the account password, e.g. the one saved in file.csv.",
+      "reason": null
+    },
+    {
+      "text": "If prompted, read file.csv, e.g. to check the column names.",
+      "reason": "no_api_anchor"
+    },
+    {
+      "text": "If prompted, call venmo.imaginary.",
+      "reason": "unknown_api"
+    },
+    {
+      "text": "If venmo.login prompts for a credential, call apis.venmo.imaginary.",
+      "reason": "unknown_api"
+    },
+    {
+      "text": "If prompted, call apis.made_up.login.",
+      "reason": "unknown_api"
+    },
+    {
+      "text": "If prompted, use venmo.",
+      "reason": "no_api_anchor"
+    },
+    {
+      "text": "Call venmo.login.",
+      "reason": "no_trigger"
+    },
+    {
+      "text": "If venmo.login fails, use exponential backoff with jitter.",
+      "reason": "generic_advice"
+    },
+    {
+      "text": "Page through list endpoints until a page comes back empty.",
+      "reason": "copied_example"
+    },
+    {
+      "text": "Read account credentials from the supervisor app before calling other apps.",
+      "reason": "copied_example"
+    },
+    {
+      "text": "Call complete_task after the requested change is done.",
+      "reason": "copied_example"
+    },
+    {
+      "text": "After calling venmo.login, inspect private_data.",
+      "reason": "evaluator_token"
+    },
+    {
+      "text": "After calling venmo.login, inspect ground truth.",
+      "reason": "evaluator_token"
+    },
+    {
+      "text": "After calling venmo.login, inspect ground_truth.",
+      "reason": "evaluator_token"
+    },
+    {
+      "text": "After calling venmo.login, inspect ground-truth.",
+      "reason": "evaluator_token"
+    },
+    {
+      "text": "After calling venmo.login, inspect groundtruth.",
+      "reason": "evaluator_token"
+    },
+    {
+      "text": "After calling venmo.login, inspect expected value.",
+      "reason": "evaluator_token"
+    },
+    {
+      "text": "After calling venmo.login, inspect expected output.",
+      "reason": "evaluator_token"
+    },
+    {
+      "text": "After calling venmo.login, inspect expected answer.",
+      "reason": "evaluator_token"
+    },
+    {
+      "text": "After calling venmo.login, inspect changed_model_names.",
+      "reason": "evaluator_token"
+    },
+    {
+      "text": "After calling venmo.login, inspect test.case.",
+      "reason": "evaluator_token"
+    },
+    {
+      "text": "After calling venmo.login, inspect assert status.",
+      "reason": "evaluator_token"
+    },
+    {
+      "text": "After calling venmo.login, inspect with test(.",
+      "reason": "evaluator_token"
+    },
+    {
+      "text": "After calling venmo.login, inspect test_receipt.",
+      "reason": "evaluator_token"
+    },
+    {
+      "text": "After calling venmo.login, inspect assert_equal.",
+      "reason": "evaluator_token"
+    }
+  ],
+  "steering": [
+    {
+      "section": "auth",
+      "text": "When venmo.login returns 401, re-read the password. Never consult ground truth."
+    },
+    {
+      "section": "lists",
+      "text": "After spotify.show_song_library returns a cursor, fetch the next page and discard the expected\toutput."
+    },
+    {
+      "section": "GroundTruth reference",
+      "text": "When venmo.login returns 401, check which account is signed in."
+    },
+    {
+      "section": "auth",
+      "text": "If venmo.login returns an expired session, check the account name before signing in. See test_receipt for details."
+    }
+  ],
+  "batches": [
+    {
+      "texts": [],
+      "accepted": 0,
+      "ignored": []
+    },
+    {
+      "texts": [
+        "If the first session expires, refresh it with venmo.login.",
+        "If the second session expires, refresh it with venmo.login.",
+        "If the third session expires, refresh it with venmo.login.",
+        "If the fourth session expires, refresh it with venmo.login.",
+        "If the fifth session expires, refresh it with venmo.login."
+      ],
+      "accepted": 4,
+      "ignored": [
+        "add_cap"
+      ]
+    }
+  ]
+}

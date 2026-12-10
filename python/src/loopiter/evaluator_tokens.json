@@ -1,0 +1,11 @@
+[
+  "private_data",
+  "ground[ _-]+truth",
+  "groundtruth",
+  "expected\\s+(?:value|output|answer)",
+  "changed_model_names",
+  "\\btest\\.case\\b",
+  "\\bassert\\s",
+  "\\bwith\\s+test\\s*\\(",
+  "\\b(?:test_|assert_)\\w+"
+]
