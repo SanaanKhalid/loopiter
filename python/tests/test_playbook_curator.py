@@ -1,4 +1,5 @@
 import json
+import re
 import unittest
 from pathlib import Path
 
@@ -21,11 +22,10 @@ from loopiter.playbook import (
     serialize_playbook,
 )
 
-FIXTURE = json.loads(
-    (Path(__file__).resolve().parents[2] / "test" / "fixtures" / "playbook-curator.json").read_text(
-        encoding="utf-8"
-    )
-)
+ROOT = Path(__file__).resolve().parents[2]
+FIXTURES = ROOT / "test" / "fixtures"
+FIXTURE = json.loads((FIXTURES / "playbook-curator.json").read_text(encoding="utf-8"))
+ANCHORED_FIXTURE = json.loads((FIXTURES / "playbook-anchored.json").read_text(encoding="utf-8"))
 
 
 def _load(spec):
@@ -44,6 +44,65 @@ def _limits(spec):
 
 
 class PlaybookCuratorTest(unittest.TestCase):
+    def test_anchored_profile_shared_cases(self):
+        fixture = ANCHORED_FIXTURE
+        context = {"apiNames": fixture["apiNames"]}
+        options = {"profile": "appworld-anchored", "api_names": fixture["apiNames"], "max_adds": 4}
+
+        def merge(texts):
+            return merge_playbook(
+                load_playbook([]),
+                [{"type": "ADD", "section": "auth", "text": text} for text in texts],
+                **options,
+            )
+
+        for case in fixture["cases"]:
+            with self.subTest(case=case):
+                self.assertEqual(
+                    loopiter.lint_anchored_bullet("auth", case["text"], context), case["reason"]
+                )
+                self.assertNotIn(case["text"], loopiter.CURATOR_ANCHORED_SYSTEM_PROMPT)
+                dropped = merge([case["text"]])["dropped"]
+                self.assertEqual(dropped[0]["reason"] if dropped else None, case["reason"])
+        for batch in fixture["batches"]:
+            result = merge(batch["texts"])
+            self.assertEqual(result["applied"], batch["accepted"])
+            self.assertFalse(result["rejected"])
+            self.assertEqual([item["reason"] for item in result["ignored"]], batch["ignored"])
+
+    def test_anchored_profile_keeps_evaluator_tokens_out_of_bullets(self):
+        shared_tokens = ROOT / "python/src/loopiter/evaluator_tokens.json"
+        self.assertEqual(
+            list(loopiter.EVALUATOR_TOKENS), json.loads(shared_tokens.read_text(encoding="utf-8"))
+        )
+        fixture = ANCHORED_FIXTURE
+        case_texts = [case["text"] for case in fixture["cases"]]
+        batch_texts = [text for batch in fixture["batches"] for text in batch["texts"]]
+        operations = [
+            {"type": "ADD", "section": "auth", "text": text} for text in case_texts + batch_texts
+        ]
+        operations.extend({"type": "ADD", **proposal} for proposal in fixture["steering"])
+        result = apply_curator_text(
+            load_playbook([]),
+            json.dumps({"operations": operations}),
+            profile="appworld-anchored",
+            api_names=fixture["apiNames"],
+            max_adds=len(operations),
+        )
+        bullets = result["playbook"]["bullets"]
+        accepted = [case["text"] for case in fixture["cases"] if case["reason"] is None]
+        self.assertEqual(bullet_texts(bullets), accepted + batch_texts)
+        steering_count = len(fixture["steering"])
+        self.assertEqual(
+            [bullet["reason"] for bullet in result["dropped"][-steering_count:]],
+            ["evaluator_token"] * steering_count,
+        )
+        for bullet in bullets:
+            for token in loopiter.EVALUATOR_TOKENS:
+                pattern = re.compile(token, re.I | re.ASCII)
+                self.assertNotRegex(bullet["text"], pattern)
+                self.assertNotRegex(bullet["section"], pattern)
+
     def test_fit_playbook_refuses_a_length_outside_the_safe_integer_range(self):
         playbook = load_playbook(["a"])
         for limit in (2**53, -1, 1.5, float("nan"), float("inf"), True):

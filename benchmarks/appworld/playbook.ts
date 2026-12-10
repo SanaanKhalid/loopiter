@@ -27,6 +27,7 @@ import {
 } from "../../src/index.js";
 import {
   CURATOR_SYSTEM_PROMPT,
+  CURATOR_ANCHORED_SYSTEM_PROMPT,
   applyCuratorText,
   bulletTexts,
   curatorUserPrompt,
@@ -80,6 +81,7 @@ import {
   parseReflection,
   stripEvaluatorDetail,
   STORED_TRACE_FIELD_CHARS,
+  type PackingStats,
   type ReflectorCheck,
   type ReflectorStep,
   type ReflectorTask,
@@ -920,6 +922,7 @@ export async function reflectAndCurate(input: {
   model: ChatModel;
   secrets: readonly string[];
   rejections: RejectionLedger;
+  anchoredApiNames?: readonly string[];
   notes?: readonly string[];
   call?: ModelCallContext;
   reflectorPromptChars?: number | undefined;
@@ -929,6 +932,7 @@ export async function reflectAndCurate(input: {
   pruneMargin?: number | undefined;
 }): Promise<{
   playbook: Playbook;
+  reflectorPacking: PackingStats;
   reflectorText: string;
   curatorText: string;
   lessons: string;
@@ -936,7 +940,11 @@ export async function reflectAndCurate(input: {
   marks: { id: string; helpful?: number; harmful?: number }[];
   tokens: number;
 }> {
+  if (input.tasks.some((task) =>
+    ("heldOut" in task && task.heldOut === true) || ("split" in task && task.split !== "train"),
+  )) throw new Error("Reflection accepts only training episodes.");
   const prompt = assembleReflectorPrompt(input.tasks, {
+    sanitizeChecks: input.anchoredApiNames !== undefined,
     maxChars: input.reflectorPromptChars ?? DEFAULT_REFLECTOR_PROMPT_CHARS,
     minTaskChars: input.minTaskChars ?? DEFAULT_REFLECTOR_TASK_FLOOR,
     bullets: input.playbook.bullets.map((bullet) => ({
@@ -975,10 +983,11 @@ export async function reflectAndCurate(input: {
     ).playbook;
   const curated = await input.model.complete(
     [
-      { role: "system", content: CURATOR_SYSTEM_PROMPT },
+      { role: "system", content: input.anchoredApiNames ? CURATOR_ANCHORED_SYSTEM_PROMPT : CURATOR_SYSTEM_PROMPT },
       {
         role: "user",
-        content: curatorPrompt(prepared, lessonText, input.rejections, input.secrets, input.notes ?? []),
+        content: curatorPrompt(prepared, lessonText, input.rejections, input.secrets, input.notes ?? []) +
+          (input.anchoredApiNames ? `\n\nPublic APIs:\n${input.anchoredApiNames.join("\n")}` : ""),
       },
     ],
     call,
@@ -986,10 +995,12 @@ export async function reflectAndCurate(input: {
   const merged = applyCuratorText(prepared, curated.text, {
     ...(input.maxRemovalFraction === undefined ? {} : { maxRemovalFraction: input.maxRemovalFraction }),
     ...(input.maxAdds === undefined ? {} : { maxAdds: input.maxAdds }),
+    ...(input.anchoredApiNames ? { profile: "appworld-anchored" as const, apiNames: input.anchoredApiNames } : {}),
     addsOnly: true,
   });
   const fitted = fitPlaybook(merged.playbook, PLAYBOOK_BULLETS_MAX, prepared);
   return {
+    reflectorPacking: prompt.packing,
     playbook: fitted,
     reflectorText: lessons.text,
     curatorText: curated.text,

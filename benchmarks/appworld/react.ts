@@ -14,6 +14,7 @@ import {
   CapStop,
   resolveHarnessSecrets,
   type ChatModel,
+  type ChatResult,
   type ModelCallContext,
 } from "./model.js";
 import {
@@ -52,9 +53,17 @@ export interface EpisodeResult {
   difficulty: number | null;
   /** Present when evaluation finished and closing the task still reported an error. */
   closeWarning?: string;
-  /** Train episodes only. The reflector reads this, not held-out rows. */
+  heldOut?: boolean;
+  crossFitArm?: "baseline" | "full" | "retrieved" | "placebo" | "user";
+  repeat?: number;
+  servedBulletIds?: string[];
+  modelCalls?: Omit<ChatResult, "text">[];
+  outputTokensPerStep?: number[];
+  stopPoint?: { step: number; stopReason: StopReason; completeTaskCalled: boolean };
+  docLookupCalls?: number;
+  /** Also present on explicitly recorded held-out episodes. */
   trace?: ReflectorStep[];
-  /** Train episodes only. Requirement checks from the task evaluation. */
+  /** Recorded requirement checks from the task evaluation. */
   checks?: ReflectorCheck[];
 }
 
@@ -66,16 +75,22 @@ export async function runEpisode(input: {
   split: EpisodeSplit;
   maxSteps: number;
   messagesFor: (task: TaskView & { sessionId: string }) => ChatMessage[] | Promise<ChatMessage[]>;
+  recordHeldoutTraces?: boolean;
+  recordMetrics?: boolean;
+  includeApiNames?: boolean;
   context?: ModelCallContext;
   runId?: string;
   candidateHash?: string;
   secrets?: readonly string[];
 }): Promise<EpisodeResult> {
-  const opened = await input.env.open(input.taskId, experimentName(input.runId ?? "", input.arm));
+  const opened = await input.env.open(input.taskId, experimentName(input.runId ?? "", input.arm), input.includeApiNames);
   const usage = { input: 0, output: 0, cached: 0, reasoning: 0 };
   let steps = 0;
   const trace: ReflectorStep[] = [];
-  const recordTrace = input.split === "train";
+  const recordTrace = input.split === "train" || input.recordHeldoutTraces === true;
+  const calls: Omit<ChatResult, "text">[] = [];
+  let docLookupCalls = 0;
+  let completeTaskCalled = false;
   const secretSet = new Set<string>(resolveHarnessSecrets(input.secrets));
   const absorbCredentials = (values: readonly string[] | undefined) => {
     for (const value of values ?? []) {
@@ -112,6 +127,12 @@ export async function runEpisode(input: {
     const { closeWarning: _rawWarning, ...rest } = episode;
     const base: EpisodeResult = {
       ...rest,
+      ...(input.recordMetrics ? {
+        modelCalls: calls,
+        outputTokensPerStep: calls.map((call) => call.outputTokens),
+        docLookupCalls,
+        stopPoint: { step: steps, stopReason: episode.stopReason, completeTaskCalled },
+      } : {}),
       error,
       ...(closeWarning ? { closeWarning } : {}),
     };
@@ -170,6 +191,10 @@ export async function runEpisode(input: {
         if (error instanceof AuthStop) throw error;
         return deliver(infra(error));
       }
+      if (input.recordMetrics) {
+        const { text: _text, ...tokens } = reply;
+        calls.push(tokens);
+      }
       steps += 1;
       usage.input += reply.inputTokens;
       usage.output += reply.outputTokens;
@@ -177,7 +202,11 @@ export async function runEpisode(input: {
       usage.reasoning += reply.reasoningTokens;
       const code = extractPython(reply.text);
       messages = [...messages, { role: "assistant", content: reply.text }];
-      const executed = await input.env.exec(opened.sessionId, code);
+      const executed = await input.env.exec(opened.sessionId, code, input.recordMetrics);
+      if (input.recordMetrics) {
+        docLookupCalls += executed.docLookupCalls ?? (code.match(/\bapis\.api_docs\.\w+\s*\(/g) ?? []).length;
+        completeTaskCalled ||= executed.completeTaskCalled ?? (executed.completed || /\bapis\.supervisor\.complete_task\s*\(/.test(code));
+      }
       absorbCredentials(executed.credentials);
       completed = executed.completed;
       if (recordTrace) {

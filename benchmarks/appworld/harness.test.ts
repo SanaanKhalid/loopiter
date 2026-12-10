@@ -40,6 +40,7 @@ import {
   resetHarnessSecretOptOutWarning,
   droppedAttemptUse,
   pricesFromEnv,
+  playbookPricesFromEnv,
   secretValues,
   usdToMicro,
   worstCaseUse,
@@ -52,6 +53,7 @@ import { armReport, closeWarningSummary, PLAYBOOK_DECISION_FILE, readEpisodes, w
 import { fingerprintOf, sha256Text } from "./resume.js";
 import {
   assertRoundRequest,
+  assertPlaybookModelRateCard,
   bindRunCap,
   iclTrainIds,
   loadDemos,
@@ -2998,6 +3000,9 @@ test("the resume fingerprint changes when the invocation changes", () => {
     assert.notEqual(fingerprintOf({ ...base, ...patch }), first);
   }
   assert.equal(fingerprintOf(base), first);
+  const dual = { ...base, playbookPrices: { ...TEST_PRICES, inputUsdPerMillion: 5 } };
+  assert.notEqual(fingerprintOf(dual), fingerprintOf({ ...dual, playbookPrices: TEST_PRICES }));
+  assert.notEqual(fingerprintOf(dual), fingerprintOf({ ...dual, prices: dual.playbookPrices }));
   assert.throws(
     () => resolveSandbox({ platform: "linux", noSandbox: false, sandboxExec: false }),
     /--no-sandbox/,
@@ -3414,3 +3419,87 @@ async function speak(
   assert.equal(status, 0);
   return { proto: protoText, stdout };
 }
+
+test("model reservations reconcile retries and cached input against their originating cards", async () => {
+  const path = join(await mkdtemp(join(tmpdir(), "appworld-cards-")), "ledger.json");
+  const caps = { totalMicroUsd: 100000, invocationMicroUsd: 100000, warnMicroUsd: 100000 };
+  const ledger = await LiveLedger.open(path, caps, TEST_PRICES);
+  const rates = { inputUsdPerMillion: 5, cachedInputUsdPerMillion: 2, outputUsdPerMillion: 7 };
+  const messages = [{ role: "user" as const, content: "hello" }];
+  const options = { maxOutputTokens: 16, maxRequestsPerMinute: 0, maxTokensPerMinute: 0,
+    stopAtWarn: false, secrets: [], sleep: async () => {} };
+  const agent = new BudgetedModel(new FakeChatModel(() => "ok"), ledger, options);
+  let attempts = 0;
+  const inner = new AzureChatModel({
+    endpoint: "https://example.invalid/", apiKey: KEY, deployment: "fixture", apiVersion: "v1",
+    maxOutputTokens: 16, timeoutMs: 1000,
+    fetch: async () => {
+      attempts++;
+      if (attempts === 1) return new Response("", { status: 500 });
+      if (attempts === 2) return new Response("", { status: 429 });
+      return Response.json({
+        output: [{ type: "message", content: [{ type: "output_text", text: "ok" }] }],
+        usage: { input_tokens: 20, output_tokens: 10, input_tokens_details: { cached_tokens: 4 } },
+      });
+    },
+  });
+  try {
+    const playbook = new BudgetedModel(inner, ledger, { ...options, rateCard: { id: "playbook", prices: rates } });
+    await Promise.all([agent.complete(messages), playbook.complete(messages)]);
+    const usage = { input: 20, output: 10, cached: 4 };
+    const expected = { agent: liveCostMicroUsd(usage, TEST_PRICES),
+      playbook: liveCostMicroUsd(usage, rates) + ledger.worstMicro(worstCaseUse(messages, 16), rates) };
+    assert.deepEqual(ledger.invocationByCard, expected);
+    assert.equal(ledger.totalMicroUsd, expected.agent + expected.playbook);
+    assert.equal(ledger.attempts, 4);
+    assert.equal(ledger.rejectedAttempts, 1);
+    const restored = await LiveLedger.open(path, caps, TEST_PRICES);
+    assert.deepEqual(restored.byCardMicroUsd, expected);
+  } finally {
+    await inner.close();
+  }
+});
+
+test("concurrent models share one cap while holding differently priced reservations", async () => {
+  const path = join(await mkdtemp(join(tmpdir(), "appworld-cap-cards-")), "ledger.json");
+  const rates = { inputUsdPerMillion: 4, cachedInputUsdPerMillion: 2, outputUsdPerMillion: 8 };
+  const messages = [{ role: "user" as const, content: "hello" }];
+  const worst = worstCaseUse(messages, 8);
+  const limit = liveCostMicroUsd(worst, rates);
+  const ledger = await LiveLedger.open(path, { totalMicroUsd: limit, invocationMicroUsd: limit,
+    warnMicroUsd: limit }, TEST_PRICES);
+  const options = { maxOutputTokens: 8, maxRequestsPerMinute: 0, maxTokensPerMinute: 0,
+    stopAtWarn: false, secrets: [] };
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => { release = resolve; });
+  let started!: () => void;
+  const sending = new Promise<void>((resolve) => { started = resolve; });
+  const playbook = new BudgetedModel({ async complete() {
+    started();
+    await wait;
+    return { text: "ok", inputTokens: 3, cachedInputTokens: 2, outputTokens: 1, reasoningTokens: 0 };
+  } }, ledger, { ...options, rateCard: { id: "playbook", prices: rates } });
+  const agent = new BudgetedModel(new FakeChatModel(() => "ok"), ledger, options);
+  const pending = playbook.complete(messages);
+  await sending;
+  try {
+    assert.equal(ledger.totalMicroUsd, limit);
+    await assert.rejects(agent.complete(messages), CapStop);
+  } finally {
+    release();
+    await pending;
+  }
+  assert.deepEqual(ledger.byCardMicroUsd, { agent: 0, playbook: 16 });
+});
+
+test("playbook price triplet uses the agent price validation rules", () => {
+  const key = "LOOPITER_BENCH_PLAYBOOK_PRICE_";
+  const rates = { [key + "INPUT_PER_1M"]: "3", [key + "CACHED_INPUT_PER_1M"]: "0", [key + "OUTPUT_PER_1M"]: "6" };
+  assert.equal(playbookPricesFromEnv({}), undefined);
+  assert.throws(() => playbookPricesFromEnv({ [key + "INPUT_PER_1M"]: "1" }), /Missing/);
+  assert.throws(() => playbookPricesFromEnv({ ...rates, [key + "OUTPUT_PER_1M"]: "0" }), /greater than zero/);
+  const parsed = playbookPricesFromEnv(rates);
+  assert.deepEqual(parsed, { inputUsdPerMillion: 3, cachedInputUsdPerMillion: 0, outputUsdPerMillion: 6 });
+  assert.doesNotThrow(() => assertPlaybookModelRateCard("A", "B", false, parsed));
+  assert.throws(() => assertPlaybookModelRateCard("A", "B", true, parsed), /either/);
+});

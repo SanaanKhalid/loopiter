@@ -75,6 +75,7 @@ export interface AppWorldReport {
   /** Empty unless the playbook was seeded. Primary is seeded versus its starting arm. */
   heldOutComparisons: HeldOutComparison[];
   spend: {
+    byCardMicroUsd?: { agent: number; playbook: number };
     totalMicroUsd: number;
     calls: number;
     inputTokens: number;
@@ -307,6 +308,14 @@ function normalizeEpisode(row: Partial<EpisodeResult>): EpisodeResult {
     numTests: countOrNull(row.numTests),
     difficulty: countOrNull(row.difficulty),
     ...(typeof row.closeWarning === "string" && row.closeWarning ? { closeWarning: row.closeWarning } : {}),
+    ...(row.heldOut !== undefined ? { heldOut: row.heldOut } : {}),
+    ...(row.crossFitArm !== undefined ? { crossFitArm: row.crossFitArm } : {}),
+    ...(row.repeat !== undefined ? { repeat: row.repeat } : {}),
+    ...(row.servedBulletIds !== undefined ? { servedBulletIds: row.servedBulletIds } : {}),
+    ...(row.modelCalls !== undefined ? { modelCalls: row.modelCalls } : {}),
+    ...(row.outputTokensPerStep !== undefined ? { outputTokensPerStep: row.outputTokensPerStep } : {}),
+    ...(row.stopPoint !== undefined ? { stopPoint: row.stopPoint } : {}),
+    ...(row.docLookupCalls !== undefined ? { docLookupCalls: row.docLookupCalls } : {}),
     ...(trace ? { trace } : {}),
     ...(checks ? { checks } : {}),
   };

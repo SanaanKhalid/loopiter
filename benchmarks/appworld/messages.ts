@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { normalizeBulletText, type Playbook } from "../../src/playbook.js";
 import { projectedInputTokens } from "../kb-qa/live.js";
 
 export interface ChatMessage {
@@ -21,6 +23,7 @@ export interface TaskView {
    * Stored traces use these. The model prompt does not.
    */
   credentials?: readonly string[];
+  apiNames?: readonly string[];
 }
 
 /**
@@ -171,4 +174,60 @@ export function packDemos(
     packed.push(demo);
   }
   return packed;
+}
+
+/** Only the initial instruction and app list are observable to retrieval. */
+export function retrieveBullets(
+  book: Playbook,
+  task: Pick<TaskView, "instruction" | "appDescriptions">,
+  { max = 2 } = {},
+) {
+  const apps = new Set(Object.keys(task.appDescriptions).map((app) => app.toLowerCase()));
+  const candidates = book.bullets.map((bullet) => {
+    const tags = new Set<string>();
+    const text = normalizeBulletText(bullet.text);
+    for (const [, app] of text.matchAll(/(?<![\w.])(?:apis\.)?([a-z_]\w*)\.[a-z_]\w*(?!\w|\.\w)/g)) {
+      if (apps.has(app!) && app !== "supervisor" && app !== "api_docs") tags.add(app!);
+    }
+    return { bullet, tags };
+  });
+  const tagApps = new Set(candidates.flatMap(({ tags }) => [...tags]));
+  const named = new Set([...tagApps].filter((app) => {
+    const pattern = app.replaceAll("_", "(?:_|\\s+)?");
+    return new RegExp(`\\b${pattern}\\b`, "i").test(task.instruction);
+  }));
+  const ranked = candidates.map(({ bullet, tags }) => {
+    for (const word of normalizeBulletText(bullet.section).match(/\b[a-z_]\w*/g) ?? []) {
+      if (tagApps.has(word)) tags.add(word);
+    }
+    const score = [...tags].filter((tag) => named.has(tag)).length;
+    return { bullet, score };
+  });
+  return ranked.filter(({ score }) => score > 0)
+    .sort((a, b) => {
+      if (a.score !== b.score) return b.score - a.score;
+      if (a.bullet.id === b.bullet.id) return 0;
+      return a.bullet.id < b.bullet.id ? -1 : 1;
+    })
+    .slice(0, Math.min(2, Math.max(0, max))).map(({ bullet }) => bullet);
+}
+
+const FILLER = "Quartz is a mineral. Clouds contain water droplets. The moon has craters. ";
+
+/** Match each bullet's UTF-8 byte length so the rendered token estimates agree. */
+export function placeboBullets(bullets: readonly string[]): string[] {
+  return bullets.map((bullet) => {
+    const size = Buffer.byteLength(bullet);
+    const filler = FILLER.repeat(Math.ceil(size / FILLER.length)).slice(0, size);
+    return filler.endsWith(" ") ? filler.slice(0, -1) + "." : filler;
+  });
+}
+
+export function blockRecord(bullets: readonly string[]) {
+  const block = playbookBlock(bullets);
+  return {
+    sha256: createHash("sha256").update(block).digest("hex"),
+    chars: [...block].length,
+    tokens: block ? projectedInputTokens(block) : 0,
+  };
 }

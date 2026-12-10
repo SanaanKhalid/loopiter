@@ -14,6 +14,7 @@ export interface RunFingerprint {
   demoTokenBudget: number;
   deployment: string;
   prices: LivePrices;
+  playbookPrices?: LivePrices;
   hardCapUsd: string;
   warnUsd: string;
   maxOutputTokens: number;
@@ -56,6 +57,7 @@ export function fingerprintOf(input: RunFingerprint): string {
       demoTokenBudget: input.demoTokenBudget,
       deployment: input.deployment,
       prices: input.prices,
+      playbookPrices: input.playbookPrices,
       hardCapUsd: input.hardCapUsd,
       warnUsd: input.warnUsd,
       maxOutputTokens: input.maxOutputTokens,
