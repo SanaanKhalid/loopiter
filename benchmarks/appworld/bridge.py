@@ -23,6 +23,7 @@ import threading
 import traceback
 import warnings
 from functools import lru_cache
+from urllib.parse import parse_qsl, urlsplit
 
 ALLOWED_SPLITS = ("train", "dev", "test_normal")
 FORBIDDEN_SPLIT = "test_challenge"
@@ -1126,15 +1127,59 @@ def tracked_requests(world: object) -> list | None:
     return requests if isinstance(requests, list) else None
 
 
+def doc_lookup(entry: object) -> dict[str, str] | None:
+    """Extract the requested API from a tracked show_api_doc request."""
+    if not isinstance(entry, dict):
+        return None
+    url = entry.get("url")
+    try:
+        parts = urlsplit(url if isinstance(url, str) else "")
+    except ValueError:
+        return None
+    path = parts.path.rstrip("/").split("/")
+    if entry.get("app_name") not in (None, "api_docs"):
+        return None
+    if entry.get("app_name") != "api_docs" and "api_docs" not in path:
+        return None
+    method = entry.get("api_name")
+    if method is None:
+        if path[-1] not in ("show_api_doc", "api_doc", "doc", "api_docs"):
+            return None
+    elif method != "show_api_doc":
+        return None
+
+    params = dict(parse_qsl(parts.query))
+    for key in ("query", "params", "data", "body", "json"):
+        fields = entry.get(key)
+        if isinstance(fields, str):
+            try:
+                fields = json.loads(fields)
+            except (ValueError, RecursionError):
+                continue
+        if isinstance(fields, dict):
+            params.update(fields)
+    result = {}
+    for name in ("app", "api"):
+        value = params.get(name + "_name")
+        if isinstance(value, list) and len(value) == 1:
+            value = value[0]
+        if not isinstance(value, str) or not re.fullmatch(r"[a-z_]\w*", value.strip()):
+            return None
+        result[name] = value.strip()
+    return result
+
+
 def execution_calls(world: object, code: str, start: int | None) -> dict:
-    calls = action_calls(code)
+    calls = {**action_calls(code), "doc_lookups": []}
     requests = tracked_requests(world)
     if start is None or requests is None or len(requests) < start:
         return calls
+    entries = requests[start:]
+    calls["doc_lookups"] = [lookup for entry in entries if (lookup := doc_lookup(entry))]
     docs = 0
     finished = False
     completion_known = True
-    for entry in requests[start:]:
+    for entry in entries:
         if not isinstance(entry, dict):
             return calls
         if isinstance(entry.get("app_name"), str):

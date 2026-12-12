@@ -12,6 +12,7 @@ export * from "./cohorts.js";
 export * from "./stores/in-memory.js";
 export * from "./stores/json-file.js";
 export * from "./playbook.js";
+export * from "./candidate-admission.js";
 export {
   TRACE_TEXT_LIMIT,
   improvePlaybook,

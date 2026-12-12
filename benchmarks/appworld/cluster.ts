@@ -5,10 +5,17 @@ export const SCENARIO_BOOTSTRAP_SAMPLES = 10_000;
 export const SCENARIO_BOOTSTRAP_SEED = 17;
 export const SCENARIO_BOOTSTRAP_CONFIDENCE = 0.95;
 
+export interface RepeatBit {
+  repeat: number;
+  passed: boolean;
+}
+
 export interface ScenarioPair {
   scenarioId: string;
   baseline: number;
   candidate: number;
+  baselineRepeats?: readonly RepeatBit[];
+  candidateRepeats?: readonly RepeatBit[];
   baselineSteps: number;
   candidateSteps: number;
 }
@@ -33,7 +40,9 @@ export interface ScenarioClusterReport {
     concordant: number;
     discordant: number;
     pValue: number;
-    method: "exact-binomial";
+    /** Plain exact-binomial denotes the legacy mean threshold. */
+    method: "exact-binomial" | "exact-binomial-matched-majority" | "exact-binomial-mixed";
+    repeatsCompared?: number | "varies";
   };
   /** Mean candidate steps divided by mean baseline steps. Null when the baseline mean is 0. */
   stepRatio: number | null;
@@ -88,17 +97,6 @@ export function scenarioClusterReport(
   }
   means.sort((left, right) => left - right);
   const tail = (1 - confidence) / 2;
-  let treatmentOnly = 0;
-  let referenceOnly = 0;
-  let concordant = 0;
-  for (const pair of pairs) {
-    const left = pair.candidate >= 0.5 ? 1 : 0;
-    const right = pair.baseline >= 0.5 ? 1 : 0;
-    if (left === 1 && right === 0) treatmentOnly += 1;
-    else if (left === 0 && right === 1) referenceOnly += 1;
-    else concordant += 1;
-  }
-  const exact = exactMcNemar(treatmentOnly, referenceOnly);
   const baselineSteps = pairs.reduce((sum, pair) => sum + pair.baselineSteps, 0) / pairs.length;
   const candidateSteps = pairs.reduce((sum, pair) => sum + pair.candidateSteps, 0) / pairs.length;
   return {
@@ -113,15 +111,45 @@ export function scenarioClusterReport(
       seed,
       method: "scenario-cluster-bootstrap",
     },
-    mcnemar: {
-      treatmentOnly,
-      referenceOnly,
-      concordant,
-      discordant: exact.discordant,
-      pValue: exact.pValue,
-      method: "exact-binomial",
-    },
+    mcnemar: taskMcNemar(pairs),
     stepRatio: baselineSteps === 0 ? null : candidateSteps / baselineSteps,
+  };
+}
+
+/** One vote per task. A tie on either side contributes no directional evidence. */
+function taskMcNemar(pairs: readonly ScenarioPair[]): ScenarioClusterReport["mcnemar"] {
+  let treatmentOnly = 0;
+  let referenceOnly = 0;
+  let legacy = false;
+  const counts = new Set<number>();
+  for (const pair of pairs) {
+    const { baselineRepeats, candidateRepeats } = pair;
+    let vote: number;
+    if (baselineRepeats?.length && candidateRepeats?.length) {
+      const k = Math.min(baselineRepeats.length, candidateRepeats.length);
+      counts.add(k);
+      const majority = (bits: readonly RepeatBit[]) => Math.sign(
+        [...bits].sort((a, b) => a.repeat - b.repeat).slice(0, k)
+          .reduce((sum, bit) => sum + (bit.passed ? 1 : -1), 0),
+      );
+      const treatment = majority(candidateRepeats);
+      const reference = majority(baselineRepeats);
+      vote = treatment && reference ? treatment - reference : 0;
+    } else {
+      legacy = true;
+      vote = Number(pair.candidate >= 0.5) - Number(pair.baseline >= 0.5);
+    }
+    if (vote > 0) treatmentOnly++;
+    if (vote < 0) referenceOnly++;
+  }
+  const exact = exactMcNemar(treatmentOnly, referenceOnly);
+  return {
+    treatmentOnly, referenceOnly,
+    concordant: pairs.length - exact.discordant,
+    discordant: exact.discordant,
+    pValue: exact.pValue,
+    method: !counts.size ? "exact-binomial" : legacy ? "exact-binomial-mixed" : "exact-binomial-matched-majority",
+    ...(counts.size ? { repeatsCompared: counts.size === 1 && !legacy ? [...counts][0]! : "varies" } : {}),
   };
 }
 

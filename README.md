@@ -13,6 +13,8 @@ The marketing website and SDK documentation remain here.
 
 The package root exports a playbook merge. Bullets are `{id, section, text, helpful, harmful, seeded}`. The curator proposes ADD, EDIT, and REMOVE. The merge applies those operations and does not replace the list. A list of strings still loads. Duplicate text, after Unicode NFC, collapsed whitespace, and lowercasing, is skipped. A merge that removes more than `maxRemovalFraction` of the current bullets (default one half) is discarded. Python exposes the same functions on `loopiter.playbook`. See [Playbook curator](docs/playbook-curator.md).
 
+Add an optional `scope` to a bullet to show it only for matching keys. For example, `formatScopedNotes(bulletsFor(playbook, "music.album"), { maxCount: 3 })` shows exact matches before `music.*` and `*`. Use `scopeFromCitations(text, { apiNames })` to derive keys from anchored text. See [Scoped notes](docs/playbook-curator.md#scoped-notes) for both SDKs.
+
 `improvePlaybook` runs one or more of those merges in a single call. `rounds` defaults to 1, so a caller that does not set it still gets one proposal. Each round is given the redacted traces from the previous round and the current best playbook. It returns one curator response. That response is merged, then scored against the current best and passed to the existing acceptance gate. Headroom, the regression cap, the no-op guard, redaction, and the rejection ledger are the same checks a single proposal already uses. A rejected proposal, a no-op, or a proposal the ledger already refused is discarded. The next round starts from the last accepted playbook, and the gate pairs scores with that playbook.
 
 A round is charged the larger of `roundTokens` and the tokens that round reports. The session stops when that total reaches or passes `tokenBudget`, and it does not start another round. It also stops before a round whose reservation alone would pass the budget. Set `maxConsecutiveRejections` to stop after that many rejections in a row. A no-op does not clear that count. Only an accepted round does. The session also stops when the gate reports no headroom. The summary lists the accepted rounds, the digest of the starting playbook and of the best playbook, the mean score change between them, and the stop reason. Traces are redacted for declared secrets and shaped tokens and kept up to 8000 code points (`TRACE_TEXT_LIMIT`). When `secrets` is omitted, that redaction uses the same known task credentials as a rejection excerpt. Credentials a round returns are kept. `onRound` receives the trace unquoted. Fence it as untrusted data before putting it in a prompt. Rejection excerpts still use the rejection-summary redaction. Helpful and harmful counters are left as they are. The caller supplies each round. The session does not call a model. Python exposes the same session as `improve_playbook`.
@@ -215,6 +217,10 @@ await pool.end();
 
 Use TLS and your database's credential-management policy. Neither migrations nor
 SDK namespaces replace database authorization, encryption, backups, or restore drills.
+
+## Candidate admission
+
+Before merging notes, call `await admitCandidates({ candidates, cases, replay, policy })` or Python’s `await admit_candidates(candidates, cases, replay, policy)`. Each candidate gets a decision with target fixes, control breaks and the measured no-note flip rate. Supply a sync or async replay callback and at least two repeats. See [Candidate admission](docs/playbook-curator.md#candidate-admission) for defaults and decision rules.
 
 ## Acceptance gate
 

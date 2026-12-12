@@ -1,7 +1,9 @@
 import { formatUsd } from "../kb-qa/money.js";
-import { liveCostMicroUsd, type LivePrices } from "../kb-qa/live.js";
+import { liveCostMicroUsd, projectedInputTokens, type LivePrices } from "../kb-qa/live.js";
+import { formatScopedNotes, loadPlaybook } from "../../src/playbook.js";
 import {
   AUDIT_COUNT,
+  ANCHORED_MAX_ADDS,
   HELD_OUT_COUNT,
   OPTIMIZATION_COUNT,
   VALIDATION_COUNT,
@@ -255,12 +257,44 @@ export function crossFitEpisodes(tasks: number, repeats: {
   user: number;
   retrieved: number;
   placebo: number;
+  jit?: number;
+  "jit-placebo"?: number;
+  admission?: number;
+  maxAdds?: number;
 }) {
+  const candidates = Math.min(repeats.maxAdds ?? ANCHORED_MAX_ADDS, ANCHORED_MAX_ADDS);
   return {
     baseline: tasks * repeats.baseline,
     full: tasks * repeats.full,
     user: tasks * repeats.user,
     retrieved: tasks * repeats.retrieved,
     placebo: tasks * repeats.placebo,
+    ...(repeats.jit ? { jit: tasks * repeats.jit } : {}),
+    ...(repeats["jit-placebo"] ? { "jit-placebo": tasks * repeats["jit-placebo"] } : {}),
+    // Each task belongs to one training fold. Recorded references need no replay.
+    ...(repeats.admission ? { admission: tasks * repeats.admission * candidates } : {}),
   };
+}
+
+export function jitEstimate(episodes: ReturnType<typeof crossFitEpisodes>, maxSteps: number, maxAdds = ANCHORED_MAX_ADDS) {
+  const jit = episodes.jit ?? 0;
+  const placebo = episodes["jit-placebo"] ?? 0;
+  const admission = episodes.admission ?? 0;
+  const total = jit + placebo + admission;
+  if (!total) return [];
+  // SDK text limit at four UTF-8 bytes per code point, with a separate header per bullet.
+  // A note can enter the history once and remain in all subsequent model inputs.
+  const oneNote = projectedInputTokens(formatScopedNotes(loadPlaybook(["𝟢".repeat(4_000)]).bullets));
+  const noteTokens = oneNote * ((jit + placebo) * Math.min(maxAdds, ANCHORED_MAX_ADDS) + admission);
+  return [
+    `JIT episodes: ${jit}`,
+    `JIT placebo episodes: ${placebo}`,
+    ...(admission ? [`Admission replay episodes (maximum): ${admission}`] : []),
+    "JIT and replay token estimates assume the maximum applicable notes and replays.",
+    ...costProfiles(maxSteps).map(({ name, steps, initialInputTokens, growthTokens, outputTokens }) => {
+      const ordinary = steps * initialInputTokens + growthTokens * steps * (steps - 1) / 2;
+      const input = total * ordinary + noteTokens * (steps - 1);
+      return `${name}: ${input} input tokens, ${total * steps * outputTokens} output tokens`;
+    }),
+  ];
 }

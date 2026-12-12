@@ -14,6 +14,40 @@ The same functions are in the Node SDK (`src/playbook.ts`, exported from the pac
 
 Ids are `b-` plus a zero-padded integer. The playbook stores `nextId` so a removed id is not reused.
 
+## Scoped notes
+
+A bullet can carry a case-sensitive `scope` such as `["music.album", "library.*", "tool:x"]`. Saved scopes must be arrays of nonblank strings. ADD and EDIT trim keys, discard blanks and keep the first occurrence of each key. An EDIT can set the scope without resending the text. Omitting `scope` preserves the current keys and `[]` clears it. Empty scopes are omitted from JSON, so unscoped playbooks keep their original bytes.
+
+| Node | Python | Result |
+| --- | --- | --- |
+| `bulletsFor(playbook, key)` | `bullets_for(playbook, key)` | Accepts a playbook or bullet list. Returns each match once, exact keys first, then dotted wildcards, then `*`. Ties keep input order. Unscoped bullets never match. |
+| `formatScopedNotes(bullets, { maxCount: 3 })` | `format_scoped_notes(bullets, max_count=3)` | Returns `Notes for this API:` followed by one `- [id] text` line per bullet, or an empty string for zero notes. Omit the limit to show all. |
+| `scopeFromCitations(text, { apiNames })` | `scope_from_citations(text, {"apiNames": names})` | Uses the anchored lint parser. Returns known lowercase `app.api` names in first-mention order, stripping `apis.`. Pass the result as `scope` explicitly. |
+
+`library.*` matches `library.search` and `library.books.list`. It skips `library` and `library2.search`. The bare `*` matches every key.
+
+## Candidate admission
+
+Use `await admitCandidates({ candidates, cases, replay, policy })` or `await admit_candidates(candidates, cases, replay, policy)` to screen individual notes before merging. Both SDKs export the helper at the package root. It performs no I/O of its own and leaves the playbook and the existing acceptance gate unchanged.
+
+- Give each candidate a unique string `id` and each case a unique string `id` across `cases.targets` and `cases.controls`. Use `appliesTo(candidate, item)` / `applies_to` to filter cases. The default includes all cases.
+- Supply a sync or async `replay(candidate, item, index)` returning a boolean or an object with a boolean `passed`. Calls run sequentially in candidate order, targets before controls, in case order, with indexes starting at zero. On first use of a case, all reference repeats run with `null` / `None` before the candidate. Later candidates reuse those results.
+- Optionally pass `baselineOutcomes` / `baseline_outcomes` as a map from case id to exactly `repeats` booleans. Each entry replaces that case's reference calls. Pass this map and the predicate alongside `policy` as top-level options or Python keyword arguments.
+
+The optional policy defaults to `repeats=2` (minimum 2), `minFixes=1`, `maxBreaks=0` and `minControls=1`. Python uses `min_fixes`, `max_breaks` and `min_controls`.
+
+Each result reports `candidateId`, `admitted`, `reason` and the counts and rates below, in candidate order. Python uses snake_case. Each matched repeat counts as one attempt. Compare the candidate and reference at the same index. A failed target turned into a pass counts toward `targetFixes`. A lost reference pass counts toward `targetLosses` or `controlBreaks`. Subtract both from fixes to get `netFixes`.
+
+`referenceTargetPassRate` and `referenceControlPassRate` are the fractions of reference attempts that passed. `referenceFlipRate` is the fraction of all within-case pairs of reference repeats that disagree, pooled over applicable targets and controls. Rates with no observations are null. With two repeats, one inconsistent target and one stable control give a flip rate of 0.5.
+
+The first matching rule determines the reason.
+
+1. `insufficient_controls` if fewer than `minControls` distinct controls apply.
+2. `rejected_regression` if `controlBreaks > maxBreaks + referenceFlipRate * controlAttempts`.
+3. `rejected_no_fix` if `targetFixes < minFixes`.
+4. `noise_dominated` if `netFixes <= referenceFlipRate * targetAttempts`. In the two-repeat example, one net fix ties the threshold.
+5. `admitted` otherwise. Only this result sets `admitted` to true.
+
 ## Operations
 
 The curator prompt asks for ADD only. Each lesson is a general, behavioral, reusable rule of at most 40 words. The section is an app, API, or skill area, not a task id. The prompt includes generic examples and says that ground truth and test details will not exist when the playbook is used. `mergePlaybook` / `merge_playbook` still applies EDIT and REMOVE when a caller sends them. Pass `addsOnly` / `adds_only` to ignore those.

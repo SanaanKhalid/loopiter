@@ -2,7 +2,6 @@ import { randomBytes } from "node:crypto";
 import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
-  exactMcNemar,
   pairedBootstrapInterval,
   type PairedBootstrapInterval,
 } from "../public/analysis.js";
@@ -10,20 +9,13 @@ import type { ArmName } from "./constants.js";
 import { loadRejectionLedger } from "../../src/acceptance-gate.js";
 import type { PlaybookEvidence, PlaybookRoundReport } from "./playbook.js";
 import type { ReflectorCheck, ReflectorStep } from "./reflector.js";
-import { scenarioClusterReport, scenarioKey, type ScenarioClusterReport } from "./cluster.js";
+import { scenarioClusterReport, scenarioKey, type ScenarioClusterReport, type ScenarioPair } from "./cluster.js";
 import type { EpisodeResult } from "./react.js";
 
 export interface PairedComparison {
   mean: number;
   pairedBootstrap: PairedBootstrapInterval;
-  mcnemar: {
-    treatmentOnly: number;
-    referenceOnly: number;
-    concordant: number;
-    discordant: number;
-    pValue: number;
-    method: "exact-binomial";
-  };
+  mcnemar: ScenarioClusterReport["mcnemar"];
   /** Tasks that share a scenario are resampled together. */
   scenarioCluster: ScenarioClusterReport | null;
 }
@@ -226,55 +218,66 @@ export function heldOutComparisons(
   return comparisons;
 }
 
+export type Outcome = Pick<EpisodeResult, "taskId" | "success" | "steps" | "incomplete" | "stopReason" | "repeat">;
+
+export function scored(row: Outcome): boolean {
+  return !row.incomplete && row.stopReason !== "error";
+}
+
+export function scoredByTask<T extends Outcome>(rows: readonly T[]) {
+  const groups = new Map<string, T[]>();
+  for (const row of rows) {
+    if (!scored(row)) continue;
+    const group = groups.get(row.taskId) ?? [];
+    group.push(row);
+    groups.set(row.taskId, group);
+  }
+  return groups;
+}
+
+export function taskScores(rows: readonly Outcome[]) {
+  const groups = scoredByTask(rows);
+  return new Map([...groups].map(([id, group]) => [id, {
+    rate: group.filter((row) => row.success).length / group.length,
+    steps: group.reduce((sum, row) => sum + row.steps, 0) / group.length,
+    repeats: group.every((row) => row.repeat !== undefined)
+      ? group.map((row) => ({ repeat: row.repeat!, passed: row.success })) : undefined,
+  }]));
+}
+
+export function scenarioPairs(
+  baseline: ReturnType<typeof taskScores>,
+  treatment: ReturnType<typeof taskScores>,
+  scenarioFor = scenarioKey,
+): ScenarioPair[] {
+  const pairs: ScenarioPair[] = [];
+  for (const [id, value] of treatment) {
+    const reference = baseline.get(id);
+    if (!reference) continue;
+    pairs.push({
+      scenarioId: scenarioFor(id),
+      baseline: reference.rate, candidate: value.rate,
+      baselineSteps: reference.steps, candidateSteps: value.steps,
+      ...(reference.repeats && value.repeats
+        ? { baselineRepeats: reference.repeats, candidateRepeats: value.repeats } : {}),
+    });
+  }
+  return pairs;
+}
+
 export function pairAgainst(
   baseline: readonly EpisodeResult[],
   treatment: readonly EpisodeResult[],
 ): PairedComparison | null {
-  const base = new Map(baseline.filter((episode) => !episode.incomplete).map((episode) => [episode.taskId, episode.success]));
-  const differences: number[] = [];
-  let treatmentOnly = 0;
-  let referenceOnly = 0;
-  let concordant = 0;
-  for (const episode of treatment) {
-    if (episode.incomplete) continue;
-    const reference = base.get(episode.taskId);
-    if (reference === undefined) continue;
-    const left = episode.success ? 1 : 0;
-    const right = reference ? 1 : 0;
-    differences.push(left - right);
-    if (left === 1 && right === 0) treatmentOnly += 1;
-    else if (left === 0 && right === 1) referenceOnly += 1;
-    else concordant += 1;
-  }
-  if (differences.length === 0) return null;
-  const exact = exactMcNemar(treatmentOnly, referenceOnly);
-  const clusterPairs = [];
-  for (const episode of treatment) {
-    if (episode.incomplete) continue;
-    const reference = baseline.find(
-      (row) => row.taskId === episode.taskId && !row.incomplete,
-    );
-    if (!reference) continue;
-    clusterPairs.push({
-      scenarioId: episode.scenarioId || scenarioKey(episode.taskId),
-      baseline: reference.success ? 1 : 0,
-      candidate: episode.success ? 1 : 0,
-      baselineSteps: reference.steps,
-      candidateSteps: episode.steps,
-    });
-  }
+  const scenarios = new Map(treatment.map((row) => [row.taskId, row.scenarioId]));
+  const pairs = scenarioPairs(taskScores(baseline), taskScores(treatment), (id) => scenarios.get(id) || scenarioKey(id));
+  const scenarioCluster = scenarioClusterReport(pairs);
+  if (!scenarioCluster) return null;
   return {
-    mean: differences.reduce((sum, value) => sum + value, 0) / differences.length,
-    pairedBootstrap: pairedBootstrapInterval(differences),
-    mcnemar: {
-      treatmentOnly,
-      referenceOnly,
-      concordant,
-      discordant: exact.discordant,
-      pValue: exact.pValue,
-      method: "exact-binomial",
-    },
-    scenarioCluster: scenarioClusterReport(clusterPairs),
+    mean: scenarioCluster.delta.mean,
+    pairedBootstrap: pairedBootstrapInterval(pairs.map((pair) => pair.candidate - pair.baseline)),
+    mcnemar: scenarioCluster.mcnemar,
+    scenarioCluster,
   };
 }
 
@@ -316,6 +319,8 @@ function normalizeEpisode(row: Partial<EpisodeResult>): EpisodeResult {
     ...(row.outputTokensPerStep !== undefined ? { outputTokensPerStep: row.outputTokensPerStep } : {}),
     ...(row.stopPoint !== undefined ? { stopPoint: row.stopPoint } : {}),
     ...(row.docLookupCalls !== undefined ? { docLookupCalls: row.docLookupCalls } : {}),
+    ...(row.docLookups !== undefined ? { docLookups: row.docLookups } : {}),
+    ...(row.notesShown !== undefined ? { notesShown: row.notesShown } : {}),
     ...(trace ? { trace } : {}),
     ...(checks ? { checks } : {}),
   };
@@ -329,7 +334,8 @@ function stepsOf(value: unknown): ReflectorStep[] | undefined {
     const action = (item as { action?: unknown }).action;
     const output = (item as { output?: unknown }).output;
     if (typeof action !== "string" || typeof output !== "string") return undefined;
-    steps.push({ action, output });
+    const injectedNotes = (item as ReflectorStep).injectedNotes;
+    steps.push({ action, output, ...(typeof injectedNotes === "string" ? { injectedNotes } : {}) });
   }
   return steps;
 }

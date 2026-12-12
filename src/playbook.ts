@@ -67,6 +67,8 @@ export interface PlaybookBullet {
   helpful: number;
   harmful: number;
   seeded: boolean;
+  /** Case-sensitive keys, trimmed and deduplicated in first-seen order. */
+  scope?: string[];
 }
 
 export interface Playbook {
@@ -130,12 +132,14 @@ interface AddOp {
   type: "ADD";
   section: string;
   text: string;
+  scope?: string[];
 }
 interface EditOp {
   type: "EDIT";
   id: string;
-  text: string;
+  text?: string;
   section?: string;
+  scope?: string[];
 }
 interface RemoveOp {
   type: "REMOVE";
@@ -176,6 +180,42 @@ export function bulletTexts(bullets: readonly PlaybookBullet[]): string[] {
   return bullets.map((bullet) => bullet.text);
 }
 
+function normalizeScope(keys: readonly string[]): string[] {
+  return [...new Set(keys.map(trimPlaybookText).filter(Boolean))];
+}
+
+function scopeField(keys?: readonly string[]): { scope?: string[] } {
+  const scope = keys && normalizeScope(keys);
+  return scope?.length ? { scope } : {};
+}
+
+function cloneBullet({ scope, ...bullet }: PlaybookBullet): PlaybookBullet {
+  return { ...bullet, ...scopeField(scope) };
+}
+
+/** Exact keys first, then dotted wildcards, then "*". Keep input order within a group. */
+export function bulletsFor(playbook: Playbook | readonly PlaybookBullet[], key: string): PlaybookBullet[] {
+  const exact: PlaybookBullet[] = [];
+  const prefix: PlaybookBullet[] = [];
+  const universal: PlaybookBullet[] = [];
+  for (const bullet of "bullets" in playbook ? playbook.bullets : playbook) {
+    if (!bullet.scope?.length) continue;
+    const scope = normalizeScope(bullet.scope);
+    if (scope.includes(key)) exact.push(bullet);
+    else if (scope.some((pattern) => pattern.endsWith(".*") && key.startsWith(pattern.slice(0, -1))))
+      prefix.push(bullet);
+    else if (scope.includes("*")) universal.push(bullet);
+  }
+  return [...exact, ...prefix, ...universal];
+}
+
+export function formatScopedNotes(bullets: readonly PlaybookBullet[], options?: { maxCount?: number }): string {
+  const limit = options?.maxCount ?? bullets.length;
+  assertLimit(limit, "max count");
+  const lines = bullets.slice(0, limit).map(({ id, text }) => `- [${id}] ${text}`);
+  return lines.length ? ["Notes for this API:", ...lines].join("\n") : "";
+}
+
 const TASK_LABEL = /\btask\s+[0-9a-f]{5,}\b/i;
 const TASK_SUFFIX = /\b[0-9a-f]{5,}_[0-9]+\b/i;
 const MIXED_HEX = /\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{6,}\b/i;
@@ -213,6 +253,21 @@ const copiedExamples = new Set(
   [...CURATOR_SYSTEM_PROMPT.split("Examples: ")[1]!.matchAll(/"text":"([^"]+)"/g)].map((m) => normalizeBulletText(m[1]!)),
 );
 
+function parseCitations(normalized: string, apiNames: readonly string[]) {
+  const known = new Set(apiNames.map((name) => name.toLowerCase()));
+  const apps = new Set([...known].map((name) => name.split(".", 1)[0]!));
+  const anchors = [...normalized.matchAll(/(?<![\w.])(apis\.)?(([a-z_]\w*)\.[a-z_]\w*)(?!\w|\.\w)/g)]
+    .filter(([, prefix, , app]) => prefix || apps.has(app!))
+    .map(([, , name]) => name!);
+  return { known, anchors };
+}
+
+/** Return known app.api citations in first-mention order, without the optional apis. prefix. */
+export function scopeFromCitations(text: string, context: { apiNames: readonly string[] }): string[] {
+  const { known, anchors } = parseCitations(normalizeBulletText(text), context.apiNames);
+  return [...new Set(anchors.filter((name) => known.has(name)))];
+}
+
 export function lintAnchoredBullet(
   section: string,
   text: string,
@@ -224,12 +279,9 @@ export function lintAnchoredBullet(
   if (standard) return standard;
   if (copiedExamples.has(normalized)) return "copied_example";
   if (/\b(?:retr(?:y|ies|ying)|back[ -]?off|jitter|timeouts?|logging|exponential(?:ly)?|sensible defaults?)\b/.test(normalized)) return "generic_advice";
-  const known = new Set(context.apiNames.map((name) => name.toLowerCase()));
-  const apps = new Set([...known].map((name) => name.split(".", 1)[0]!));
-  const anchors = [...normalized.matchAll(/(?<![\w.])(apis\.)?(([a-z_]\w*)\.[a-z_]\w*)(?!\w|\.\w)/g)]
-    .filter(([, prefix, , app]) => prefix || apps.has(app!));
+  const { known, anchors } = parseCitations(normalized, context.apiNames);
   if (!anchors.length) return "no_api_anchor";
-  if (anchors.some(([, , name]) => !known.has(name!))) return "unknown_api";
+  if (anchors.some((name) => !known.has(name))) return "unknown_api";
   if (!/\b(?:when|if|after|before|until|whenever|once)\s+\w/.test(normalized)) return "no_trigger";
   return null;
 }
@@ -247,8 +299,8 @@ export function prunePlaybook(
   const kept: PlaybookBullet[] = [];
   const pruned: PlaybookBullet[] = [];
   for (const bullet of playbook.bullets) {
-    if (bullet.harmful - bullet.helpful >= margin) pruned.push({ ...bullet });
-    else kept.push({ ...bullet });
+    if (bullet.harmful - bullet.helpful >= margin) pruned.push(cloneBullet(bullet));
+    else kept.push(cloneBullet(bullet));
   }
   return {
     playbook: { version: PLAYBOOK_VERSION, nextId: playbook.nextId, bullets: kept },
@@ -263,6 +315,7 @@ export function curatorUserPrompt(playbook: Playbook, lessons: string): string {
     text: bullet.text,
     helpful: bullet.helpful,
     harmful: bullet.harmful,
+    ...scopeField(bullet.scope),
   }));
   return `Current playbook:\n${JSON.stringify(shown)}\n\nLessons:\n${lessons}`;
 }
@@ -278,6 +331,7 @@ export function serializePlaybook(playbook: Playbook): string {
       helpful: bullet.helpful,
       harmful: bullet.harmful,
       seeded: bullet.seeded,
+      ...scopeField(bullet.scope),
     })),
   });
 }
@@ -347,7 +401,7 @@ export function mergePlaybook(
       ignored.push({ index, reason: "not_add" });
       continue;
     }
-    if ((operation.type === "ADD" || operation.type === "EDIT") && codePointLength(operation.text) > maxTextLength) {
+    if ("text" in operation && codePointLength(operation.text) > maxTextLength) {
       ignored.push({ index, reason: "too_long" });
       continue;
     }
@@ -378,6 +432,7 @@ export function mergePlaybook(
         helpful: 0,
         harmful: 0,
         seeded: false,
+        ...(operation.scope?.length ? { scope: operation.scope } : {}),
       });
       applied += 1;
       added += 1;
@@ -389,13 +444,14 @@ export function mergePlaybook(
         ignored.push({ index, reason: "unknown_id" });
         continue;
       }
-      const key = normalizeBulletText(operation.text);
+      const text = operation.text ?? bullet.text;
+      const key = normalizeBulletText(text);
       if (options?.profile === "appworld-anchored") {
         const section = operation.section ?? bullet.section;
-        const reason = lintAnchoredBullet(section, operation.text, { apiNames: options.apiNames ?? [] });
+        const reason = lintAnchoredBullet(section, text, { apiNames: options.apiNames ?? [] });
         if (reason) {
           ignored.push({ index, reason });
-          dropped.push({ index, section, text: operation.text, reason });
+          dropped.push({ index, section, text, reason });
           continue;
         }
       }
@@ -404,8 +460,10 @@ export function mergePlaybook(
         ignored.push({ index, reason: "duplicate" });
         continue;
       }
-      bullet.text = operation.text;
+      bullet.text = text;
       if (operation.section !== undefined) bullet.section = operation.section;
+      if (operation.scope?.length) bullet.scope = operation.scope;
+      else if (operation.scope !== undefined) delete bullet.scope;
       applied += 1;
       continue;
     }
@@ -497,7 +555,7 @@ function clonePlaybook(playbook: Playbook): Playbook {
   return {
     version: PLAYBOOK_VERSION,
     nextId: playbook.nextId,
-    bullets: playbook.bullets.map((bullet) => ({ ...bullet })),
+    bullets: playbook.bullets.map(cloneBullet),
   };
 }
 
@@ -508,6 +566,13 @@ function assertFraction(fraction: number): void {
 
 function assertLimit(value: number, name: string): void {
   if (!Number.isSafeInteger(value) || value < 0) fail("invalid_input", `Invalid ${name}.`);
+}
+
+function sameScope(left?: string[], right?: string[]): boolean {
+  if (left === right) return true;
+  const a = normalizeScope(left ?? []);
+  const b = normalizeScope(right ?? []);
+  return a.length === b.length && a.every((key, i) => key === b[i]);
 }
 
 function sameBullets(left: readonly PlaybookBullet[], right: readonly PlaybookBullet[]): boolean {
@@ -522,7 +587,8 @@ function sameBullets(left: readonly PlaybookBullet[], right: readonly PlaybookBu
       a.text !== b.text ||
       a.helpful !== b.helpful ||
       a.harmful !== b.harmful ||
-      a.seeded !== b.seeded
+      a.seeded !== b.seeded ||
+      !sameScope(a.scope, b.scope)
     )
       return false;
   }
@@ -553,20 +619,32 @@ function allocateId(nextId: number, bullets: readonly PlaybookBullet[]): { id: s
 function parseOperation(value: unknown): { ok: true; operation: CuratorOp } | { ok: false; reason: "malformed" } {
   if (!value || typeof value !== "object" || Array.isArray(value)) return { ok: false, reason: "malformed" };
   const record = value as Record<string, unknown>;
+  const fields: { scope?: string[] } = {};
+  if (record.type !== "REMOVE" && record.scope !== undefined) {
+    if (!isStringList(record.scope)) return { ok: false, reason: "malformed" };
+    fields.scope = normalizeScope(record.scope);
+  }
   if (record.type === "ADD") {
     const section = sectionOf(record.section);
     const text = textOf(record.text);
     if (!section || !text) return { ok: false, reason: "malformed" };
-    return { ok: true, operation: { type: "ADD", section, text } };
+    return { ok: true, operation: { type: "ADD", section, text, ...fields } };
   }
   if (record.type === "EDIT") {
     const id = idOf(record.id);
-    const text = textOf(record.text);
-    if (!id || !text) return { ok: false, reason: "malformed" };
-    if (record.section === undefined) return { ok: true, operation: { type: "EDIT", id, text } };
-    const section = sectionOf(record.section);
-    if (!section) return { ok: false, reason: "malformed" };
-    return { ok: true, operation: { type: "EDIT", id, text, section } };
+    if (!id) return { ok: false, reason: "malformed" };
+    const operation: EditOp = { type: "EDIT", id, ...fields };
+    if (record.text !== undefined || operation.scope === undefined) {
+      const text = textOf(record.text);
+      if (!text) return { ok: false, reason: "malformed" };
+      operation.text = text;
+    }
+    if (record.section !== undefined) {
+      const section = sectionOf(record.section);
+      if (!section) return { ok: false, reason: "malformed" };
+      operation.section = section;
+    }
+    return { ok: true, operation };
   }
   if (record.type === "REMOVE") {
     const id = idOf(record.id);
@@ -753,11 +831,17 @@ function migrateStrings(items: readonly string[], options: LoadPlaybookOptions |
   };
 }
 
+function isStringList(value: unknown): value is string[] {
+  if (!Array.isArray(value)) return false;
+  for (const item of value) if (typeof item !== "string") return false;
+  return true;
+}
+
 function structuredBullet(value: unknown): PlaybookBullet {
   if (!value || typeof value !== "object" || Array.isArray(value))
     fail("invalid_playbook", "Playbook bullet is not an object.");
   const record = value as Record<string, unknown>;
-  const allowed = new Set(["id", "section", "text", "helpful", "harmful", "seeded"]);
+  const allowed = new Set(["id", "section", "text", "helpful", "harmful", "seeded", "scope"]);
   if (Object.keys(record).some((key) => !allowed.has(key)))
     fail("invalid_playbook", "Playbook bullet has an unknown field.");
   const id = idOf(record.id);
@@ -769,6 +853,9 @@ function structuredBullet(value: unknown): PlaybookBullet {
     fail("invalid_playbook", "Playbook bullet is incomplete.");
   if (record.seeded !== undefined && typeof record.seeded !== "boolean")
     fail("invalid_playbook", "Playbook bullet seed flag is invalid.");
+  const scope = record.scope;
+  if (scope !== undefined && (!isStringList(scope) || scope.some((key) => !trimPlaybookText(key))))
+    fail("invalid_playbook", "Playbook bullet scope is invalid.");
   return {
     id,
     section,
@@ -776,6 +863,7 @@ function structuredBullet(value: unknown): PlaybookBullet {
     helpful,
     harmful,
     seeded: record.seeded === true,
+    ...scopeField(scope),
   };
 }
 

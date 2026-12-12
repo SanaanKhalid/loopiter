@@ -31,6 +31,7 @@ export const DROPPED_ATTEMPT_OUTPUT_TOKENS = 1_024;
 
 /** Playbook text is a candidate field. It is not the 8000-character prompt cap. */
 export const PLAYBOOK_BULLETS_MAX = 64_000;
+export const ANCHORED_MAX_ADDS = 4;
 
 export const DEFAULT_DEPLOYMENT = "loopiter-gpt-5-6";
 export const DEFAULT_BRIDGE_TIMEOUT_MS = 120_000;

@@ -120,6 +120,8 @@ function fieldText(value: unknown): string {
 export interface ReflectorStep {
   action: string;
   output: string;
+  /** Stored for auditing only. Both trace renderers use action and raw output exclusively. */
+  injectedNotes?: string;
 }
 
 export interface ReflectorCheck {
@@ -374,7 +376,7 @@ function packBody(budget: number, task: ReflectorTask, counts: ExcerptCounts, tr
 
 function prioritizedTrace(steps: readonly ReflectorStep[], budget: number): string {
   const error = /traceback|exception|\w+error\b|HTTP[^\n]{0,12}[45]\d\d/i;
-  const ranked = steps.map((step, index) => ({ ...step, index, error: error.test(step.output) }))
+  const ranked = steps.map(({ action, output }, index) => ({ action, output, index, error: error.test(output) }))
     .sort((a, b) => Number(b.error) - Number(a.error) || b.index - a.index);
   const parts: string[] = [];
   let remaining = budget;

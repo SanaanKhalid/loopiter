@@ -1104,6 +1104,45 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
         self.assertIn("TAIL", failed["message"])
         self.assertNotIn("credentials", self.bridge.worker_state)
 
+    def test_show_api_doc_request_formats(self):
+        call = {"app_name": "api_docs", "api_name": "show_api_doc"}
+        args = {"app_name": "mail", "api_name": "get_messages"}
+        url = "/api_docs/show_api_doc?app_name=mail&api_name=get%5Fmessages"
+        for request in [
+            {**call, "query": args},
+            {**call, "data": args},
+            {**call, "data": json.dumps(args)},
+            {"url": "/api_docs/show_api_doc", "body": json.dumps(args)},
+            {"url": "https://example.invalid" + url},
+            {"url": "/api_docs/api_doc?app_name=mail", "data": {"api_name": ["get_messages"]}},
+        ]:
+            with self.subTest(request=request):
+                self.assertEqual(
+                    self.bridge.doc_lookup(request), {"app": "mail", "api": "get_messages"}
+                )
+        for request in [
+            None,
+            {},
+            {"url": "http://["},
+            {"url": "/mail/show_api_doc", "data": args},
+            {**call, "api_name": "show_api_descriptions", "data": args},
+            {**call, "body": "{"},
+            {**call, "data": {"app_name": "mail"}},
+            {**call, "query": {**args, "api_name": 5}},
+            {**call, "data": {**args, "app_name": "invalid.name"}},
+        ]:
+            with self.subTest(request=request):
+                self.assertIsNone(self.bridge.doc_lookup(request))
+
+        tracker = types.SimpleNamespace(requests=[{"url": url}, None, {**call, "data": args}])
+        world = types.SimpleNamespace(requester=types.SimpleNamespace(request_tracker=tracker))
+        self.assertEqual(
+            self.bridge.execution_calls(world, "", 1)["doc_lookups"],
+            [{"app": "mail", "api": "get_messages"}],
+        )
+        self.assertEqual(self.bridge.execution_calls(world, "", 3)["doc_lookups"], [])
+        self.assertEqual(self.bridge.execution_calls(object(), "", None)["doc_lookups"], [])
+
     def test_public_catalog_and_action_metrics(self):
         class Task:
             api_docs = {"venmo": {"login": {}}, "spotify": {"show_song_library": {}}}
@@ -1136,6 +1175,7 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
             self.bridge.execution_calls(World(), "", 0),
             {
                 "doc_lookup_calls": 2,
+                "doc_lookups": [],
                 "complete_task_called": True,
             },
         )
@@ -1143,6 +1183,7 @@ class BridgeCredentialRedactionTest(unittest.TestCase):
             self.bridge.execution_calls(World(), action, 3),
             {
                 "doc_lookup_calls": 0,
+                "doc_lookups": [],
                 "complete_task_called": False,
             },
         )
