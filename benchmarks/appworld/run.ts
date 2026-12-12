@@ -12,6 +12,7 @@ import {
   ARMS,
   DEFAULT_BRIDGE_TIMEOUT_MS,
   DEFAULT_CONCURRENCY,
+  MAX_CONCURRENCY,
   DEFAULT_DEMO_TOKEN_BUDGET,
   DEFAULT_DEPLOYMENT,
   DEFAULT_MAX_STEPS,
@@ -29,7 +30,7 @@ import {
   type ArmName,
   type TaskSource,
 } from "./constants.js";
-import { runCrossFit, validateJit } from "./cross-fit.js";
+import { runCrossFit, validateCrossFitRepeats } from "./cross-fit.js";
 import { PythonEnv, type EnvClient } from "./env.js";
 import { crossFitEpisodes, estimatePlan, jitEstimate, renderEstimate } from "./estimate.js";
 import {
@@ -866,6 +867,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
       process.stdout.write(
         [
           "Run the AppWorld harness.",
+          `--concurrency defaults to ${DEFAULT_CONCURRENCY} and allows up to ${MAX_CONCURRENCY} workers.`,
           "--hard-cap-usd and --warn-usd limit this run.",
           "Resume continues spend already recorded for it.",
           "Resume is refused when the report exists and that spend is missing.",
@@ -877,6 +879,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
           "LOOPITER_BENCH_PLAYBOOK_PRICE_* sets a separate rate card under the shared cap.",
           "A different deployment needs that triplet or --playbook-model-same-rate-card.",
           "Cross-fit supports --anchored-profile, --retrieval-repeats, --placebo-repeats and --record-heldout-traces.",
+          "--system-repeats defaults to 2. Set it to 0 when another treatment arm runs.",
           "--jit-repeats and --jit-placebo-repeats default to zero and use the anchored profile.",
           "--admission-gate tests scoped notes on training tasks. --admission-repeats defaults to 2.",
           "--rounds defaults to 1. A higher value runs that many playbook rounds.",
@@ -911,6 +914,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
     if (seeds !== 1) throw new Error("This harness runs one seed. Pass --seeds 1.");
     const seed = positiveInt(option(argv, "--seed") ?? String(DEFAULT_SEED), "--seed");
     const maxSteps = positiveInt(option(argv, "--max-steps") ?? String(DEFAULT_MAX_STEPS), "--max-steps", DEFAULT_MAX_STEPS);
+    const concurrency = positiveInt(option(argv, "--concurrency") ?? String(DEFAULT_CONCURRENCY), "--concurrency", MAX_CONCURRENCY);
     const prices = pricesFromEnv(env);
     const source = parseTaskSource(option(argv, "--source"));
     const scenarioFlags = {
@@ -932,21 +936,23 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
     const jitPlaceboRepeats = parseOptionalRepeats(option(argv, "--jit-placebo-repeats"), "--jit-placebo-repeats") ?? 0;
     const admissionGate = argv.includes("--admission-gate");
     const admissionRepeats = parseOptionalRepeats(option(argv, "--admission-repeats"), "--admission-repeats") ?? 2;
-    const jitOptions = { jitRepeats, jitPlaceboRepeats, admissionGate, admissionRepeats };
     const anchoredProfile = argv.includes("--anchored-profile");
     const recordHeldoutTraces = argv.includes("--record-heldout-traces");
     const crossFitOnly = ["--retrieval-repeats", "--placebo-repeats", "--jit-repeats", "--jit-placebo-repeats",
       "--admission-gate", "--admission-repeats"];
     if (!crossFit && (anchoredProfile || recordHeldoutTraces || crossFitOnly.some((flag) => argv.includes(flag))))
       throw new Error("Anchored profile, recording and arm repeats are only used with --cross-fit.");
-    validateJit(jitOptions, baselineRepeats ?? 2, anchoredProfile);
-    if ((retrievalRepeats || placeboRepeats) && !anchoredProfile)
-      throw new Error("Retrieval and placebo repeats require --anchored-profile.");
+    if ((baselineRepeats !== undefined || systemRepeats !== undefined || userRepeats !== undefined) && !crossFit)
+      throw new Error("Repeat flags are only used with --cross-fit.");
+    const repeats = validateCrossFitRepeats({
+      ...(baselineRepeats === undefined ? {} : { baselineRepeats }),
+      ...(systemRepeats === undefined ? {} : { systemRepeats }),
+      ...(userRepeats === undefined ? {} : { userRepeats }),
+      retrievalRepeats, placeboRepeats, jitRepeats, jitPlaceboRepeats, admissionGate, admissionRepeats,
+    }, anchoredProfile);
     const playbookPlacement = parsePlacement(option(argv, "--playbook-placement"));
     const stepRatio = parseStepRatio(option(argv, "--step-ratio"));
     const maxAdds = option(argv, "--max-adds");
-    if ((baselineRepeats !== undefined || systemRepeats !== undefined || userRepeats !== undefined) && !crossFit)
-      throw new Error("Repeat flags are only used with --cross-fit.");
     const challengeSizes = source === "test_challenge" ? challengeScenarioSizes(scenarioFlags) : undefined;
     const rounds = parseRounds(option(argv, "--rounds"));
     if (crossFit && rounds > 1) throw new Error("--cross-fit does not use --rounds.");
@@ -973,14 +979,14 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
       const adds = maxAdds !== undefined && (jitRepeats || jitPlaceboRepeats || admissionGate)
         ? positiveInt(maxAdds, "--max-adds") : undefined;
       const episodes = crossFitEpisodes(tasks, {
-        baseline: baselineRepeats ?? 2,
-        full: systemRepeats ?? 2,
-        user: userRepeats ?? 0,
-        retrieved: retrievalRepeats,
-        placebo: placeboRepeats,
-        jit: jitRepeats,
-        "jit-placebo": jitPlaceboRepeats,
-        admission: admissionGate ? admissionRepeats : 0,
+        baseline: repeats.baselineRepeats,
+        full: repeats.systemRepeats,
+        user: repeats.userRepeats,
+        retrieved: repeats.retrievalRepeats,
+        placebo: repeats.placeboRepeats,
+        jit: repeats.jitRepeats,
+        "jit-placebo": repeats.jitPlaceboRepeats,
+        admission: admissionGate ? repeats.admissionRepeats : 0,
         ...(adds === undefined ? {} : { maxAdds: adds }),
       });
       process.stdout.write(
@@ -1146,7 +1152,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
       python,
       bridge,
       root,
-      positiveInt(option(argv, "--concurrency") ?? String(DEFAULT_CONCURRENCY), "--concurrency", 8),
+      concurrency,
       env,
       bridgeTimeoutMs,
       sandboxLaunch,
@@ -1171,7 +1177,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
           maxSteps,
           prompt,
           prices,
-          concurrency: positiveInt(option(argv, "--concurrency") ?? String(DEFAULT_CONCURRENCY), "--concurrency", 8),
+          concurrency,
           runId,
           source,
           secrets: [apiKey, ...secrets],
@@ -1190,12 +1196,9 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
           taskIds: await crossFitPool(world, seed, officialSelection),
           seed,
           maxSteps,
-          concurrency: positiveInt(option(argv, "--concurrency") ?? String(DEFAULT_CONCURRENCY), "--concurrency", 8),
-          ...(baselineRepeats === undefined ? {} : { baselineRepeats }),
-          ...(systemRepeats === undefined ? {} : { systemRepeats }),
-          ...(userRepeats === undefined ? {} : { userRepeats }),
-          retrievalRepeats, placeboRepeats, anchoredProfile, recordHeldoutTraces,
-          ...jitOptions,
+          concurrency,
+          ...repeats,
+          admissionGate, anchoredProfile, recordHeldoutTraces,
           baselineMessages,
           reportDir,
           runId,
@@ -1219,7 +1222,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
         seed,
         arms,
         maxSteps,
-        concurrency: positiveInt(option(argv, "--concurrency") ?? String(DEFAULT_CONCURRENCY), "--concurrency", 8),
+        concurrency,
         demoTokenBudget: positiveInt(
           option(argv, "--demo-token-budget") ?? String(DEFAULT_DEMO_TOKEN_BUDGET),
           "--demo-token-budget",

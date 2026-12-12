@@ -34,6 +34,30 @@ export interface JitOptions {
   admissionRepeats?: number;
 }
 
+interface CrossFitRepeats extends JitOptions {
+  baselineRepeats?: number;
+  systemRepeats?: number;
+  userRepeats?: number;
+  retrievalRepeats?: number;
+  placeboRepeats?: number;
+}
+
+export function validateCrossFitRepeats(input: CrossFitRepeats, anchoredProfile: boolean) {
+  const baselineRepeats = repeatCount(input.baselineRepeats, 2, "baseline repeats");
+  if (!baselineRepeats) throw new Error("--baseline-repeats must be a positive integer.");
+  const systemRepeats = repeatCount(input.systemRepeats, 2, "system repeats");
+  const userRepeats = repeatCount(input.userRepeats, 0, "user repeats");
+  const retrievalRepeats = repeatCount(input.retrievalRepeats, 0, "retrieval repeats");
+  const placeboRepeats = repeatCount(input.placeboRepeats, 0, "placebo repeats");
+  const jit = validateJit(input, baselineRepeats, anchoredProfile);
+  if ((retrievalRepeats || placeboRepeats) && !anchoredProfile)
+    throw new Error("Retrieval and placebo repeats require --anchored-profile.");
+  const otherArms = [userRepeats, retrievalRepeats, placeboRepeats, jit.jitRepeats, jit.jitPlaceboRepeats];
+  if (systemRepeats === 0 && !otherArms.some((count) => count > 0))
+    throw new Error("--system-repeats 0 requires at least one other treatment arm with positive repeats.");
+  return { baselineRepeats, systemRepeats, userRepeats, retrievalRepeats, placeboRepeats, ...jit };
+}
+
 export function validateJit(options: JitOptions, baselineRepeats: number, anchoredProfile: boolean) {
   const jitRepeats = repeatCount(options.jitRepeats, 0, "--jit-repeats");
   const jitPlaceboRepeats = repeatCount(options.jitPlaceboRepeats, 0, "--jit-placebo-repeats");
@@ -65,8 +89,8 @@ export interface CrossFitFold {
     effect: number;
     lower: number | null;
     upper: number | null;
-  };
-  stepGuard: StepGuardResult;
+  } | null;
+  stepGuard: StepGuardResult | null;
   scenarioCluster: ScenarioClusterReport | null;
 }
 
@@ -90,7 +114,7 @@ export interface CrossFitReport extends JitOptions {
   stopped: { reason: string } | null;
 }
 
-export async function runCrossFit(input: JitOptions & {
+export async function runCrossFit(input: CrossFitRepeats & {
   env: EnvClient;
   model: ChatModel;
   playbookModel?: ChatModel;
@@ -100,11 +124,6 @@ export async function runCrossFit(input: JitOptions & {
   concurrency: number;
   anchoredProfile?: boolean;
   recordHeldoutTraces?: boolean;
-  retrievalRepeats?: number;
-  placeboRepeats?: number;
-  baselineRepeats?: number;
-  systemRepeats?: number;
-  userRepeats?: number;
   baselineMessages: (task: TaskView & { sessionId: string }) => ChatMessage[] | Promise<ChatMessage[]>;
   reportDir: string;
   runId?: string;
@@ -117,15 +136,11 @@ export async function runCrossFit(input: JitOptions & {
   pruneMargin?: number;
   stepRatio?: number;
 }): Promise<CrossFitReport> {
-  const baselineRepeats = repeatCount(input.baselineRepeats, 2, "baseline repeats");
-  const systemRepeats = repeatCount(input.systemRepeats, 2, "system repeats");
-  const userRepeats = repeatCount(input.userRepeats, 0, "user repeats");
-  const retrievalRepeats = repeatCount(input.retrievalRepeats, 0, "retrieval repeats");
-  const placeboRepeats = repeatCount(input.placeboRepeats, 0, "placebo repeats");
-  const { jitRepeats, jitPlaceboRepeats, admissionRepeats } = validateJit(input, baselineRepeats, !!input.anchoredProfile);
+  const {
+    baselineRepeats, systemRepeats, userRepeats, retrievalRepeats, placeboRepeats,
+    jitRepeats, jitPlaceboRepeats, admissionRepeats,
+  } = validateCrossFitRepeats(input, !!input.anchoredProfile);
   const useJit = jitRepeats > 0 || jitPlaceboRepeats > 0 || input.admissionGate === true;
-  if ((retrievalRepeats || placeboRepeats) && !input.anchoredProfile)
-    throw new Error("Retrieval and placebo repeats require --anchored-profile.");
   const folds = splitScenarioFolds(input.taskIds, input.seed);
   assertDisjoint(folds.map((ids, i) => ({ name: `fold ${i}`, ids })));
   const report: CrossFitReport = {
@@ -257,7 +272,8 @@ export async function runCrossFit(input: JitOptions & {
         ...foldRecord(fold, trainTasks, evalTasks, curated, rows, input.stepRatio),
         ...(useJit ? { jitBulletIds: jitBullets.map((bullet) => bullet.id) } : {}),
         ...(admission ? { admission } : {}),
-        ...(input.anchoredProfile ? { placeboMatch: { full: blockRecord(bullets), placebo: blockRecord(filler) } } : {}),
+        ...(input.anchoredProfile && (systemRepeats || placeboRepeats)
+          ? { placeboMatch: { full: blockRecord(bullets), placebo: blockRecord(filler) } } : {}),
       });
     }
     report.pooled = analyzeArms(pooled);
@@ -281,20 +297,6 @@ function foldRecord(
   rows: ArmRows,
   stepRatio: number | undefined,
 ): CrossFitFold {
-  const baselineRows = rows.baseline;
-  const systemRows = rows.full;
-  const baselineScores = taskScores(baselineRows);
-  const systemScores = taskScores(systemRows);
-  const items = evalTasks.map((taskId) => ({
-    id: taskId,
-    incumbent: baselineScores.get(taskId)?.rate ?? 0,
-    candidate: systemScores.get(taskId)?.rate ?? 0,
-  }));
-  const decision = decideAcceptance({
-    items,
-    direction: "maximize",
-    parameters: playbookAcceptanceGate(),
-  });
   const analysis = analyzeArms(rows);
   return {
     fold,
@@ -305,20 +307,31 @@ function foldRecord(
     bullets: curated.playbook.bullets,
     dropped: curated.merge.dropped,
     answerGating: answerGatingBullets(curated.playbook.bullets),
-    shadow: {
-      accept: decision.accept,
-      outcome: decision.outcome,
-      reason: decision.reason,
-      effect: decision.effect,
-      lower: decision.lower,
-      upper: decision.upper,
-    },
+    ...systemChecks(evalTasks, rows, stepRatio),
+    scenarioCluster: analysis.contrasts.fullMinusBaseline ?? null,
+  };
+}
+
+function systemChecks(evalTasks: readonly string[], rows: ArmRows, stepRatio: number | undefined) {
+  if (!rows.full.length) return { shadow: null, stepGuard: null };
+  const baselineScores = taskScores(rows.baseline);
+  const systemScores = taskScores(rows.full);
+  const { accept, outcome, reason, effect, lower, upper } = decideAcceptance({
+    items: evalTasks.map((taskId) => ({
+      id: taskId,
+      incumbent: baselineScores.get(taskId)?.rate ?? 0,
+      candidate: systemScores.get(taskId)?.rate ?? 0,
+    })),
+    direction: "maximize",
+    parameters: playbookAcceptanceGate(),
+  });
+  return {
+    shadow: { accept, outcome, reason, effect, lower, upper },
     stepGuard: stepRatioGuard(
-      baselineRows.map((row) => row.steps),
-      systemRows.map((row) => row.steps),
+      rows.baseline.map((row) => row.steps),
+      rows.full.map((row) => row.steps),
       stepRatio,
     ),
-    scenarioCluster: analysis.contrasts.fullMinusBaseline,
   };
 }
 
@@ -326,7 +339,7 @@ function foldRecord(
  * have no pair. Keep disabled arms distinguishable from observed zero success. */
 function analyzeArms(rows: ArmRows) {
   const arms = (Object.keys(rows) as CrossFitArm[]).filter(
-    (arm) => (arm !== "jit" && arm !== "jit-placebo") || rows[arm].length > 0,
+    (arm) => (arm !== "full" && arm !== "jit" && arm !== "jit-placebo") || rows[arm].length > 0,
   );
   const scores = new Map(arms.map((arm) => [arm, taskScores(rows[arm])]));
   const baselineScores = scores.get("baseline")!;
@@ -352,10 +365,10 @@ function analyzeArms(rows: ArmRows) {
     return scenarioClusterReport(scenarioPairs(scores.get(reference)!, scores.get(candidate)!));
   }
   return { arms: byArm, noNoteShown, contrasts: {
-    fullMinusBaseline: contrast("full"),
+    ...(scores.has("full") ? { fullMinusBaseline: contrast("full") } : {}),
     retrievedMinusBaseline: contrast("retrieved"),
     placeboMinusBaseline: contrast("placebo"),
-    fullMinusPlacebo: contrast("full", "placebo"),
+    ...(scores.has("full") ? { fullMinusPlacebo: contrast("full", "placebo") } : {}),
     ...(scores.has("jit") ? { jitMinusBaseline: contrast("jit") } : {}),
     ...(scores.has("jit-placebo") ? { jitPlaceboMinusBaseline: contrast("jit-placebo") } : {}),
     ...(scores.has("jit") && scores.has("jit-placebo") ? { jitMinusJitPlacebo: contrast("jit", "jit-placebo") } : {}),
@@ -473,7 +486,6 @@ function reflectorFromEpisode(episode: EpisodeResult) {
 function repeatCount(value: number | undefined, fallback: number, name: string): number {
   const count = value ?? fallback;
   if (!Number.isSafeInteger(count) || count < 0) throw new Error(`${name} must be a non-negative integer.`);
-  if ((name === "baseline repeats" || name === "system repeats") && count < 1) throw new Error(`${name} must be a positive integer.`);
   return count;
 }
 
