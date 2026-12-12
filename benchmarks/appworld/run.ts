@@ -29,9 +29,9 @@ import {
   type ArmName,
   type TaskSource,
 } from "./constants.js";
-import { runCrossFit } from "./cross-fit.js";
+import { runCrossFit, validateJit } from "./cross-fit.js";
 import { PythonEnv, type EnvClient } from "./env.js";
-import { crossFitEpisodes, estimatePlan, renderEstimate } from "./estimate.js";
+import { crossFitEpisodes, estimatePlan, jitEstimate, renderEstimate } from "./estimate.js";
 import {
   appendSystem,
   demoBlock,
@@ -877,6 +877,8 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
           "LOOPITER_BENCH_PLAYBOOK_PRICE_* sets a separate rate card under the shared cap.",
           "A different deployment needs that triplet or --playbook-model-same-rate-card.",
           "Cross-fit supports --anchored-profile, --retrieval-repeats, --placebo-repeats and --record-heldout-traces.",
+          "--jit-repeats and --jit-placebo-repeats default to zero and use the anchored profile.",
+          "--admission-gate tests scoped notes on training tasks. --admission-repeats defaults to 2.",
           "--rounds defaults to 1. A higher value runs that many playbook rounds.",
           "--round-train-scenarios lists one train-scenario count per round.",
           "Multi-round playbook improvement cannot be resumed.",
@@ -926,10 +928,18 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
     const userRepeats = parseOptionalRepeats(option(argv, "--user-repeats"), "--user-repeats");
     const retrievalRepeats = parseOptionalRepeats(option(argv, "--retrieval-repeats"), "--retrieval-repeats") ?? 0;
     const placeboRepeats = parseOptionalRepeats(option(argv, "--placebo-repeats"), "--placebo-repeats") ?? 0;
+    const jitRepeats = parseOptionalRepeats(option(argv, "--jit-repeats"), "--jit-repeats") ?? 0;
+    const jitPlaceboRepeats = parseOptionalRepeats(option(argv, "--jit-placebo-repeats"), "--jit-placebo-repeats") ?? 0;
+    const admissionGate = argv.includes("--admission-gate");
+    const admissionRepeats = parseOptionalRepeats(option(argv, "--admission-repeats"), "--admission-repeats") ?? 2;
+    const jitOptions = { jitRepeats, jitPlaceboRepeats, admissionGate, admissionRepeats };
     const anchoredProfile = argv.includes("--anchored-profile");
     const recordHeldoutTraces = argv.includes("--record-heldout-traces");
-    if (!crossFit && (anchoredProfile || recordHeldoutTraces || argv.includes("--retrieval-repeats") || argv.includes("--placebo-repeats")))
+    const crossFitOnly = ["--retrieval-repeats", "--placebo-repeats", "--jit-repeats", "--jit-placebo-repeats",
+      "--admission-gate", "--admission-repeats"];
+    if (!crossFit && (anchoredProfile || recordHeldoutTraces || crossFitOnly.some((flag) => argv.includes(flag))))
       throw new Error("Anchored profile, recording and arm repeats are only used with --cross-fit.");
+    validateJit(jitOptions, baselineRepeats ?? 2, anchoredProfile);
     if ((retrievalRepeats || placeboRepeats) && !anchoredProfile)
       throw new Error("Retrieval and placebo repeats require --anchored-profile.");
     const playbookPlacement = parsePlacement(option(argv, "--playbook-placement"));
@@ -960,12 +970,18 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
           ? DEV_COUNT
           : officialSelection.dev;
       const tasks = train + dev;
+      const adds = maxAdds !== undefined && (jitRepeats || jitPlaceboRepeats || admissionGate)
+        ? positiveInt(maxAdds, "--max-adds") : undefined;
       const episodes = crossFitEpisodes(tasks, {
         baseline: baselineRepeats ?? 2,
         full: systemRepeats ?? 2,
         user: userRepeats ?? 0,
         retrieved: retrievalRepeats,
         placebo: placeboRepeats,
+        jit: jitRepeats,
+        "jit-placebo": jitPlaceboRepeats,
+        admission: admissionGate ? admissionRepeats : 0,
+        ...(adds === undefined ? {} : { maxAdds: adds }),
       });
       process.stdout.write(
         [
@@ -976,6 +992,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
           `User placement episodes: ${episodes.user}`,
           `Retrieved episodes: ${episodes.retrieved}`,
           `Placebo episodes: ${episodes.placebo}`,
+          ...jitEstimate(episodes, maxSteps, adds),
           "Reflector calls: 2",
           "Curator calls: 2",
           "No provider calls were made.",
@@ -1178,6 +1195,7 @@ export async function main(argv = process.argv, env = process.env): Promise<numb
           ...(systemRepeats === undefined ? {} : { systemRepeats }),
           ...(userRepeats === undefined ? {} : { userRepeats }),
           retrievalRepeats, placeboRepeats, anchoredProfile, recordHeldoutTraces,
+          ...jitOptions,
           baselineMessages,
           reportDir,
           runId,

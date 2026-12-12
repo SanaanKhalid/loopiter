@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { normalizeBulletText, type Playbook } from "../../src/playbook.js";
+import { bulletsFor, formatScopedNotes, normalizeBulletText, type Playbook, type PlaybookBullet } from "../../src/playbook.js";
+import type { DocLookup } from "./env.js";
 import { projectedInputTokens } from "../kb-qa/live.js";
 
 export interface ChatMessage {
@@ -213,6 +214,27 @@ export function retrieveBullets(
 }
 
 const FILLER = "Quartz is a mineral. Clouds contain water droplets. The moon has craters. ";
+
+export interface JitNotes {
+  bullets: readonly PlaybookBullet[];
+  placebo: boolean;
+}
+
+/** The caller owns the set for one episode, including multi-API lookups in one action. */
+export function observationNotes(jit: JitNotes, lookups: readonly DocLookup[], shown: Set<string>): string {
+  const fresh: PlaybookBullet[] = [];
+  for (const { app, api } of lookups) {
+    for (const bullet of bulletsFor(jit.bullets, `${app}.${api}`)) {
+      if (shown.has(bullet.id)) continue;
+      shown.add(bullet.id);
+      fresh.push(bullet);
+    }
+  }
+  const notes = formatScopedNotes(fresh);
+  if (!jit.placebo) return notes;
+  // Keep both code point and UTF-16 lengths, even for supplementary characters.
+  return Array.from(notes, (char, i) => char.length === 2 ? "𝟢" : FILLER[i % FILLER.length]).join("");
+}
 
 /** Match each bullet's UTF-8 byte length so the rendered token estimates agree. */
 export function placeboBullets(bullets: readonly string[]): string[] {

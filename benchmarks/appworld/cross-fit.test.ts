@@ -8,9 +8,10 @@ import { LiveLedger } from "../kb-qa/live.js";
 import { repoRoot } from "../public/paths.js";
 import { scenarioClusterReport, scenarioKey } from "./cluster.js";
 import { createHash } from "node:crypto";
-import { loadPlaybook } from "../../src/playbook.js";
-import { blockRecord, placePlaybook, placeboBullets, playbookBlock, retrieveBullets } from "./messages.js";
-import type { EpisodeResult } from "./react.js";
+import { formatScopedNotes, loadPlaybook } from "../../src/playbook.js";
+import { blockRecord, observationMessage, placePlaybook, placeboBullets, playbookBlock, retrieveBullets } from "./messages.js";
+import { runEpisode, type EpisodeResult } from "./react.js";
+import { assembleReflectorPrompt } from "./reflector.js";
 import { runCrossFit, trainingReflectionRows } from "./cross-fit.js";
 import { FakeEnv } from "./env.js";
 import { BudgetedModel, FakeChatModel, pricesFromEnv } from "./model.js";
@@ -19,6 +20,38 @@ import { assertPlaybookModelRateCard, main } from "./run.js";
 import { splitScenarioFolds } from "./splits.js";
 
 const tasks = ["alpha_1", "alpha_2", "beta_1", "beta_2"];
+
+test("McNemar uses sorted equal-length prefixes while the bootstrap keeps every repeat", () => {
+  const bits = (values: string) => [...values].map((v, i) => ({ repeat: i + 1, passed: v === "1" })).reverse();
+  const rate = (values: string) => bits(values).filter((bit) => bit.passed).length / values.length;
+  const pair = (a: string, b: string) => ({
+    scenarioId: "fixture", baseline: rate(a), candidate: rate(b), baselineSteps: 1, candidateSteps: 1,
+    baselineRepeats: bits(a), candidateRepeats: bits(b),
+  });
+  const baseline = ["00", "11", "10", "01"];
+  for (const treatment of [["110", "001", "100", "011"], ["1", "0", "1", "0"]]) {
+    const compare = (a: string[], b: string[]) => scenarioClusterReport(
+      a.map((v, i) => pair(v, b[i]!)), { samples: 100 },
+    )!;
+    for (const result of [compare(baseline, treatment), compare(treatment, baseline)]) {
+      assert.ok(Math.abs(result.delta.mean) < 1e-12);
+      assert.equal(result.mcnemar.method, "exact-binomial-matched-majority");
+      assert.equal(result.mcnemar.repeatsCompared, Math.min(2, treatment[0]!.length));
+      assert.equal(result.mcnemar.treatmentOnly, 1);
+      assert.equal(result.mcnemar.referenceOnly, 1);
+      assert.equal(result.mcnemar.concordant, 2);
+    }
+    const win = compare(["00"], [treatment[0]!]);
+    const loss = compare([treatment[0]!], ["00"]);
+    assert.equal(win.mcnemar.treatmentOnly, 1);
+    assert.equal(win.mcnemar.treatmentOnly, loss.mcnemar.referenceOnly);
+    assert.equal(win.mcnemar.referenceOnly, loss.mcnemar.treatmentOnly);
+    assert.equal(win.delta.mean, rate(treatment[0]!));
+    assert.equal(loss.delta.mean, -win.delta.mean);
+  }
+  assert.equal(scenarioClusterReport([pair("10", "0")])!.mcnemar.referenceOnly, 1);
+  assert.equal(scenarioClusterReport([pair("10", "000")])!.mcnemar.concordant, 1);
+});
 
 test("scenario folds stay inside one scenario and a cluster bootstrap is seeded", () => {
   const [left, right] = splitScenarioFolds(tasks, 3);
@@ -109,6 +142,9 @@ test("cross-fit learns from the other fold and writes the report under the repor
     onEpisode: (episode) => appendEpisode(episodesPath, episode),
   });
   assert.equal(report.folds.length, 2);
+  assert.deepEqual(Object.keys(report.pooled!.arms), ["baseline", "full", "retrieved", "placebo", "user"]);
+  assert.equal("jitRepeats" in report, false);
+  assert.equal("admission" in report.folds[0]!, false);
   assert.equal(report.complete, true);
   const train = new Set(report.folds[0]?.trainTasks);
   for (const id of report.folds[0]?.evalTasks ?? []) assert.equal(train.has(id), false);
@@ -394,6 +430,10 @@ test("anchored cross-fit logs the served intervention, usage, contrasts and trai
   assert.equal(trainingReflectionRows([baseline], [baseline.taskId]).length, 1);
   for (const analysis of [...report.folds.map((fold) => fold.analysis), report.pooled!]) {
     assert.equal(analysis.contrasts.fullMinusBaseline?.delta.mean, 1);
+    assert.equal(analysis.contrasts.fullMinusBaseline?.mcnemar.repeatsCompared, 2);
+    assert.equal(analysis.contrasts.placeboMinusBaseline?.mcnemar.repeatsCompared, 1);
+    for (const arm of ["full", "retrieved", "placebo"])
+      assert.deepEqual(analysis.noNoteShown[arm], { episodes: 0, vsBaseline: null });
     assert.equal(analysis.contrasts.retrievedMinusBaseline?.delta.mean, 1);
     assert.equal(analysis.contrasts.placeboMinusBaseline?.delta.mean, 1);
     assert.equal(analysis.contrasts.fullMinusPlacebo?.delta.mean, 0);
@@ -421,7 +461,8 @@ test("anchored CLI flags require cross-fit and treatment repeats require the pro
   };
   for (const flags of [["--anchored-profile"], ["--record-heldout-traces"], ["--placebo-repeats", "0"], ["--retrieval-repeats", "1"]])
     assert.match((await cli(flags)).output, /only used with --cross-fit/);
-  for (const flag of ["--retrieval-repeats", "--placebo-repeats"]) {
+  for (const flag of ["--retrieval-repeats", "--placebo-repeats", "--jit-repeats", "--jit-placebo-repeats"]) {
+    assert.match((await cli([flag, "0"])).output, /only used with --cross-fit/);
     assert.match((await cli(["--cross-fit", flag, "1"])).output, /require --anchored-profile/);
     assert.match((await cli(["--cross-fit", flag, "-1"])).output, /non-negative integer/);
   }
@@ -430,4 +471,179 @@ test("anchored CLI flags require cross-fit and treatment repeats require the pro
   assert.equal(accepted.status, 0, accepted.output);
   assert.match(accepted.output, /Retrieved episodes: 12/);
   assert.match(accepted.output, /Placebo episodes: 4/);
+  assert.doesNotMatch(accepted.output, /JIT|Admission/);
+  const base = ["--cross-fit", "--train", "2", "--dev", "2", "--anchored-profile"];
+  assert.deepEqual(await cli(base), await cli([...base, "--jit-repeats", "0", "--jit-placebo-repeats", "0"]));
+  assert.match((await cli(["--admission-gate"])).output, /only used with --cross-fit/);
+  assert.match((await cli(["--cross-fit", "--admission-gate"])).output, /require --anchored-profile/);
+  const gated = [...base, "--jit-repeats", "2", "--jit-placebo-repeats", "1", "--admission-gate"];
+  assert.match((await cli([...gated, "--admission-repeats", "1"])).output, /at least 2/);
+  assert.match((await cli([...gated, "--baseline-repeats", "1"])).output, /cannot exceed/);
+  const estimate = await cli([...gated, "--max-adds", "2"]);
+  assert.equal(estimate.status, 0, estimate.output);
+  assert.match(estimate.output, /JIT episodes: 8/);
+  assert.match(estimate.output, /JIT placebo episodes: 4/);
+  assert.match(estimate.output, /Admission replay episodes \(maximum\): 16/);
+  assert.match(estimate.output, /input tokens, \d+ output tokens/);
+});
+
+test("JIT appends fresh notes only to observations and keeps both reflector modes isolated", async () => {
+  const env = new FakeEnv({ train: tasks, dev: [], test_normal: [] });
+  const login = { app: "mail", api: "login" };
+  const list = { app: "mail", api: "list" };
+  const book = loadPlaybook(["Unique 🎵 reminder.", "Second reminder.", "Unscoped."]);
+  book.bullets[0]!.scope = ["mail.login", "mail.list"];
+  book.bullets[1]!.scope = ["mail.list"];
+  const run = async (placebo: boolean) => {
+    const lookups = [[login, login], [list, login], [list], []];
+    env.exec = async () => ({ output: "raw result", completed: false, docLookups: lookups.shift()! });
+    const model = new FakeChatModel(() => "```python\nprint(1)\n```");
+    const row = await runEpisode({
+      taskId: tasks[0]!, env, model, split: "train", arm: "playbook", maxSteps: 4,
+      jit: { bullets: book.bullets, placebo },
+      messagesFor: () => [{ role: "system", content: "Original" }, { role: "user", content: "Task" }],
+    });
+    assert.equal(row.notesShown, 2);
+    assert.deepEqual(row.servedBulletIds, ["b-00001", "b-00002"]);
+    assert.equal(row.trace![2]!.injectedNotes, undefined);
+    for (const [index, messages] of model.calls.entries()) {
+      assert.equal(messages[0]!.content, "Original");
+      assert.doesNotMatch(JSON.stringify(messages), /playbook|Unscoped/i);
+      if (index) assert.equal(messages.at(-1)!.content,
+        observationMessage("raw result") + (row.trace![index - 1]!.injectedNotes ?? ""));
+    }
+    assert.ok(row.trace!.every((step) => step.output === "raw result"));
+    for (const sanitizeChecks of [true, false]) {
+      const prompt = assembleReflectorPrompt([row], { sanitizeChecks });
+      assert.match(prompt.user, /raw result/);
+      assert.doesNotMatch(prompt.user, /reminder|Notes for this API|Quartz/);
+    }
+    return row.trace!;
+  };
+  const real = await run(false);
+  const placebo = await run(true);
+  assert.deepEqual(await run(true), placebo);
+  for (const index of [0, 1]) {
+    const text = real[index]!.injectedNotes!;
+    const inert = placebo[index]!.injectedNotes!;
+    assert.equal(text, formatScopedNotes([book.bullets[index]!]));
+    assert.equal(inert.length, text.length);
+    assert.equal([...inert].length, [...text].length);
+    assert.doesNotMatch(inert, /reminder|Notes for this API|b-000/);
+  }
+});
+
+test("admission reuses training references and filters the JIT book and its placebo together", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "jit-admission-"));
+  const path = join(directory, "episodes.jsonl");
+  const ids = [...tasks, "alpha_3", "beta_3"];
+  const env = new FakeEnv({ train: ids, dev: [], test_normal: [] }, (id) => ({
+    instruction: id, successOnComplete: true, apiNames: ["mail.list", `${scenarioKey(id)}.private_to_fold`],
+  }));
+  const execute = env.exec.bind(env);
+  env.exec = async (session, code) => ({
+    ...await execute(session, code),
+    docLookups: code.includes("lookup") ? [{ app: "mail", api: "list" }] : [],
+  });
+  const model = new FakeChatModel((messages) => {
+    const id = messages[1]!.content;
+    if (messages.length === 2) return id.endsWith("_3") ? "```python\nprint(1)\n```" : "```python\nlookup()\n```";
+    const solve = id.endsWith("_2") || messages.at(-1)!.content.includes("Use pages");
+    return solve ? "```python\napis.supervisor.complete_task()\n```" : "```python\nprint(1)\n```";
+  });
+  const curator = new FakeChatModel((messages) => {
+    if (!messages[0]!.content.includes("curator")) return "Read the next page.";
+    return JSON.stringify({ operations: [
+      { type: "ADD", section: "mail", text: "Use pages when calling apis.mail.list.", scope: ["*"] },
+      { type: "ADD", section: "mail", text: "When using mail.list, check dates." },
+    ] });
+  });
+  const report = await runCrossFit({
+    env, model, playbookModel: curator, taskIds: ids, seed: 4, concurrency: 1, maxSteps: 2,
+    anchoredProfile: true, admissionGate: true, jitRepeats: 1, jitPlaceboRepeats: 1,
+    systemRepeats: 1, recordHeldoutTraces: true, reportDir: directory,
+    baselineMessages: (task) => [{ role: "system", content: "Original" }, { role: "user", content: task.taskId }],
+    onEpisode: (row) => appendEpisode(path, row),
+  });
+  assert.equal(report.complete, true);
+  const rows = await readEpisodes(path);
+  assert.equal(rows.filter((row) => row.arm === "baseline").length, ids.length * 2);
+  for (const fold of report.folds) {
+    const reflected = curator.calls[fold.fold * 2]![1]!.content;
+    const catalog = curator.calls[fold.fold * 2 + 1]![1]!.content;
+    for (const id of ids) {
+      assert.equal(reflected.includes(id), fold.trainTasks.includes(id));
+      assert.equal(catalog.includes(`${scenarioKey(id)}.private_to_fold`), fold.trainTasks.includes(id));
+    }
+    const replays = rows.filter((row) => row.candidateHash.startsWith(`admission:${fold.fold}:`));
+    assert.equal(replays.length, 8);
+    for (const row of replays) {
+      assert.ok(fold.trainTasks.includes(row.taskId) && !row.taskId.endsWith("_3"));
+      assert.equal(row.split, "train");
+      assert.deepEqual(row.servedBulletIds, [row.candidateHash.split(":")[2]]);
+    }
+    assert.deepEqual(fold.bullets.map((bullet) => bullet.scope), [["mail.list"], ["mail.list"]]);
+    assert.deepEqual(fold.admission?.map((item) => item.reason), ["admitted", "rejected_no_fix"]);
+    assert.deepEqual(fold.jitBulletIds, ["b-00001"]);
+    assert.equal(fold.analysis.contrasts.jitMinusJitPlacebo?.mcnemar.treatmentOnly, 1);
+    assert.equal(fold.analysis.contrasts.jitPlaceboMinusBaseline?.delta.mean, 0);
+  }
+  for (const row of rows.filter((row) => row.heldOut && row.crossFitArm?.startsWith("jit"))) {
+    const seen = !row.taskId.endsWith("_3");
+    assert.equal(row.notesShown, Number(seen));
+    assert.deepEqual(row.servedBulletIds, seen ? ["b-00001"] : []);
+    if (seen) {
+      const injected = row.trace![0]!.injectedNotes!;
+      assert.equal(injected.includes("Use pages"), row.crossFitArm === "jit");
+      assert.doesNotMatch(injected, /check dates/);
+    }
+  }
+  const interventions = model.calls.filter((call) => call[0]!.content !== "Original");
+  assert.equal(interventions.length, ids.length * 2);
+  for (const call of interventions) assert.match(call[0]!.content, /Playbook:[\s\S]+check dates/);
+  const pooled = report.pooled!;
+  assert.equal(pooled.contrasts.jitMinusBaseline?.mcnemar.treatmentOnly, 2);
+  for (const arm of ["jit", "jit-placebo"]) {
+    assert.equal(pooled.noNoteShown[arm]!.episodes, 2);
+    assert.equal(pooled.noNoteShown[arm]!.vsBaseline?.delta.mean, 0);
+    assert.equal(pooled.noNoteShown[arm]!.vsBaseline?.mcnemar.concordant, 2);
+  }
+});
+
+test("no-note A/A selects individual unexposed repeats before computing task means", async () => {
+  const env = new FakeEnv({ train: tasks, dev: [], test_normal: [] }, () => ({
+    instruction: "Review messages", successOnComplete: true, apiNames: ["mail.list"],
+  }));
+  const execute = env.exec.bind(env);
+  env.exec = async (session, code) => ({
+    ...await execute(session, code),
+    docLookups: code.includes("lookup") ? [{ app: "mail", api: "list" }] : [],
+  });
+  let lookUp = false;
+  const model = new FakeChatModel((messages) => {
+    if (messages.length === 2) {
+      lookUp = !lookUp;
+      return lookUp ? "```python\nlookup()\n```" : "```python\nprint(1)\n```";
+    }
+    return messages.at(-1)!.content.includes("Notes for this API")
+      ? "```python\napis.supervisor.complete_task()\n```" : "```python\nprint(2)\n```";
+  });
+  const playbookModel = new FakeChatModel(() => JSON.stringify({
+    operations: [{ type: "ADD", section: "mail", text: "When reading mail.list, inspect every page." }],
+  }));
+  const report = await runCrossFit({
+    env, model, playbookModel, taskIds: tasks, seed: 4, concurrency: 1, maxSteps: 2,
+    anchoredProfile: true, jitRepeats: 2, retrievalRepeats: 1,
+    reportDir: await mkdtemp(join(tmpdir(), "jit-unexposed-")),
+    baselineMessages: () => [{ role: "system", content: "Original" }, { role: "user", content: "Task" }],
+  });
+  const analysis = report.pooled!;
+  assert.equal(analysis.arms.jit!.successRate, 0.5);
+  const subgroup = analysis.noNoteShown.jit!;
+  assert.equal(subgroup.episodes, tasks.length);
+  assert.equal(subgroup.vsBaseline!.tasks, tasks.length);
+  assert.equal(subgroup.vsBaseline!.delta.mean, 0);
+  assert.equal(subgroup.vsBaseline!.mcnemar.repeatsCompared, 1);
+  assert.equal(analysis.noNoteShown.retrieved!.episodes, tasks.length);
+  assert.deepEqual(analysis.noNoteShown.full, { episodes: 0, vsBaseline: null });
 });

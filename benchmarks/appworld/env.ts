@@ -8,7 +8,13 @@ import type { ReflectorCheck } from "./reflector.js";
 
 export type RequirementCheck = ReflectorCheck;
 
+export interface DocLookup {
+  app: string;
+  api: string;
+}
+
 export interface ExecResult {
+  docLookups?: DocLookup[];
   docLookupCalls?: number;
   completeTaskCalled?: boolean;
   output: string;
@@ -299,6 +305,9 @@ export class PythonEnv implements EnvClient {
     return {
       output: asString(result.output, "output"),
       completed: result.completed === true,
+      docLookups: Array.isArray(result.doc_lookups) ? result.doc_lookups.filter(
+        (item): item is DocLookup => typeof item?.app === "string" && typeof item.api === "string",
+      ) : [],
       ...(typeof result.doc_lookup_calls === "number" ? { docLookupCalls: result.doc_lookup_calls, completeTaskCalled: result.complete_task_called === true } : {}),
       ...credentialFields(result.credentials),
     };

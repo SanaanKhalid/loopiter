@@ -1,10 +1,12 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { decideAcceptance } from "../../src/acceptance-gate.js";
-import { bulletTexts, emptyPlaybook, type PlaybookBullet } from "../../src/playbook.js";
-import { scenarioClusterReport, scenarioKey, type ScenarioClusterReport } from "./cluster.js";
+import { admitCandidates, type AdmissionEvidence } from "../../src/candidate-admission.js";
+import { bulletTexts, emptyPlaybook, scopeFromCitations, type PlaybookBullet } from "../../src/playbook.js";
+import { scenarioClusterReport, type ScenarioClusterReport } from "./cluster.js";
+import { ANCHORED_MAX_ADDS } from "./constants.js";
 import type { EnvClient } from "./env.js";
-import { blockRecord, placeboBullets, retrieveBullets, placePlaybook, type ChatMessage, type PlaybookPlacement, type TaskView } from "./messages.js";
+import { blockRecord, placeboBullets, retrieveBullets, placePlaybook, type ChatMessage, type JitNotes, type PlaybookPlacement, type TaskView } from "./messages.js";
 import { BudgetedModel, CapStop, type ChatModel } from "./model.js";
 import {
   answerGatingBullets,
@@ -15,14 +17,33 @@ import {
 } from "./playbook.js";
 import { runEpisode, type EpisodeResult } from "./react.js";
 import type { PackingStats } from "./reflector.js";
-import { splitScenarioFolds } from "./splits.js";
+import { scenarioPairs, scored, scoredByTask, taskScores, type Outcome } from "./report.js";
+import { assertDisjoint, splitScenarioFolds } from "./splits.js";
 
 type CrossFitArm = NonNullable<EpisodeResult["crossFitArm"]>;
-type Outcome = Pick<EpisodeResult, "taskId" | "success" | "steps" | "incomplete" | "stopReason">;
-type ArmRows = Record<CrossFitArm, Outcome[]>;
+type ArmRows = Record<CrossFitArm, (Outcome & { notesShown?: number })[]>;
 
 function emptyArms(): ArmRows {
-  return { baseline: [], full: [], retrieved: [], placebo: [], user: [] };
+  return { baseline: [], full: [], retrieved: [], placebo: [], user: [], jit: [], "jit-placebo": [] };
+}
+
+export interface JitOptions {
+  jitRepeats?: number;
+  jitPlaceboRepeats?: number;
+  admissionGate?: boolean;
+  admissionRepeats?: number;
+}
+
+export function validateJit(options: JitOptions, baselineRepeats: number, anchoredProfile: boolean) {
+  const jitRepeats = repeatCount(options.jitRepeats, 0, "--jit-repeats");
+  const jitPlaceboRepeats = repeatCount(options.jitPlaceboRepeats, 0, "--jit-placebo-repeats");
+  const admissionRepeats = repeatCount(options.admissionRepeats, 2, "--admission-repeats");
+  if (admissionRepeats < 2) throw new Error("--admission-repeats must be at least 2.");
+  if ((jitRepeats || jitPlaceboRepeats || options.admissionGate) && !anchoredProfile)
+    throw new Error("JIT repeats and admission require --anchored-profile.");
+  if (options.admissionGate && admissionRepeats > baselineRepeats)
+    throw new Error("--admission-repeats cannot exceed --baseline-repeats.");
+  return { jitRepeats, jitPlaceboRepeats, admissionRepeats };
 }
 
 export interface CrossFitFold {
@@ -33,6 +54,8 @@ export interface CrossFitFold {
   trainTasks: string[];
   evalTasks: string[];
   bullets: PlaybookBullet[];
+  jitBulletIds?: string[];
+  admission?: AdmissionEvidence[];
   dropped: { index: number; section: string; text: string; reason: string }[];
   answerGating: string[];
   shadow: {
@@ -47,7 +70,7 @@ export interface CrossFitFold {
   scenarioCluster: ScenarioClusterReport | null;
 }
 
-export interface CrossFitReport {
+export interface CrossFitReport extends JitOptions {
   schemaVersion: 1;
   mode: "cross-fit";
   complete: boolean;
@@ -67,7 +90,7 @@ export interface CrossFitReport {
   stopped: { reason: string } | null;
 }
 
-export async function runCrossFit(input: {
+export async function runCrossFit(input: JitOptions & {
   env: EnvClient;
   model: ChatModel;
   playbookModel?: ChatModel;
@@ -99,9 +122,12 @@ export async function runCrossFit(input: {
   const userRepeats = repeatCount(input.userRepeats, 0, "user repeats");
   const retrievalRepeats = repeatCount(input.retrievalRepeats, 0, "retrieval repeats");
   const placeboRepeats = repeatCount(input.placeboRepeats, 0, "placebo repeats");
+  const { jitRepeats, jitPlaceboRepeats, admissionRepeats } = validateJit(input, baselineRepeats, !!input.anchoredProfile);
+  const useJit = jitRepeats > 0 || jitPlaceboRepeats > 0 || input.admissionGate === true;
   if ((retrievalRepeats || placeboRepeats) && !input.anchoredProfile)
     throw new Error("Retrieval and placebo repeats require --anchored-profile.");
   const folds = splitScenarioFolds(input.taskIds, input.seed);
+  assertDisjoint(folds.map((ids, i) => ({ name: `fold ${i}`, ids })));
   const report: CrossFitReport = {
     schemaVersion: 1,
     mode: "cross-fit",
@@ -113,6 +139,8 @@ export async function runCrossFit(input: {
     userRepeats,
     retrievalRepeats,
     placeboRepeats,
+    ...(useJit ? { jitRepeats, jitPlaceboRepeats } : {}),
+    ...(input.admissionGate ? { admissionGate: true, admissionRepeats } : {}),
     anchoredProfile: !!input.anchoredProfile,
     recordHeldoutTraces: !!input.recordHeldoutTraces,
     tasks: input.taskIds.length,
@@ -143,10 +171,11 @@ export async function runCrossFit(input: {
     for (let fold = 0; fold < folds.length; fold += 1) {
       const evalTasks = folds[fold] ?? [];
       const trainTasks = folds[fold === 0 ? 1 : 0] ?? [];
+      const training = trainingBaselines(episodes, trainTasks);
       const trainingNames = input.anchoredProfile
         ? [...new Set(trainTasks.flatMap((id) => apiNames.get(id) ?? []))].sort() : undefined;
       const curated = await reflectAndCurate({
-        tasks: trainingReflectionRows(episodes, trainTasks),
+        tasks: training.map(reflectorFromEpisode),
         ...(trainingNames ? { anchoredApiNames: trainingNames } : {}),
         playbook: emptyPlaybook(),
         model: input.playbookModel ?? input.model,
@@ -155,10 +184,33 @@ export async function runCrossFit(input: {
         ...(input.signal ? { call: { signal: input.signal } } : {}),
         ...(input.reflectorPromptChars === undefined ? {} : { reflectorPromptChars: input.reflectorPromptChars }),
         ...(input.minTaskChars === undefined ? {} : { minTaskChars: input.minTaskChars }),
-        ...(input.anchoredProfile ? { maxAdds: Math.min(input.maxAdds ?? 4, 4) } : { maxAdds: input.maxAdds }),
+        maxAdds: input.anchoredProfile ? Math.min(input.maxAdds ?? ANCHORED_MAX_ADDS, ANCHORED_MAX_ADDS) : input.maxAdds,
         ...(input.pruneMargin === undefined ? {} : { pruneMargin: input.pruneMargin }),
       });
       console.error(`Reflector packing fold ${fold} ${JSON.stringify(curated.reflectorPacking)}`);
+      if (useJit) {
+        // Only citations verified against this fold's training catalog grant scope.
+        curated.playbook.bullets = curated.playbook.bullets.map(({ scope: _ignored, ...bullet }) => {
+          const scope = scopeFromCitations(bullet.text, { apiNames: trainingNames ?? [] });
+          return scope.length ? { ...bullet, scope } : bullet;
+        });
+      }
+      const scoped = curated.playbook.bullets.filter((bullet) => bullet.scope?.length);
+      const admission = input.admissionGate ? await gateNotes(
+        scoped, training, admissionRepeats, async (candidate, taskId, repeat) => {
+          const replay = await runOne(input, {
+            taskId, repeat, arm: "playbook", split: "train", crossFitArm: "jit",
+            jit: { bullets: [candidate], placebo: false },
+            messagesFor: input.baselineMessages,
+            candidateHash: `admission:${fold}:${candidate.id}:${repeat}`,
+          });
+          if (!scored(replay)) throw new Error("Admission replay did not produce a score.");
+          return replay.success;
+        },
+      ) : undefined;
+      const jitBullets = admission
+        ? scoped.filter((bullet) => admission.some((item) => item.candidateId === bullet.id && item.admitted))
+        : scoped;
       const bullets = bulletTexts(curated.playbook.bullets);
       const filler = input.anchoredProfile ? placeboBullets(bullets) : [];
       const rows = emptyArms();
@@ -166,11 +218,13 @@ export async function runCrossFit(input: {
       const arms = [
         ["full", systemRepeats], ["retrieved", retrievalRepeats],
         ["placebo", placeboRepeats], ["user", userRepeats],
+        ["jit", jitRepeats], ["jit-placebo", jitPlaceboRepeats],
       ] as const;
       for (const taskId of evalTasks) {
         for (const [arm, repeats] of arms) {
           for (let repeat = 1; repeat <= repeats; repeat++) {
             const servedBulletIds: string[] = [];
+            const jit = arm === "jit" || arm === "jit-placebo";
             const row = await runOne(input, {
               taskId,
               arm: "playbook",
@@ -178,7 +232,8 @@ export async function runCrossFit(input: {
               crossFitArm: arm,
               repeat,
               servedBulletIds,
-              messagesFor: async (task) => {
+              ...(jit ? { jit: { bullets: jitBullets, placebo: arm === "jit-placebo" } } : {}),
+              messagesFor: jit ? input.baselineMessages : async (task) => {
                 const selected = arm === "retrieved" ? retrieveBullets(curated.playbook, task)
                   : arm === "placebo" ? [] : curated.playbook.bullets;
                 const messages = await input.baselineMessages(task);
@@ -192,13 +247,16 @@ export async function runCrossFit(input: {
               candidateHash: `${arm === "full" ? "system" : arm}:${fold}:${repeat}`,
             });
             const { success, steps, incomplete, stopReason } = row;
-            rows[arm].push({ taskId, success, steps, incomplete, stopReason });
+            const notesShown = row.notesShown ?? (arm === "placebo" ? filler.length : servedBulletIds.length);
+            rows[arm].push({ taskId, repeat, success, steps, incomplete, stopReason, notesShown });
           }
         }
       }
       for (const arm of Object.keys(rows) as CrossFitArm[]) pooled[arm].push(...rows[arm]);
       report.folds.push({
         ...foldRecord(fold, trainTasks, evalTasks, curated, rows, input.stepRatio),
+        ...(useJit ? { jitBulletIds: jitBullets.map((bullet) => bullet.id) } : {}),
+        ...(admission ? { admission } : {}),
         ...(input.anchoredProfile ? { placeboMatch: { full: blockRecord(bullets), placebo: blockRecord(filler) } } : {}),
       });
     }
@@ -225,10 +283,12 @@ function foldRecord(
 ): CrossFitFold {
   const baselineRows = rows.baseline;
   const systemRows = rows.full;
+  const baselineScores = taskScores(baselineRows);
+  const systemScores = taskScores(systemRows);
   const items = evalTasks.map((taskId) => ({
     id: taskId,
-    incumbent: meanBit(baselineRows.filter((row) => row.taskId === taskId)),
-    candidate: meanBit(systemRows.filter((row) => row.taskId === taskId)),
+    incumbent: baselineScores.get(taskId)?.rate ?? 0,
+    candidate: systemScores.get(taskId)?.rate ?? 0,
   }));
   const decision = decideAcceptance({
     items,
@@ -265,47 +325,70 @@ function foldRecord(
 /** All contrasts use paired task means, clustered by scenario. Missing scores
  * have no pair. Keep disabled arms distinguishable from observed zero success. */
 function analyzeArms(rows: ArmRows) {
-  const arms = Object.keys(rows) as CrossFitArm[];
-  const scores = new Map<CrossFitArm, Map<string, { rate: number; steps: number }>>();
-  for (const arm of arms) {
-    const byTask = new Map<string, Outcome[]>();
-    for (const row of rows[arm]) {
-      if (row.incomplete || row.stopReason === "error") continue;
-      const group = byTask.get(row.taskId) ?? [];
-      group.push(row);
-      byTask.set(row.taskId, group);
-    }
-    scores.set(arm, new Map([...byTask].map(([id, group]) =>
-      [id, { rate: meanBit(group), steps: meanNumber(group.map((row) => row.steps)) }])));
-  }
-  function pairs(candidate: CrossFitArm, baseline: CrossFitArm) {
-    return [...scores.get(candidate)!].flatMap(([id, value]) => {
-      const reference = scores.get(baseline)!.get(id);
-      return reference ? [{ scenarioId: scenarioKey(id), candidate: value.rate, baseline: reference.rate,
-        baselineSteps: reference.steps, candidateSteps: value.steps }] : [];
-    });
-  }
+  const arms = (Object.keys(rows) as CrossFitArm[]).filter(
+    (arm) => (arm !== "jit" && arm !== "jit-placebo") || rows[arm].length > 0,
+  );
+  const scores = new Map(arms.map((arm) => [arm, taskScores(rows[arm])]));
+  const baselineScores = scores.get("baseline")!;
   const byArm = Object.fromEntries(arms.map((arm) => {
-    const matched = pairs(arm, "baseline");
+    const scoresForArm = scores.get(arm)!;
+    const matched = scenarioPairs(baselineScores, scoresForArm);
     const baseline = meanNumber(matched.map((pair) => pair.baselineSteps));
-    const values = [...scores.get(arm)!.values()];
+    const values = [...scoresForArm.values()];
     return [arm, {
       successRate: values.length ? meanNumber(values.map((value) => value.rate)) : null,
       stepRatio: baseline ? meanNumber(matched.map((pair) => pair.candidateSteps)) / baseline : null,
     }];
   }));
-  return { arms: byArm, contrasts: {
-    fullMinusBaseline: scenarioClusterReport(pairs("full", "baseline")),
-    retrievedMinusBaseline: scenarioClusterReport(pairs("retrieved", "baseline")),
-    placeboMinusBaseline: scenarioClusterReport(pairs("placebo", "baseline")),
-    fullMinusPlacebo: scenarioClusterReport(pairs("full", "placebo")),
+  // Select episodes before grouping. Other repeats of the same task may have shown a note.
+  const noNoteShown = Object.fromEntries(arms.filter((arm) => arm !== "baseline").map((arm) => {
+    const unseen = rows[arm].filter((row) => scored(row) && row.notesShown === 0);
+    return [arm, {
+      episodes: unseen.length,
+      vsBaseline: scenarioClusterReport(scenarioPairs(baselineScores, taskScores(unseen))),
+    }];
+  }));
+  function contrast(candidate: CrossFitArm, reference: CrossFitArm = "baseline") {
+    return scenarioClusterReport(scenarioPairs(scores.get(reference)!, scores.get(candidate)!));
+  }
+  return { arms: byArm, noNoteShown, contrasts: {
+    fullMinusBaseline: contrast("full"),
+    retrievedMinusBaseline: contrast("retrieved"),
+    placeboMinusBaseline: contrast("placebo"),
+    fullMinusPlacebo: contrast("full", "placebo"),
+    ...(scores.has("jit") ? { jitMinusBaseline: contrast("jit") } : {}),
+    ...(scores.has("jit-placebo") ? { jitPlaceboMinusBaseline: contrast("jit-placebo") } : {}),
+    ...(scores.has("jit") && scores.has("jit-placebo") ? { jitMinusJitPlacebo: contrast("jit", "jit-placebo") } : {}),
   } };
 }
 
-function meanBit(rows: readonly Outcome[]): number {
-  const scored = rows.filter((row) => !row.incomplete && row.stopReason !== "error");
-  if (scored.length === 0) return 0;
-  return scored.reduce((sum, row) => sum + (row.success ? 1 : 0), 0) / scored.length;
+async function gateNotes(
+  candidates: PlaybookBullet[],
+  training: readonly EpisodeResult[],
+  repeats: number,
+  replay: (candidate: PlaybookBullet, taskId: string, repeat: number) => Promise<boolean>,
+): Promise<AdmissionEvidence[]> {
+  const baselineOutcomes = new Map<string, boolean[]>();
+  const targets: { id: string; lookups: Set<string> }[] = [];
+  const controls: typeof targets = [];
+  for (const [id, rows] of scoredByTask(training)) {
+    const reference = rows.sort((a, b) => a.repeat! - b.repeat!).slice(0, repeats);
+    if (reference.length < repeats) continue;
+    const outcomes = reference.map((row) => row.success);
+    baselineOutcomes.set(id, outcomes);
+    const lookups = new Set(reference.flatMap((row) =>
+      (row.docLookups ?? []).map(({ app, api }) => `${app}.${api}`)));
+    const solved = outcomes.filter(Boolean).length > repeats / 2;
+    (solved ? controls : targets).push({ id, lookups });
+  }
+  return admitCandidates({
+    candidates, cases: { targets, controls }, baselineOutcomes, policy: { repeats },
+    appliesTo: (candidate, item) => candidate.scope?.some((key) => item.lookups.has(key)) ?? false,
+    replay: (candidate, item, index) => {
+      if (!candidate) throw new Error("Admission needs a recorded training baseline.");
+      return replay(candidate, item.id, index + 1);
+    },
+  });
 }
 
 function meanNumber(values: readonly number[]): number {
@@ -319,6 +402,7 @@ async function runOne(
     model: ChatModel;
     maxSteps: number;
     recordHeldoutTraces?: boolean;
+    admissionGate?: boolean;
     anchoredProfile?: boolean;
     runId?: string;
     onEpisode?: (episode: EpisodeResult) => Promise<void> | void;
@@ -332,6 +416,7 @@ async function runOne(
     repeat: number;
     crossFitArm: CrossFitArm;
     servedBulletIds?: string[];
+    jit?: JitNotes;
     messagesFor: (task: TaskView & { sessionId: string }) => ChatMessage[] | Promise<ChatMessage[]>;
     candidateHash: string;
   },
@@ -343,8 +428,10 @@ async function runOne(
     arm: episode.arm,
     split: episode.split,
     recordMetrics: true,
+    recordDocLookups: !!input.admissionGate && episode.arm === "baseline",
+    ...(episode.jit ? { jit: episode.jit } : {}),
     recordHeldoutTraces: !!input.recordHeldoutTraces,
-    includeApiNames: !!input.anchoredProfile && episode.split === "train",
+    includeApiNames: !!input.anchoredProfile && episode.arm === "baseline",
     maxSteps: input.maxSteps,
     messagesFor: episode.messagesFor,
     runId: input.runId ?? "",
@@ -355,7 +442,7 @@ async function runOne(
   row.heldOut = episode.split === "held-out";
   row.crossFitArm = episode.crossFitArm;
   row.repeat = episode.repeat;
-  row.servedBulletIds = episode.servedBulletIds ?? [];
+  row.servedBulletIds ??= episode.servedBulletIds ?? [];
   await input.onEpisode?.(row);
   if (row.stopReason === "cap") throw new CapStop(row.capReason ?? "total_cap");
   if (row.stopReason === "interrupted") throw new Error("Interrupted.");
@@ -363,10 +450,14 @@ async function runOne(
 }
 
 export function trainingReflectionRows(rows: readonly EpisodeResult[], trainTasks: readonly string[]) {
+  return trainingBaselines(rows, trainTasks).map(reflectorFromEpisode);
+}
+
+function trainingBaselines(rows: readonly EpisodeResult[], trainTasks: readonly string[]) {
   const train = new Set(trainTasks);
   return rows.filter((row) =>
     row.arm === "baseline" && row.split === "train" && row.heldOut === false && train.has(row.taskId),
-  ).map(reflectorFromEpisode);
+  );
 }
 
 function reflectorFromEpisode(episode: EpisodeResult) {
@@ -381,7 +472,7 @@ function reflectorFromEpisode(episode: EpisodeResult) {
 
 function repeatCount(value: number | undefined, fallback: number, name: string): number {
   const count = value ?? fallback;
-  if (!Number.isInteger(count) || count < 0) throw new Error(`${name} must be a non-negative integer.`);
+  if (!Number.isSafeInteger(count) || count < 0) throw new Error(`${name} must be a non-negative integer.`);
   if ((name === "baseline repeats" || name === "system repeats") && count < 1) throw new Error(`${name} must be a positive integer.`);
   return count;
 }

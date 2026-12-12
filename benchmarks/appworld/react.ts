@@ -1,11 +1,13 @@
 import { experimentName, type ArmName } from "./constants.js";
-import type { EnvClient, RequirementCheck, TaskScore } from "./env.js";
+import type { DocLookup, EnvClient, RequirementCheck, TaskScore } from "./env.js";
 import {
   extractPython,
   observationMessage,
+  observationNotes,
   plainMessages,
   taskCredentialValue,
   type ChatMessage,
+  type JitNotes,
   type TaskView,
 } from "./messages.js";
 import { redactKnownSecrets, secretSpellings } from "../../src/declared-secrets.js";
@@ -54,13 +56,15 @@ export interface EpisodeResult {
   /** Present when evaluation finished and closing the task still reported an error. */
   closeWarning?: string;
   heldOut?: boolean;
-  crossFitArm?: "baseline" | "full" | "retrieved" | "placebo" | "user";
+  crossFitArm?: "baseline" | "full" | "retrieved" | "placebo" | "user" | "jit" | "jit-placebo";
   repeat?: number;
   servedBulletIds?: string[];
   modelCalls?: Omit<ChatResult, "text">[];
   outputTokensPerStep?: number[];
   stopPoint?: { step: number; stopReason: StopReason; completeTaskCalled: boolean };
   docLookupCalls?: number;
+  docLookups?: DocLookup[];
+  notesShown?: number;
   /** Also present on explicitly recorded held-out episodes. */
   trace?: ReflectorStep[];
   /** Recorded requirement checks from the task evaluation. */
@@ -77,6 +81,8 @@ export async function runEpisode(input: {
   messagesFor: (task: TaskView & { sessionId: string }) => ChatMessage[] | Promise<ChatMessage[]>;
   recordHeldoutTraces?: boolean;
   recordMetrics?: boolean;
+  recordDocLookups?: boolean;
+  jit?: JitNotes;
   includeApiNames?: boolean;
   context?: ModelCallContext;
   runId?: string;
@@ -90,6 +96,8 @@ export async function runEpisode(input: {
   const recordTrace = input.split === "train" || input.recordHeldoutTraces === true;
   const calls: Omit<ChatResult, "text">[] = [];
   let docLookupCalls = 0;
+  const docLookups: DocLookup[] = [];
+  const shown = new Set<string>();
   let completeTaskCalled = false;
   const secretSet = new Set<string>(resolveHarnessSecrets(input.secrets));
   const absorbCredentials = (values: readonly string[] | undefined) => {
@@ -127,6 +135,10 @@ export async function runEpisode(input: {
     const { closeWarning: _rawWarning, ...rest } = episode;
     const base: EpisodeResult = {
       ...rest,
+      ...(input.jit ? { notesShown: shown.size, servedBulletIds: [...shown] } : {}),
+      ...(input.recordDocLookups ? {
+        docLookups: docLookups.map(({ app, api }) => ({ app: storedText(app, active), api: storedText(api, active) })),
+      } : {}),
       ...(input.recordMetrics ? {
         modelCalls: calls,
         outputTokensPerStep: calls.map((call) => call.outputTokens),
@@ -143,6 +155,7 @@ export async function runEpisode(input: {
       trace: trace.map((step) => ({
         action: storedText(step.action, active),
         output: storedText(step.output, active),
+        ...(step.injectedNotes ? { injectedNotes: storedText(step.injectedNotes, active) } : {}),
       })),
       ...(stored ? { checks: stored } : {}),
     };
@@ -202,7 +215,11 @@ export async function runEpisode(input: {
       usage.reasoning += reply.reasoningTokens;
       const code = extractPython(reply.text);
       messages = [...messages, { role: "assistant", content: reply.text }];
-      const executed = await input.env.exec(opened.sessionId, code, input.recordMetrics);
+      const executed = await input.env.exec(opened.sessionId, code,
+        input.jit || input.recordDocLookups ? true : input.recordMetrics);
+      const lookups = executed.docLookups ?? [];
+      if (input.recordDocLookups) docLookups.push(...lookups);
+      const injectedNotes = input.jit ? observationNotes(input.jit, lookups, shown) : "";
       if (input.recordMetrics) {
         docLookupCalls += executed.docLookupCalls ?? (code.match(/\bapis\.api_docs\.\w+\s*\(/g) ?? []).length;
         completeTaskCalled ||= executed.completeTaskCalled ?? (executed.completed || /\bapis\.supervisor\.complete_task\s*\(/.test(code));
@@ -213,9 +230,10 @@ export async function runEpisode(input: {
         trace.push({
           action: code.trim() ? code : reply.text,
           output: executed.output,
+          ...(injectedNotes ? { injectedNotes } : {}),
         });
       }
-      messages = [...messages, { role: "user", content: observationMessage(executed.output) }];
+      messages = [...messages, { role: "user", content: observationMessage(executed.output) + injectedNotes }];
     }
     const score = await takeClose();
     if (!score) return deliver(infra(closeFailure ?? new Error("close failed")));
