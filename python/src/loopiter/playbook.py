@@ -121,6 +121,25 @@ def lint_playbook_bullet(section: str, text: str) -> str | None:
     return None
 
 
+def _parse_citations(normalized: str, api_names: list[str]) -> tuple[set[str], list[str]]:
+    known = {name.lower() for name in api_names}
+    apps = {name.partition(".")[0] for name in known}
+    anchors = [
+        name
+        for prefix, name, app in re.findall(
+            r"(?<![\w.])(apis\.)?(([a-z_]\w*)\.[a-z_]\w*)(?!\w|\.\w)", normalized, re.ASCII
+        )
+        if prefix or app in apps
+    ]
+    return known, anchors
+
+
+def scope_from_citations(text: str, context: dict[str, Any]) -> list[str]:
+    """Return known app.api citations in first-mention order, without the apis. prefix."""
+    known, anchors = _parse_citations(normalize_bullet_text(text), context["apiNames"])
+    return list(dict.fromkeys(name for name in anchors if name in known))
+
+
 def lint_anchored_bullet(section: str, text: str, context: dict[str, Any]) -> str | None:
     normalized = normalize_bullet_text(text)
     standard = lint_playbook_bullet(section, normalized)
@@ -136,15 +155,7 @@ def lint_anchored_bullet(section: str, text: str, context: dict[str, Any]) -> st
         re.ASCII,
     ):
         return "generic_advice"
-    known = {name.lower() for name in context["apiNames"]}
-    apps = {name.partition(".")[0] for name in known}
-    anchors = [
-        name
-        for prefix, name, app in re.findall(
-            r"(?<![\w.])(apis\.)?(([a-z_]\w*)\.[a-z_]\w*)(?!\w|\.\w)", normalized, re.ASCII
-        )
-        if prefix or app in apps
-    ]
+    known, anchors = _parse_citations(normalized, context["apiNames"])
     if not anchors:
         return "no_api_anchor"
     if any(anchor not in known for anchor in anchors):
@@ -165,9 +176,9 @@ def prune_playbook(playbook: dict[str, Any], margin: int | None = None) -> dict[
     pruned: list[dict[str, Any]] = []
     for bullet in playbook["bullets"]:
         if bullet["harmful"] - bullet["helpful"] >= limit:
-            pruned.append(dict(bullet))
+            pruned.append(_clone_bullet(bullet))
         else:
-            kept.append(dict(bullet))
+            kept.append(_clone_bullet(bullet))
     return {
         "playbook": {"version": PLAYBOOK_VERSION, "nextId": playbook["nextId"], "bullets": kept},
         "pruned": pruned,
@@ -209,6 +220,47 @@ def bullet_texts(bullets: list[dict[str, Any]]) -> list[str]:
     return [bullet["text"] for bullet in bullets]
 
 
+def _normalize_scope(keys: list[str]) -> list[str]:
+    return list(dict.fromkeys(key for key in map(_trim, keys) if key))
+
+
+def _scope_field(keys: list[str] | None) -> dict[str, list[str]]:
+    scope = _normalize_scope(keys) if keys else []
+    return {"scope": scope} if scope else {}
+
+
+def _clone_bullet(bullet: dict[str, Any]) -> dict[str, Any]:
+    copy = dict(bullet)
+    if "scope" in copy:
+        copy.update(_scope_field(copy.pop("scope")))
+    return copy
+
+
+def bullets_for(playbook: dict[str, Any] | list[dict[str, Any]], key: str) -> list[dict[str, Any]]:
+    """Exact keys first, then dotted wildcards, then '*'. Keep input order within a group."""
+    bullets = playbook["bullets"] if isinstance(playbook, dict) else playbook
+    exact, prefix, universal = [], [], []
+    for bullet in bullets:
+        if not bullet.get("scope"):
+            continue
+        scope = _normalize_scope(bullet["scope"])
+        if key in scope:
+            exact.append(bullet)
+        elif any(pattern.endswith(".*") and key.startswith(pattern[:-1]) for pattern in scope):
+            prefix.append(bullet)
+        elif "*" in scope:
+            universal.append(bullet)
+    return exact + prefix + universal
+
+
+def format_scoped_notes(bullets: list[dict[str, Any]], *, max_count: int | None = None) -> str:
+    """Render the first max_count notes in input order, or an empty string."""
+    if max_count is not None:
+        _assert_limit(max_count, "max count")
+    lines = [f"- [{bullet['id']}] {bullet['text']}" for bullet in bullets[:max_count]]
+    return "\n".join(["Notes for this API:", *lines]) if lines else ""
+
+
 _COPIED_EXAMPLES = {
     normalize_bullet_text(text)
     for text in re.findall(r'"text":"([^"]+)"', CURATOR_SYSTEM_PROMPT.split("Examples: ")[1])
@@ -223,6 +275,7 @@ def curator_user_prompt(playbook: dict[str, Any], lessons: str) -> str:
             "text": bullet["text"],
             "helpful": bullet["helpful"],
             "harmful": bullet["harmful"],
+            **_scope_field(bullet.get("scope")),
         }
         for bullet in playbook["bullets"]
     ]
@@ -241,6 +294,7 @@ def serialize_playbook(playbook: dict[str, Any]) -> str:
                 "helpful": bullet["helpful"],
                 "harmful": bullet["harmful"],
                 "seeded": bullet["seeded"],
+                **_scope_field(bullet.get("scope")),
             }
             for bullet in playbook["bullets"]
         ],
@@ -333,10 +387,7 @@ def merge_playbook(
         if adds_only and operation["type"] != "ADD":
             ignored.append({"index": index, "reason": "not_add"})
             continue
-        if (
-            operation["type"] in ("ADD", "EDIT")
-            and code_point_length(operation["text"]) > text_limit
-        ):
+        if "text" in operation and code_point_length(operation["text"]) > text_limit:
             ignored.append({"index": index, "reason": "too_long"})
             continue
         if operation["type"] == "ADD":
@@ -375,6 +426,7 @@ def merge_playbook(
                     "helpful": 0,
                     "harmful": 0,
                     "seeded": False,
+                    **({"scope": operation["scope"]} if operation.get("scope") else {}),
                 }
             )
             applied += 1
@@ -385,19 +437,18 @@ def merge_playbook(
             if bullet is None:
                 ignored.append({"index": index, "reason": "unknown_id"})
                 continue
-            key = normalize_bullet_text(operation["text"])
+            text = operation.get("text", bullet["text"])
+            key = normalize_bullet_text(text)
             if profile == "appworld-anchored":
                 section = operation.get("section", bullet["section"])
-                reason = lint_anchored_bullet(
-                    section, operation["text"], {"apiNames": api_names or []}
-                )
+                reason = lint_anchored_bullet(section, text, {"apiNames": api_names or []})
                 if reason:
                     ignored.append({"index": index, "reason": reason})
                     dropped.append(
                         {
                             "index": index,
                             "section": section,
-                            "text": operation["text"],
+                            "text": text,
                             "reason": reason,
                         }
                     )
@@ -406,9 +457,13 @@ def merge_playbook(
             if owner is not None and owner != bullet["id"]:
                 ignored.append({"index": index, "reason": "duplicate"})
                 continue
-            bullet["text"] = operation["text"]
+            bullet["text"] = text
             if "section" in operation:
                 bullet["section"] = operation["section"]
+            if operation.get("scope"):
+                bullet["scope"] = operation["scope"]
+            elif "scope" in operation:
+                bullet.pop("scope", None)
             applied += 1
             continue
         at = next((i for i, item in enumerate(bullets) if item["id"] == operation["id"]), -1)
@@ -512,7 +567,7 @@ def _clone(playbook: dict[str, Any]) -> dict[str, Any]:
     return {
         "version": PLAYBOOK_VERSION,
         "nextId": playbook["nextId"],
-        "bullets": [dict(bullet) for bullet in playbook["bullets"]],
+        "bullets": [_clone_bullet(bullet) for bullet in playbook["bullets"]],
     }
 
 
@@ -520,7 +575,11 @@ def _same_bullets(left: list[dict[str, Any]], right: list[dict[str, Any]]) -> bo
     if len(left) != len(right):
         return False
     fields = ("id", "section", "text", "helpful", "harmful", "seeded")
-    return all(a[field] == b[field] for a, b in zip(left, right, strict=True) for field in fields)
+    return all(
+        _scope_field(a.get("scope")) == _scope_field(b.get("scope"))
+        and all(a[field] == b[field] for field in fields)
+        for a, b in zip(left, right, strict=True)
+    )
 
 
 def _assert_limit(value: Any, name: str) -> None:
@@ -553,22 +612,38 @@ def _allocate_id(next_id: int, bullets: list[dict[str, Any]]) -> dict[str, int |
     return {"id": identifier, "nextId": cursor + 1}
 
 
+def _is_string_list(value: Any) -> bool:
+    return isinstance(value, list) and all(type(key) is str for key in value)
+
+
 def _parse_operation(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         return {"ok": False, "reason": "malformed"}
     kind = value.get("type")
+    fields = {}
+    if kind in ("ADD", "EDIT") and "scope" in value:
+        if not _is_string_list(value["scope"]):
+            return {"ok": False, "reason": "malformed"}
+        fields["scope"] = _normalize_scope(value["scope"])
     if kind == "ADD":
         section = _section_of(value.get("section"))
         text = _text_of(value.get("text"))
         if not section or not text:
             return {"ok": False, "reason": "malformed"}
-        return {"ok": True, "operation": {"type": "ADD", "section": section, "text": text}}
+        return {
+            "ok": True,
+            "operation": {"type": "ADD", "section": section, "text": text, **fields},
+        }
     if kind == "EDIT":
         identifier = _id_of(value.get("id"))
-        text = _text_of(value.get("text"))
-        if not identifier or not text:
+        if not identifier:
             return {"ok": False, "reason": "malformed"}
-        operation: dict[str, Any] = {"type": "EDIT", "id": identifier, "text": text}
+        operation: dict[str, Any] = {"type": "EDIT", "id": identifier, **fields}
+        if "text" in value or "scope" not in operation:
+            text = _text_of(value.get("text"))
+            if not text:
+                return {"ok": False, "reason": "malformed"}
+            operation["text"] = text
         if "section" in value:
             section = _section_of(value.get("section"))
             if not section:
@@ -785,7 +860,7 @@ def _migrate_strings(
 def _structured_bullet(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         v.fail("invalid_playbook", "Playbook bullet is not an object.")
-    allowed = {"id", "section", "text", "helpful", "harmful", "seeded"}
+    allowed = {"id", "section", "text", "helpful", "harmful", "seeded", "scope"}
     if any(key not in allowed for key in value):
         v.fail("invalid_playbook", "Playbook bullet has an unknown field.")
     identifier = _id_of(value.get("id"))
@@ -797,6 +872,9 @@ def _structured_bullet(value: Any) -> dict[str, Any]:
         v.fail("invalid_playbook", "Playbook bullet is incomplete.")
     if "seeded" in value and type(value["seeded"]) is not bool:
         v.fail("invalid_playbook", "Playbook bullet seed flag is invalid.")
+    scope = value.get("scope", [])
+    if not _is_string_list(scope) or any(not _trim(key) for key in scope):
+        v.fail("invalid_playbook", "Playbook bullet scope is invalid.")
     return {
         "id": identifier,
         "section": section,
@@ -804,6 +882,7 @@ def _structured_bullet(value: Any) -> dict[str, Any]:
         "helpful": helpful,
         "harmful": harmful,
         "seeded": value.get("seeded") is True,
+        **_scope_field(scope),
     }
 
 

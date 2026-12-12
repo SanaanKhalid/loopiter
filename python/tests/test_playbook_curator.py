@@ -44,6 +44,96 @@ def _limits(spec):
 
 
 class PlaybookCuratorTest(unittest.TestCase):
+    def test_scope_less_bullets_keep_original_bytes_and_digest(self):
+        playbook = load_playbook(["Check the next page."])
+        original = (
+            '{"version":1,"nextId":2,"bullets":[{"id":"b-00001","section":"general",'
+            '"text":"Check the next page.","helpful":0,"harmful":0,"seeded":false}]}'
+        )
+        self.assertEqual(serialize_playbook(playbook), original)
+        self.assertEqual(
+            loopiter.fingerprint(playbook["bullets"]),
+            "5e262db8f9747a42a1d11567cdb438d163e51b254bfb00db850e236f1159175c",
+        )
+        playbook["bullets"][0]["scope"] = []
+        self.assertEqual(serialize_playbook(playbook), original)
+        self.assertEqual(load_playbook(playbook), load_playbook(original))
+        advanced = {**playbook, "nextId": 3}
+        self.assertEqual(serialize_playbook(fit_playbook(advanced, 500, playbook)), original)
+
+    def test_structured_scope_validation_and_order(self):
+        bullet = load_playbook(["Read the list."])["bullets"][0]
+        loaded = load_playbook([{**bullet, "scope": ["\u0085tool:x ", "a.*", "tool:x"]}])
+        self.assertEqual(loaded["bullets"][0]["scope"], ["tool:x", "a.*"])
+        for scope in (None, "tool:x", {}, [1], [""], ["ok", " \ufeff"]):
+            with self.assertRaises(LoopiterError) as caught:
+                load_playbook([{**bullet, "scope": scope}])
+            self.assertEqual(caught.exception.code, "invalid_playbook")
+
+    def test_scope_survives_merge_serialization_and_fit(self):
+        add = {"type": "ADD", "section": "auth", "text": "Read the list."}
+        operations = [{**add, "scope": [" tool:x ", " ", "tool:x"]}]
+        added = apply_curator_text(load_playbook([]), json.dumps(operations))["playbook"]
+        edit = {"type": "EDIT", "id": "b-00001"}
+        updated = merge_playbook(added, [{**edit, "text": "Read every page."}])["playbook"]
+        self.assertEqual(updated["bullets"][0]["scope"], ["tool:x"])
+        changed = merge_playbook(updated, [{**edit, "scope": ["app.*"]}])["playbook"]
+        self.assertEqual(fit_playbook(changed, 500, updated), changed)
+        self.assertEqual(load_playbook(serialize_playbook(changed)), changed)
+        self.assertIn('"scope":["app.*"]', curator_user_prompt(changed, ""))
+        self.assertEqual(changed["bullets"][0]["scope"], ["app.*"])
+        self.assertEqual(updated["bullets"][0]["scope"], ["tool:x"])
+        cleared = merge_playbook(changed, [{**edit, "scope": []}])["playbook"]
+        self.assertNotIn("scope", cleared["bullets"][0])
+        malformed = merge_playbook(changed, [{**edit, "scope": [False]}])
+        self.assertEqual(malformed["ignored"], [{"index": 0, "reason": "malformed"}])
+
+    def test_scoped_notes_best_match_and_input_order(self):
+        bullets = [
+            {"id": "all", "text": "Always.", "scope": ["*"]},
+            {"id": "app", "text": "Music.", "scope": ["spotify.*"]},
+            {"id": "z", "text": "First.", "scope": ["spotify.*", "spotify.show_album"]},
+            {"id": "a", "text": "Second.", "scope": ["spotify.show_album"]},
+            {"id": "none", "text": "General."},
+        ]
+        playbook = load_playbook(
+            [dict(bullet, section="notes", helpful=0, harmful=0) for bullet in bullets]
+        )
+        notes = loopiter.bullets_for(playbook, "spotify.show_album")
+        self.assertEqual(
+            loopiter.format_scoped_notes(notes),
+            "Notes for this API:\n- [z] First.\n- [a] Second.\n- [app] Music.\n- [all] Always.",
+        )
+        self.assertEqual(
+            loopiter.format_scoped_notes(notes, max_count=1), "Notes for this API:\n- [z] First."
+        )
+        self.assertEqual(loopiter.format_scoped_notes(notes, max_count=0), "")
+        self.assertEqual(loopiter.format_scoped_notes([]), "")
+        for key in ("spotifyx.a", "spotify", "tool:x"):
+            self.assertEqual(bullet_texts(loopiter.bullets_for(bullets, key)), ["Always."])
+
+    def test_scope_derivation_shares_anchored_lint_citations_and_stays_opt_in(self):
+        text = (
+            "If apis.Spotify.show_song_library fails, call venmo.login "
+            "before spotify.show_song_library."
+        )
+        context = {"apiNames": ANCHORED_FIXTURE["apiNames"]}
+        self.assertEqual(
+            loopiter.scope_from_citations(text, context),
+            ["spotify.show_song_library", "venmo.login"],
+        )
+        self.assertEqual(
+            loopiter.scope_from_citations("If reading file.csv, call apis.venmo.unknown.", context),
+            [],
+        )
+        merged = merge_playbook(
+            load_playbook([]),
+            [{"type": "ADD", "section": "auth", "text": text}],
+            profile="appworld-anchored",
+            api_names=context["apiNames"],
+        )
+        self.assertNotIn("scope", merged["playbook"]["bullets"][0])
+
     def test_anchored_profile_shared_cases(self):
         fixture = ANCHORED_FIXTURE
         context = {"apiNames": fixture["apiNames"]}

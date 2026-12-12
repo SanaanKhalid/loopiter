@@ -19,6 +19,7 @@ from .acceptance_gate import (
     remember_rejection,
     remember_retention_decision,
 )
+from .candidate_admission import admit_candidates
 from .client import DeploymentAdapter, FeedbackLoop
 from .cohorts import assign_cohort
 from .eval_lock import check_eval_leakage, lock_eval_set, verify_eval_lock
@@ -50,9 +51,11 @@ from .playbook import (
     SECTION_MAX_CODE_POINTS,
     apply_curator_text,
     bullet_texts,
+    bullets_for,
     curator_user_prompt,
     empty_playbook,
     fit_playbook,
+    format_scoped_notes,
     is_answer_gating,
     lint_anchored_bullet,
     lint_playbook_bullet,
@@ -61,6 +64,7 @@ from .playbook import (
     normalize_bullet_text,
     prune_playbook,
     record_bullet_feedback,
+    scope_from_citations,
     serialize_playbook,
 )
 from .store import FeedbackStore, InMemoryStore, StoreTransaction
@@ -75,6 +79,7 @@ __all__ = [
     "StoreTransaction",
     "fingerprint",
     "served_answer_id",
+    "admit_candidates",
     "assign_cohort",
     "CallbackContext",
     "ImprovementController",
@@ -120,14 +125,17 @@ __all__ = [
     "prune_playbook",
     "apply_curator_text",
     "bullet_texts",
+    "bullets_for",
     "curator_user_prompt",
     "empty_playbook",
     "TRACE_TEXT_LIMIT",
     "improve_playbook",
     "fit_playbook",
+    "format_scoped_notes",
     "load_playbook",
     "merge_playbook",
     "normalize_bullet_text",
     "record_bullet_feedback",
+    "scope_from_citations",
     "serialize_playbook",
 ]

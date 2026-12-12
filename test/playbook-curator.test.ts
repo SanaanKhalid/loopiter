@@ -23,7 +23,8 @@ import {
   type LoadPlaybookOptions,
   type Playbook,
 } from "../src/playbook.js";
-import { LoopiterError } from "../src/utils.js";
+import { hash, LoopiterError } from "../src/utils.js";
+import { bulletsFor, formatScopedNotes, scopeFromCitations } from "../src/index.js";
 
 interface Expectation {
   rejected?: boolean;
@@ -384,4 +385,70 @@ test("anchored curation keeps evaluator tokens out of accepted text and sections
       assert.doesNotMatch(bullet.section, pattern);
     }
   }
+});
+
+test("scope-less bullets keep their original bytes and digest", () => {
+  const playbook = loadPlaybook(["Check the next page."]);
+  const original = '{"version":1,"nextId":2,"bullets":[{"id":"b-00001","section":"general","text":"Check the next page.","helpful":0,"harmful":0,"seeded":false}]}';
+  assert.equal(serializePlaybook(playbook), original);
+  assert.equal(hash(playbook.bullets), "5e262db8f9747a42a1d11567cdb438d163e51b254bfb00db850e236f1159175c");
+  playbook.bullets[0]!.scope = [];
+  assert.equal(serializePlaybook(playbook), original);
+  assert.deepEqual(loadPlaybook(playbook), loadPlaybook(original));
+  const advanced = { ...playbook, nextId: 3 };
+  assert.equal(serializePlaybook(fitPlaybook(advanced, 500, playbook)), original);
+});
+
+test("structured scope must contain non-empty strings and keeps first occurrences", () => {
+  const [bullet] = loadPlaybook(["Read the list."]).bullets;
+  const load = (scope: unknown) => loadPlaybook([{ ...bullet, scope }]);
+  assert.deepEqual(load(["\u0085tool:x ", "a.*", "tool:x"]).bullets[0]!.scope, ["tool:x", "a.*"]);
+  for (const scope of [null, "tool:x", {}, [1], [""], ["ok", " \ufeff"]]) {
+    assert.throws(() => load(scope), { code: "invalid_playbook" });
+  }
+});
+
+test("scope survives ADD, EDIT, serialization and fitting, and can be cleared", () => {
+  const added = applyCuratorText(loadPlaybook([]), JSON.stringify([
+    { ...add("Read the list."), scope: [" tool:x ", " ", "tool:x"] },
+  ])).playbook;
+  const edit = { type: "EDIT", id: "b-00001" };
+  const updated = mergePlaybook(added, [{ ...edit, text: "Read every page." }]).playbook;
+  assert.deepEqual(updated.bullets[0]!.scope, ["tool:x"]);
+  const changed = mergePlaybook(updated, [{ ...edit, scope: ["app.*"] }]).playbook;
+  assert.deepEqual(fitPlaybook(changed, 500, updated), changed);
+  assert.deepEqual(loadPlaybook(serializePlaybook(changed)), changed);
+  assert.match(curatorUserPrompt(changed, ""), /"scope":\["app\.\*"\]/);
+  assert.deepEqual(changed.bullets[0]!.scope, ["app.*"]);
+  assert.deepEqual(updated.bullets[0]!.scope, ["tool:x"]);
+  assert.ok(!("scope" in mergePlaybook(changed, [{ ...edit, scope: [] }]).playbook.bullets[0]!));
+  assert.deepEqual(mergePlaybook(changed, [{ ...edit, scope: [false] }]).ignored, [
+    { index: 0, reason: "malformed" },
+  ]);
+});
+
+test("scoped notes use best match once, keeping input order within each group", () => {
+  const playbook = loadPlaybook([
+    { id: "all", text: "Always.", scope: ["*"] },
+    { id: "app", text: "Music.", scope: ["spotify.*"] },
+    { id: "z", text: "First.", scope: ["spotify.*", "spotify.show_album"] },
+    { id: "a", text: "Second.", scope: ["spotify.show_album"] },
+    { id: "none", text: "General." },
+  ].map((bullet) => ({ ...bullet, section: "notes", helpful: 0, harmful: 0 })));
+  const notes = bulletsFor(playbook, "spotify.show_album");
+  assert.equal(formatScopedNotes(notes), "Notes for this API:\n- [z] First.\n- [a] Second.\n- [app] Music.\n- [all] Always.");
+  assert.equal(formatScopedNotes(notes, { maxCount: 1 }), "Notes for this API:\n- [z] First.");
+  assert.equal(formatScopedNotes(notes, { maxCount: 0 }), "");
+  assert.equal(formatScopedNotes([]), "");
+  for (const key of ["spotifyx.a", "spotify", "tool:x"]) {
+    assert.deepEqual(bulletTexts(bulletsFor(playbook.bullets, key)), ["Always."]);
+  }
+});
+
+test("scope derivation shares anchored lint citations and stays opt-in", () => {
+  const text = "If apis.Spotify.show_song_library fails, call venmo.login before spotify.show_song_library.";
+  assert.deepEqual(scopeFromCitations(text, anchoredOptions), ["spotify.show_song_library", "venmo.login"]);
+  assert.deepEqual(scopeFromCitations("If reading file.csv, call apis.venmo.unknown.", anchoredOptions), []);
+  const merged = mergePlaybook(loadPlaybook([]), [add(text)], anchoredOptions);
+  assert.ok(!("scope" in merged.playbook.bullets[0]!));
 });
