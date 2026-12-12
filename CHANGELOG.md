@@ -8,6 +8,8 @@
 
 ### Minor
 
+- AppWorld cross-fit accepts `--system-repeats 0` when another treatment arm runs. The AppWorld CLI now accepts `--concurrency` up to 16 and still defaults to 4.
+
 - Both SDKs can scope playbook notes to context keys, derive keys from API citations and format matching notes. `admitCandidates` / `admit_candidates` screens each candidate against repeated no-note outcomes and reports fixes, regressions and reference noise.
 
 - The Node and Python SDKs support opt-in API-anchored playbook curation. AppWorld cross-fit adds sanitized requirements, retrieval and length-matched placebo arms, held-out trace recording, and fold and pooled contrasts.

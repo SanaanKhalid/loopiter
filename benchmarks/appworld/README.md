@@ -44,7 +44,9 @@ The reflector prompt default is 96,000 code points, with a per-task floor of 1,2
 
 `--train` and `--dev` select official train and dev tasks. The value is `all` or a positive count. They are only used with `--source official`. When both are omitted, the pilot split is unchanged.
 
-`--cross-fit` splits a task pool into two folds by scenario. It runs the baseline on every task for `--baseline-repeats` (default 2), learns one playbook from the other fold's baseline rollouts, and scores that playbook on the held-out fold with system placement for `--system-repeats` (default 2) and user placement for `--user-repeats` (default 0). The acceptance gate runs in shadow on each held-out fold and is recorded, not used to choose the playbook. Spend still goes through `--hard-cap-usd`, `--warn-usd`, and the price variables. Episodes, the report, and `cross-fit.json` are written under `--report-dir`.
+`--cross-fit` splits a task pool into two folds by scenario. It runs the baseline on every task for `--baseline-repeats` (default 2, minimum 1), learns one playbook from the other fold's baseline rollouts, and scores that playbook on the held-out fold with system placement for `--system-repeats` (default 2) and user placement for `--user-repeats` (default 0). When the system arm runs, each fold records a shadow acceptance decision without using it to choose the playbook. Spend still goes through `--hard-cap-usd`, `--warn-usd`, and the price variables. Episodes, the report, and `cross-fit.json` are written under `--report-dir`.
+
+Set `--system-repeats 0` to skip the full arm when at least one other treatment arm has positive repeats, for example `--anchored-profile --jit-repeats 3`. Fold and pooled analyses then omit the full arm and its contrasts. Each fold records `shadow`, `stepGuard` and `scenarioCluster` as `null`.
 
 With `--cross-fit --anchored-profile`, the reflector sees short requirement summaries and failure categories. Each failed episode reserves space for action and output excerpts, prioritizing recent steps and errors. The curator may add up to four lessons. Each needs an observable trigger and a public API name from the training tasks. A fold can produce an empty book.
 
@@ -58,7 +60,7 @@ With `--cross-fit --anchored-profile`, the reflector sees short requirement summ
 | JIT | `--jit-repeats` | Notes appended to the observation after a matching API documentation lookup |
 | JIT placebo | `--jit-placebo-repeats` | Neutral filler matching the formatted notes in character length at the same triggers |
 
-Retrieval and placebo repeats default to zero and require the anchored profile when positive. The placebo matches the rendered full block using the harness estimate of UTF-8 bytes divided by four, rounded up. Empty blocks contribute zero tokens. Each fold records both block hashes, lengths and the reflector's trace and check shares. Fold and pooled reports give success rates, step ratios against baseline, the primary full-minus-baseline contrast and paired scenario-cluster intervals for retrieved-minus-baseline, placebo-minus-baseline and full-minus-placebo.
+Retrieval and placebo repeats default to zero and require the anchored profile when positive. The placebo matches the rendered full block using the harness estimate of UTF-8 bytes divided by four, rounded up. Empty blocks contribute zero tokens. Each fold records the reflector's trace and check shares. When the full or placebo arm runs, the fold also records both block hashes and lengths. Fold and pooled reports give success rates, step ratios against baseline and paired scenario-cluster intervals for retrieved-minus-baseline and placebo-minus-baseline. Running the full arm adds the primary full-minus-baseline contrast and full-minus-placebo.
 
 Both JIT arms default to zero repeats and require `--anchored-profile` when enabled. They start with the original prompt. Each bullet can appear once per episode, triggered by a tracked `show_api_doc` request for an API it cites in the training catalog. Unscoped bullets never appear. Recorded traces keep injected notes separate from the actions and outputs used for reflection.
 
@@ -147,7 +149,7 @@ Every model call, including reflector, curator, and retried calls, goes through 
 
 SIGINT and SIGTERM stop new calls and write the partial report before the process exits.
 
-The playbook proposal is one controller step when `--rounds` is 1. A longer run repeats train, reflect, curate, and the validation gate once per round, then audits and scores held-out once. Held-out scoring uses `--concurrency`.
+The playbook proposal is one controller step when `--rounds` is 1. A longer run repeats train, reflect, curate, and the validation gate once per round, then audits and scores held-out once. Held-out scoring uses `--concurrency` (default 4, maximum 16).
 
 ## Reports
 

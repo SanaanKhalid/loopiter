@@ -151,7 +151,7 @@ test("cross-fit learns from the other fold and writes the report under the repor
   const kept = report.folds[0]?.bullets.map((bullet) => bullet.text) ?? [];
   assert.deepEqual(kept, ["Page through list endpoints until a page comes back empty."]);
   assert.ok((report.folds[0]?.dropped.length ?? 0) >= 2);
-  assert.ok(report.folds[0]?.shadow.reason);
+  assert.ok(report.folds[0]?.shadow?.reason);
   assert.ok(report.folds[0]?.stepGuard);
   assert.ok(report.folds[0]?.scenarioCluster);
   const written = JSON.parse(await readFile(join(directory, "report.json"), "utf8")) as { mode: string };
@@ -473,7 +473,22 @@ test("anchored CLI flags require cross-fit and treatment repeats require the pro
   assert.match(accepted.output, /Placebo episodes: 4/);
   assert.doesNotMatch(accepted.output, /JIT|Admission/);
   const base = ["--cross-fit", "--train", "2", "--dev", "2", "--anchored-profile"];
+  assert.deepEqual(await cli(base), await cli([...base, "--system-repeats", "2"]));
   assert.deepEqual(await cli(base), await cli([...base, "--jit-repeats", "0", "--jit-placebo-repeats", "0"]));
+  const noSystem = [...base, "--system-repeats", "0"];
+  for (const flag of ["--user-repeats", "--retrieval-repeats", "--placebo-repeats", "--jit-repeats", "--jit-placebo-repeats"]) {
+    const result = await cli([...noSystem, flag, "3", "--concurrency", "16"]);
+    assert.equal(result.status, 0, result.output);
+    assert.match(result.output, /System placement episodes: 0/);
+    if (flag === "--jit-repeats") assert.match(result.output, /JIT episodes: 12/);
+  }
+  const noTreatment = await cli([...noSystem, "--admission-gate"]);
+  assert.equal(noTreatment.status, 2);
+  assert.match(noTreatment.output, /at least one other treatment arm/);
+  assert.match((await cli([...base, "--baseline-repeats", "0"])).output, /positive integer/);
+  const tooMany = await cli([...base, "--concurrency", "17"]);
+  assert.equal(tooMany.status, 2);
+  assert.match(tooMany.output, /--concurrency must be at most 16/);
   assert.match((await cli(["--admission-gate"])).output, /only used with --cross-fit/);
   assert.match((await cli(["--cross-fit", "--admission-gate"])).output, /require --anchored-profile/);
   const gated = [...base, "--jit-repeats", "2", "--jit-placebo-repeats", "1", "--admission-gate"];
@@ -485,6 +500,51 @@ test("anchored CLI flags require cross-fit and treatment repeats require the pro
   assert.match(estimate.output, /JIT placebo episodes: 4/);
   assert.match(estimate.output, /Admission replay episodes \(maximum\): 16/);
   assert.match(estimate.output, /input tokens, \d+ output tokens/);
+});
+
+test("cross-fit reports JIT comparisons without running or scoring the system arm", async () => {
+  const reportDir = await mkdtemp(join(tmpdir(), "jit-only-"));
+  const episodes: EpisodeResult[] = [];
+  const input = {
+    env: new FakeEnv({ train: tasks, dev: [], test_normal: [] }),
+    model: new FakeChatModel(() => "```python\napis.supervisor.complete_task()\n```"),
+    playbookModel: new FakeChatModel(() => JSON.stringify({ operations: [] })),
+    taskIds: tasks, seed: 4, concurrency: 1, maxSteps: 2, reportDir,
+    anchoredProfile: true, systemRepeats: 0,
+    baselineMessages: () => [{ role: "user" as const, content: "Task" }],
+    onEpisode: (row: EpisodeResult) => { episodes.push(row); },
+  };
+  await assert.rejects(runCrossFit(input), /at least one other treatment arm/);
+  assert.equal(episodes.length, 0);
+  const report = await runCrossFit({ ...input, jitRepeats: 3, jitPlaceboRepeats: 2 });
+  assert.equal(episodes.some((row) => row.crossFitArm === "full"), false);
+  const json = JSON.stringify(report, (key, value: unknown) => {
+    if (typeof value === "number") assert.ok(Number.isFinite(value), key);
+    return value;
+  });
+  const saved = JSON.parse(await readFile(join(reportDir, "report.json"), "utf8")) as typeof report;
+  assert.deepEqual(saved, JSON.parse(json));
+  assert.equal(saved.complete, true);
+  assert.equal(saved.systemRepeats, 0);
+  assert.equal(saved.folds.length, 2);
+  assert.equal(saved.pooled?.noNoteShown.jit?.episodes, tasks.length * 3);
+  assert.equal(saved.pooled?.noNoteShown["jit-placebo"]?.episodes, tasks.length * 2);
+  for (const fold of saved.folds) {
+    assert.equal(fold.placeboMatch, undefined);
+    assert.equal(fold.shadow, null);
+    assert.equal(fold.stepGuard, null);
+    assert.equal(fold.scenarioCluster, null);
+  }
+  for (const { arms, noNoteShown, contrasts } of [saved.pooled!, ...saved.folds.map((fold) => fold.analysis)]) {
+    assert.ok(!("full" in arms) && !("full" in noNoteShown));
+    assert.ok(!("fullMinusBaseline" in contrasts) && !("fullMinusPlacebo" in contrasts));
+    for (const arm of ["baseline", "jit", "jit-placebo"])
+      assert.deepEqual(arms[arm], { successRate: 1, stepRatio: 1 });
+    for (const contrast of [contrasts.jitMinusBaseline, contrasts.jitPlaceboMinusBaseline, contrasts.jitMinusJitPlacebo]) {
+      assert.equal(contrast?.delta.mean, 0);
+      assert.doesNotMatch(JSON.stringify(contrast), /:null/);
+    }
+  }
 });
 
 test("JIT appends fresh notes only to observations and keeps both reflector modes isolated", async () => {

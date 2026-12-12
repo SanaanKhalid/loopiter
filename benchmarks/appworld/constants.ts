@@ -15,6 +15,7 @@ export const HELD_OUT_COUNT = 40;
 
 export const DEFAULT_MAX_STEPS = 50;
 export const DEFAULT_CONCURRENCY = 4;
+export const MAX_CONCURRENCY = 16;
 export const DEFAULT_SEED = 1;
 export const DEFAULT_DEMO_TOKEN_BUDGET = 4_000;
 export const DEFAULT_MAX_OUTPUT_TOKENS = 4_096;
